@@ -2,9 +2,9 @@
 
 # Project Bifröst
 
-**Native 240p (400×240 / 320×240) 3D Rendering Bridge for Nintendo DS Games on Nintendo 3DS (`TWL_FIRM` / `TwlBg`)**
+<img src="docs/assets/bifrost.gif" alt="Project Bifröst" width="250" />
 
-![Project Bifröst](docs/assets/bifrost.gif)
+**Native 240p (400×240 / 320×240) 3D Rendering Bridge for Nintendo DS Games on Nintendo 3DS (`TWL_FIRM` / `TwlBg`)**
 
 </div>
 

@@ -8,8 +8,6 @@
 
 </div>
 
----
-
 ## Overview
 
 When a Nintendo 3DS runs Nintendo DS software, it reboots into **`TWL_FIRM`**, locking the legacy DS ARM9/ARM7 subsystem at its original **256×192** 3D rendering resolution while the 3DS ARM11 CPU runs **`TwlBg.cxi`** in the background solely to scale that 256×192 framebuffer onto the 400×240 Top Screen.

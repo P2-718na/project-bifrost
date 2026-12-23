@@ -16,7 +16,7 @@ When a Nintendo 3DS runs Nintendo DS software, it reboots into **`TWL_FIRM`**, l
 
 **Project Bifröst** bridges the hardware isolation wall between the legacy TWL subsystem and the 3DS ARM11 processor so DS 3D scenes can be intercepted as hardware **`GXFIFO` (`0x04000400`)** command streams on ARM9, tunneled across the legacy boundary at 60 FPS, and rendered natively at **400×240 (15:9 true widescreen)** or **320×240 (exact 4:3)** on the 3DS's **DMP PICA200 GPU**.
 
-For the deep-dive reverse-engineering report—including why `TwlBg` BLZ compression caused earlier black-screen crashes, `TWL_FIRM` memory isolation, `RTCom` + `LGYFB1` bandwidth math, and commercial game case studies (*Mario Kart DS*, *Pokémon Black & White*)—see **[docs/FINDINGS.md](docs/FINDINGS.md)**.
+For the deep-dive reverse-engineering report—including why `TwlBg` BLZ compression caused earlier black-screen crashes, `TWL_FIRM` memory isolation, `RTCom` + `LGYFB1` bandwidth math, and commercial game case studies (*Mario Kart DS*, *Pokémon Black & White*)—see **[docs/FINDINGS.md](docs/FINDINGS.md)**. For immediate 3DS hardware test steps and the multi-phase roadmap, see **[TODO.md](TODO.md)**.
 
 ---
 

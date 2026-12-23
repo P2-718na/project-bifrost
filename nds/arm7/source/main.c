@@ -35,11 +35,11 @@ static bool    s_rtc_bitrev    = true;
 static uint8_t s_last_rtc_user = 0x00u;
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
-    0x0020200Cu, /* 0: g_vram_hit_addr (LGYFB1 hit)   */
-    0x00202000u, /* 1: g_call_count (AXI WRAM RW)     */
-    0x00100540u, /* 2: RTCom entry (expect 4646B4FF)  */
-    0x00100620u, /* 3: embedded plugin prologue       */
-    0x1F300000u  /* 4: 3DS VRAM window start          */
+    0x0020200Cu, /* 0: g_vram_hit_addr            */
+    0x00202020u, /* 1: hit_word0 (*(hit + 0))     */
+    0x00202024u, /* 2: hit_word1 (*(hit + 4))     */
+    0x00202028u, /* 3: hit_word2 (*(hit + 8))     */
+    0x1F3A8180u  /* 4: direct read of prev hit    */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {

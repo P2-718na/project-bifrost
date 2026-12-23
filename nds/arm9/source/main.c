@@ -31,10 +31,10 @@ typedef enum {
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x0020200Cu, /* 0: g_vram_hit_addr  */
-    0x00202000u, /* 1: g_call_count     */
-    0x00100540u, /* 2: RTCom entry      */
-    0x00100620u, /* 3: embedded plugin  */
-    0x1F300000u  /* 4: 3DS VRAM base    */
+    0x00202020u, /* 1: hit_word0        */
+    0x00202024u, /* 2: hit_word1        */
+    0x00202028u, /* 3: hit_word2        */
+    0x1F3A8180u  /* 4: prev hit direct  */
 };
 
 static volatile bool     s_arm11_connected = false;

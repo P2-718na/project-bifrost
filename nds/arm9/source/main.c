@@ -33,6 +33,8 @@ typedef enum {
 static volatile bool     s_arm11_uploaded  = false;
 static volatile bool     s_rtcom_ok        = false;
 static volatile uint8_t  s_rtc_mode        = 0;
+static volatile uint8_t  s_upload_step     = 0;
+static volatile uint8_t  s_step_info       = 0;
 static volatile uint8_t  s_last_ping_ack   = 0;
 static volatile uint8_t  s_arm11_calls     = 0;
 static volatile uint8_t  s_probe_mask      = 0;
@@ -60,8 +62,14 @@ static void arm9_pxi_cb(void *user, u32 val) {
     s_pxi_rx_cnt++;
 
     switch (evt) {
+        case BIFROST_IPC_EVT_STEP:
+            s_rtc_mode       = (uint8_t)((aux >> 7) & 1u);
+            s_upload_step    = (uint8_t)(aux & 0x7Fu);
+            s_step_info      = res;
+            break;
         case BIFROST_IPC_EVT_UPLOAD:
             s_rtc_mode       = (uint8_t)((aux >> 7) & 1u);
+            s_upload_step    = 0;
             s_arm11_uploaded = (ok != 0u) && (res == BIFROST_RPC_ACK_MAGIC);
             s_last_ping_ack  = res;
             break;
@@ -74,7 +82,7 @@ static void arm9_pxi_cb(void *user, u32 val) {
             s_hook_frames_lo = aux;
             break;
         case BIFROST_IPC_EVT_HOOK:
-            s_dmpgl_hook_on  = (ok != 0u) && (aux != 0u) && (res == 0x30u);
+            s_dmpgl_hook_on  = (ok != 0u) && (aux != 0u) && (res == 0x3Au || res == 0x3Bu);
             s_last_hook_rc   = res;
             break;
         default:
@@ -117,8 +125,8 @@ int main(void) {
     iprintf("== PROJECT BIFROST (NDS->3DS) ==\n");
     iprintf("[A] Upload & Ping ARM11 RTCom\n");
     iprintf("[X] Toggle LGYFB1 VRAM_A Stream\n");
-    iprintf("[B] Local DS 3D Preview Mode\n");
-    iprintf("[Y] Toggle TwlBg DMPGL RAM Hook\n");
+    iprintf("[B] Return to Local DS 3D\n");
+    iprintf("[Y] Verify TwlBg Callsite Sig\n");
     iprintf("[L] Aspect: 400x240 / 320x240\n");
     iprintf("--------------------------------");
 
@@ -156,8 +164,12 @@ int main(void) {
             }
         }
         if (kDown & KEY_Y) {
-            uint32_t next_state = s_dmpgl_hook_on ? 0u : 1u;
-            pxiSend(PxiChannel_User0, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
+            if (!s_arm11_uploaded) {
+                s_last_hook_rc = 0xAAu; /* need [A] upload first */
+            } else {
+                uint32_t next_state = s_dmpgl_hook_on ? 0u : 1u;
+                pxiSend(PxiChannel_User0, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
+            }
         }
         if (kDown & (KEY_L | KEY_R)) {
             widescreen_15_9 = !widescreen_15_9;
@@ -198,7 +210,7 @@ int main(void) {
         swiWaitForVBlank();
         frame++;
 
-        if ((frame & 3u) == 0u) {
+        if ((frame & 3u) == 0u || s_upload_step > 0u) {
             iprintf("\x1b[9;1HMode     : %-20s",
                 (top_mode == TOP_MODE_LOCAL_3D) ? "LOCAL DS 3D (256p)" : "LGYFB1 VRAM_A 15-bit");
             iprintf("\x1b[10;1HAspect   : %-20s",
@@ -209,6 +221,9 @@ int main(void) {
             if (s_arm11_uploaded) {
                 iprintf("\x1b[14;1HARM11 RPC:\x1b[32mON 0x%02X M%u #%-3u\x1b[39m  ",
                     (unsigned)s_last_ping_ack, (unsigned)s_rtc_mode, (unsigned)s_arm11_calls);
+            } else if (s_upload_step > 0u) {
+                iprintf("\x1b[14;1HARM11 RPC:\x1b[33mSTEP %u/4 M%u r%02X\x1b[39m  ",
+                    (unsigned)s_upload_step, (unsigned)s_rtc_mode, (unsigned)s_step_info);
             } else if (s_pxi_rx_cnt > 0u) {
                 iprintf("\x1b[14;1HARM11 RPC:\x1b[31mERR %u s%02X r%02X\x1b[39m   ",
                     s_rtcom_ok ? 1u : 0u, (unsigned)s_last_aux, (unsigned)s_last_res);
@@ -216,12 +231,25 @@ int main(void) {
                 iprintf("\x1b[14;1HARM11 RPC:\x1b[33mWAIT / press [A]\x1b[39m ");
             }
 
+            const char *sig_label = "OFF     ";
+            if (s_last_hook_rc == 0x3Au) {
+                sig_label = "\x1b[32mN3DS SIG\x1b[39m";
+            } else if (s_last_hook_rc == 0x3Bu) {
+                sig_label = "\x1b[32mO3DS SIG\x1b[39m";
+            } else if (s_last_hook_rc == 0xFEu) {
+                sig_label = "\x1b[31mMISMATCH\x1b[39m";
+            } else if (s_last_hook_rc == 0xAAu) {
+                sig_label = "\x1b[33mNEED [A]\x1b[39m";
+            } else if (s_last_hook_rc == 0x31u) {
+                sig_label = "OFF     ";
+            }
+
             iprintf("\x1b[15;1HLGYFB1   : S=%d T=%d B=%d        ",
                 (s_probe_mask & BIFROST_PROBE_FOUND_SYNC)   ? 1 : 0,
                 (s_probe_mask & BIFROST_PROBE_MORTON_TILED) ? 1 : 0,
                 (s_probe_mask & BIFROST_PROBE_FOUND_MAGIC)  ? 1 : 0);
-            iprintf("\x1b[16;1HDMPGL Hk : %s rc=%02X Frm=%-3u ",
-                s_dmpgl_hook_on ? "\x1b[32mON \x1b[39m" : "OFF",
+            iprintf("\x1b[16;1HTwlBg Sig: %s rc=%02X F=%-3u  ",
+                sig_label,
                 (unsigned)s_last_hook_rc, (unsigned)s_hook_frames_lo);
             iprintf("\x1b[17;1HPXI / Key: rx=%-3lu e=%u k=%04lX ",
                 (unsigned long)s_pxi_rx_cnt, (unsigned)s_last_evt, (unsigned long)last_keys);

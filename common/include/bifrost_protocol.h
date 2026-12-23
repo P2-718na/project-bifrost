@@ -79,11 +79,13 @@ typedef enum {
 /* =========================================================================
  * 2. RTCom (LGY_RTC 0x1EC47100 <-> NDS ARM7 REG_RTC) Control & RPC Channel
  * =========================================================================
- * Matches TWPatch's RTCom handler at VAddr 0x0031F328 in TwlBg.cxi:
+ * Matches TWPatch's RTCom handler (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
  *   - 0x41: Upload byte to (0x00200FFC + step_index)
- *   - 0x42: Flush icache on 0x00201000 using size at *(uint32_t*)0x0020107C
+ *   - 0x42: AddCodeSegment(0x00201000, *(uint32_t*)0x0020107C) via svc 0x7A
  *   - 0x44: Execute ARM function uint8_t fn(uint8_t param, uint32_t step_idx)
  *           at 0x00201000 and return 8-bit status via RTC_REG_CLKADJ (+0x12).
+ *   - 0x83: Keepalive (replies 0x82 and stays in RTCom loop)
+ *   - 0xFE: End transaction (clears LGY_RTC +0x13 to 0x00 and exits RTCom)
  */
 
 #define BIFROST_RTCOM_CMD_UPLOAD       0x41u
@@ -93,10 +95,14 @@ typedef enum {
 #define BIFROST_RTCOM_STAT_READY       0x80u
 #define BIFROST_RTCOM_CONT_NEXT        0x81u
 #define BIFROST_RTCOM_STAT_DONE        0x82u
-#define BIFROST_RTCOM_CONT_END         0x83u
+#define BIFROST_RTCOM_CMD_KEEPALIVE    0x83u
+#define BIFROST_RTCOM_CMD_END          0xFEu
+#define BIFROST_RTCOM_CONT_END         BIFROST_RTCOM_CMD_END
 
 #define BIFROST_ARM11_PLUGIN_BASE      0x00201000u
 #define BIFROST_ARM11_UPLOAD_BASE      0x00200FFCu /* CMD 0x41 starts at base - 4 */
+#define BIFROST_ARM11_CODE_PAGE_SIZE   0x00001000u /* 4KB page-aligned for svc 0x7A */
+#define BIFROST_ARM11_DATA_BASE        0x00202000u /* Dedicated RW data page      */
 #define BIFROST_ARM11_SIZE_FIELD_OFF   0x7Cu       /* *(u32*)(0x0020107C)         */
 
 /* Sub-commands passed in `param` (step 0) of BIFROST_RTCOM_CMD_EXEC (0x44) */
@@ -104,8 +110,8 @@ typedef enum {
 #define BIFROST_RPC_GET_CALL_COUNT     0x11u /* Returns low 8 bits of call count  */
 #define BIFROST_RPC_PROBE_LGYFB1       0x20u /* Scans 3DS VRAM for LGYFB1 packet  */
 #define BIFROST_RPC_GET_LAST_FRAME_LO  0x21u /* Low byte of last decoded frame_id */
-#define BIFROST_RPC_ENABLE_DMPGL_HOOK  0x30u /* Opt-in RAM hook of TwlBg 0x300862 */
-#define BIFROST_RPC_DISABLE_DMPGL_HOOK 0x31u /* Restore original TwlBg 0x300862   */
+#define BIFROST_RPC_ENABLE_DMPGL_HOOK  0x30u /* Read-only callsite sig verify (0x3A=N3DS, 0x3B=O3DS, 0xFE=mismatch) */
+#define BIFROST_RPC_DISABLE_DMPGL_HOOK 0x31u /* Clear signature status (returns 0x31) */
 
 #define BIFROST_RPC_ACK_MAGIC          0xB1u /* 'B1' = Bifrost v1 online          */
 

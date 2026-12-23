@@ -15,15 +15,16 @@
 #define BIFROST_IPC_SET_DMPGL_HOOK  0x00040000u /* ARM9 -> ARM7: low byte 1=enable, 0=disable       */
 
 /* ARM7 -> ARM9 reply packet packed into 24 bits (fits in PXI imm26):
- *   [23:20] = 4-bit event tag (1=upload, 2=ping, 3=probe, 4=hook)
- *   [16]    = ok flag (1 = RTC ACK received, 0 = timeout / emulator)
- *   [15:8]  = aux byte (e.g. ARM11 call count or hook frame count low byte)
- *   [7:0]   = primary return byte from ARM11 plugin
+ *   [23:20] = 4-bit event tag (1=upload, 2=ping, 3=probe, 4=hook, 5=step)
+ *   [16]    = ok flag (1 = RTC ACK received / entering step, 0 = timeout / failed)
+ *   [15:8]  = aux byte (e.g. ARM11 call count, hook frame count, or (mode_bit | step_num))
+ *   [7:0]   = primary return byte from ARM11 plugin / byte observed
  */
 #define BIFROST_IPC_EVT_UPLOAD      1u
 #define BIFROST_IPC_EVT_PING        2u
 #define BIFROST_IPC_EVT_PROBE       3u
 #define BIFROST_IPC_EVT_HOOK        4u
+#define BIFROST_IPC_EVT_STEP        5u
 
 #define BIFROST_PACK_IPC_REPLY(evt, ok, aux, val) \
     ((((uint32_t)(evt) & 0x0Fu) << 20) | \

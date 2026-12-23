@@ -3,12 +3,15 @@
  *
  * Dual-purpose NDS ARM7 firmware for Project Bifrost (calico / libnds v2):
  *  1) Runs standard calico system servers (keypad, VBlank, RTC, PM, block, touch).
- *  2) Drives the RTCom bridge via calico's RTC API (RtcReg_ClockAdj / RtcReg_User)
- *     to upload our ARM11 plugin to TwlBg (0x00201000) and execute RPC commands.
+ *  2) Drives the TWPatch RTCom bridge via calico's RTC API
+ *     (RtcReg_ClockAdj / RtcReg_User) to upload our ARM11 plugin to TwlBg
+ *     (0x00201000, RW data at 0x00202000) and execute RPC commands.
  *
- * Auto-detects symmetric bit polarity across RtcReg_ClockAdj (+0x12) and
- * RtcReg_User (+0x13) on first upload handshake so both raw and bit-reversed
- * LGY_RTC mappings work seamlessly.
+ * Polarity note:
+ *   calico shifts RTC bytes LSB-first while 3DS LGY_RTC (+0x12 ClockAdj and
+ *   +0x13 User) are both bitswapped, so we default to symmetric bit_reverse8
+ *   and verify via safe keepalive (CMD 0x83 -> 0x82), falling back to raw if
+ *   needed. Transactions are ended cleanly with CMD 0xFE (NOT 0x83).
  */
 
 #include <calico.h>
@@ -27,10 +30,8 @@
  * Register mapping (matches LGY_RTC +0x12 and +0x13):
  *   - RtcReg_ClockAdj (0x6) = LGY_RTC +0x12 (RTCom data/param & return byte)
  *   - RtcReg_User     (0x7) = LGY_RTC +0x13 (RTCom control/ack byte)
- *
- * Bounded polling ensures PC DS emulators (which lack ARM11) time out cleanly.
  */
-static bool    s_rtc_bitrev    = false;
+static bool    s_rtc_bitrev    = true;
 static uint8_t s_last_rtc_user = 0x00u;
 
 static uint8_t bit_reverse8(uint8_t v) {
@@ -74,9 +75,20 @@ static bool rtcom_exchange_step(uint8_t ctrl_byte, uint8_t param_byte, uint8_t *
 }
 
 static void rtcom_end_transaction(void) {
-    uint8_t dummy = 0;
-    rtcom_exchange_step(BIFROST_RTCOM_CONT_END, 0x00u, &dummy, 256);
-    rtc_wr(RtcReg_User, 0x00u);
+    /* CMD 0xFE tells TwlBg RTCom (0x31F640) to clear LGY_RTC +0x13 to 0x00 and exit */
+    rtc_wr(RtcReg_User, BIFROST_RTCOM_CMD_END);
+    for (int i = 0; i < 200; i++) {
+        uint8_t st = rtc_rd(RtcReg_User);
+        s_last_rtc_user = st;
+        if (st == 0x00u) {
+            break;
+        }
+        swiDelay(200);
+    }
+    if (s_last_rtc_user != 0x00u) {
+        rtc_wr(RtcReg_User, 0x00u);
+    }
+    threadWaitForVBlank();
 }
 
 static bool rtcom_exec_rpc1(uint8_t sub_cmd, uint8_t *out_val) {
@@ -87,77 +99,114 @@ static bool rtcom_exec_rpc1(uint8_t sub_cmd, uint8_t *out_val) {
     return ok;
 }
 
+static void emit_step(uint8_t mode_bit, uint8_t step_num, uint8_t ok, uint8_t info) {
+    pxiSend(
+        PxiChannel_User0,
+        BIFROST_PACK_IPC_REPLY(BIFROST_IPC_EVT_STEP, ok, mode_bit | step_num, info)
+    );
+    /* Give ARM9 several frames to redraw the Bottom Screen before running step */
+    for (int f = 0; f < 3; f++) {
+        threadWaitForVBlank();
+    }
+}
+
 /*
- * Uploads g_bifrost_arm11_plugin[] to TwlBg 0x00201000, flushes icache, and
- * verifies with BIFROST_RPC_PING (0x10 -> 0xB1).
+ * Uploads g_bifrost_arm11_plugin[] to TwlBg 0x00201000, maps it executable via
+ * CMD 0x42 (svc 0x7A AddCodeSegment(0x00201000, 0x1000)), and verifies live
+ * execution with BIFROST_RPC_PING (0x10 -> 0xB1).
  *
  * `*out_aux` packs:
- *   bit 7     = detected polarity mode (0 = raw, 1 = symmetric bit_reverse8)
- *   bits 6..0 = stage reached:
- *                 0 = step0 (CMD 0x41 'B') timeout in both polarities
- *                 1 = upload body timeout
- *                 2 = icache flush (CMD 0x42) timeout
- *                 3 = ping (CMD 0x44, 0x10) timeout or bad ACK
- *                 4 = success (0xB1 received)
+ *   bit 7     = detected polarity mode (1 = symmetric bit_reverse8, 0 = raw)
+ *   bits 6..0 = step reached:
+ *                 1 = Keepalive (CMD 0x83 -> 0x82)
+ *                 2 = Upload body (CMD 0x41 + 0x81...)
+ *                 3 = AddCodeSegment / RWX (CMD 0x42 -> svc 0x7A)
+ *                 4 = Exec Ping (CMD 0x44, 0x10 -> 0xB1)
  */
 static bool rtcom_upload_arm11_plugin(uint8_t *out_aux, uint8_t *out_val) {
     /*
      * RTCom CMD 0x41 writes step 0..3 to 0x00200FFC..0x00200FFF,
-     * and step 4 onwards directly to 0x00201000!
+     * and step 4 onwards directly to 0x00201000.
+     * Pre-pad stores little-endian 0x00001000 (matching +0x7C code page size).
      */
-    static const uint8_t pre_pad[4] = { 'B', 'F', 'R', '1' };
+    static const uint8_t pre_pad[4] = { 0x00u, 0x10u, 0x00u, 0x00u };
     uint8_t dummy = 0;
 
-    /* Probe step 0 with raw polarity first (~600 polls ~ 30ms ~ 2 frames) */
-    s_rtc_bitrev = false;
-    bool step0_ok = rtcom_exchange_step(BIFROST_RTCOM_CMD_UPLOAD, pre_pad[0], &dummy, 600);
-    if (!step0_ok) {
-        /* Retry step 0 with symmetric bit-reversal on BOTH ClockAdj and User */
-        s_rtc_bitrev = true;
-        step0_ok = rtcom_exchange_step(BIFROST_RTCOM_CMD_UPLOAD, pre_pad[0], &dummy, 600);
+    /* Step 1: Safe Keepalive (CMD 0x83 -> expects 0x82, touches NO memory/exec) */
+    s_rtc_bitrev = true;
+    emit_step(0x80u, 1u, 1u, 0x00u);
+
+    bool ka_ok = rtcom_exchange_step(BIFROST_RTCOM_CMD_KEEPALIVE, 0x00u, &dummy, 600);
+    if (ka_ok) {
+        rtcom_end_transaction();
+    } else {
+        /* Retry with raw polarity in case mapping is not bitswapped */
+        s_rtc_bitrev = false;
+        emit_step(0x00u, 1u, 1u, s_last_rtc_user);
+        ka_ok = rtcom_exchange_step(BIFROST_RTCOM_CMD_KEEPALIVE, 0x00u, &dummy, 600);
+        if (ka_ok) {
+            rtcom_end_transaction();
+        }
     }
 
     uint8_t mode_bit = s_rtc_bitrev ? 0x80u : 0x00u;
 
-    if (!step0_ok) {
-        *out_aux = mode_bit | 0u;
+    if (!ka_ok) {
+        *out_aux = mode_bit | 1u;
         *out_val = s_last_rtc_user;
         return false;
     }
 
+    /* Step 2: Upload 4-byte pre-pad + plugin bytes via CMD 0x41 / CONT_NEXT 0x81 */
+    emit_step(mode_bit, 2u, 1u, BIFROST_RTCOM_STAT_DONE);
+
+    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_UPLOAD, pre_pad[0], &dummy, 2000)) {
+        rtcom_end_transaction();
+        *out_aux = mode_bit | 2u;
+        *out_val = s_last_rtc_user;
+        return false;
+    }
     for (int i = 1; i < 4; i++) {
         if (!rtcom_exchange_step(BIFROST_RTCOM_CONT_NEXT, pre_pad[i], &dummy, 2000)) {
-            *out_aux = mode_bit | 1u;
+            rtcom_end_transaction();
+            *out_aux = mode_bit | 2u;
             *out_val = s_last_rtc_user;
             return false;
         }
     }
     for (size_t i = 0; i < sizeof(g_bifrost_arm11_plugin); i++) {
         if (!rtcom_exchange_step(BIFROST_RTCOM_CONT_NEXT, g_bifrost_arm11_plugin[i], &dummy, 2000)) {
-            *out_aux = mode_bit | 1u;
+            rtcom_end_transaction();
+            *out_aux = mode_bit | 2u;
             *out_val = s_last_rtc_user;
             return false;
         }
     }
     rtcom_end_transaction();
 
-    /* Trigger CMD 0x42: ARM11 svc 0x7A icache flush using size at 0x0020107C */
-    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_FLUSH_ICACHE, 0x00u, &dummy, 3000)) {
-        *out_aux = mode_bit | 2u;
+    /* Step 3: Trigger CMD 0x42 (ARM11 svc 0x7A AddCodeSegment(0x00201000, 0x1000)) */
+    emit_step(mode_bit, 3u, 1u, 0x00u);
+
+    uint8_t rwx_reply = 0;
+    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_FLUSH_ICACHE, 0x00u, &rwx_reply, 3000)) {
+        rtcom_end_transaction();
+        *out_aux = mode_bit | 3u;
         *out_val = s_last_rtc_user;
         return false;
     }
     rtcom_end_transaction();
 
-    /* Verify live ARM11 execution with BIFROST_RPC_PING (expects 0xB1) */
+    /* Step 4: Verify live ARM11 execution with BIFROST_RPC_PING (0x10 -> 0xB1) */
+    emit_step(mode_bit, 4u, 1u, rwx_reply);
+
     uint8_t ping_val = 0;
     if (!rtcom_exec_rpc1(BIFROST_RPC_PING, &ping_val)) {
-        *out_aux = mode_bit | 3u;
+        *out_aux = mode_bit | 4u;
         *out_val = s_last_rtc_user;
         return false;
     }
 
-    *out_aux = mode_bit | ((ping_val == BIFROST_RPC_ACK_MAGIC) ? 4u : 3u);
+    *out_aux = mode_bit | 4u;
     *out_val = ping_val;
     return (ping_val == BIFROST_RPC_ACK_MAGIC);
 }

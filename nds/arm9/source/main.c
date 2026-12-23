@@ -12,6 +12,7 @@
  *   [Button L/R]           Toggle Widescreen 15:9 (400x240) vs 4:3 (320x240) flag
  */
 
+#include <calico.h>
 #include <nds.h>
 #include <nds/arm9/exceptions.h>
 #include <stdio.h>
@@ -39,10 +40,10 @@ static volatile bool     s_dmpgl_hook_on   = false;
 
 static uint32_t s_gxfifo_buf[1024];
 
-static void arm9_fifo_val32_cb(u32 val, void *userdata) {
-    (void)userdata;
-    uint8_t evt = (uint8_t)((val >> 24) & 0xFFu);
-    uint8_t ok  = (uint8_t)((val >> 16) & 0xFFu);
+static void arm9_pxi_cb(void *user, u32 val) {
+    (void)user;
+    uint8_t evt = (uint8_t)((val >> 20) & 0x0Fu);
+    uint8_t ok  = (uint8_t)((val >> 16) & 0x01u);
     uint8_t aux = (uint8_t)((val >>  8) & 0xFFu);
     uint8_t res = (uint8_t)(val & 0xFFu);
 
@@ -94,7 +95,7 @@ int main(void) {
     vramSetBankC(VRAM_C_SUB_BG);
     consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
 
-    fifoSetValue32Handler(FIFO_USER_01, arm9_fifo_val32_cb, NULL);
+    pxiSetHandler(PxiChannel_User0, arm9_pxi_cb, NULL);
 
     TopOutputMode top_mode = TOP_MODE_LOCAL_3D;
     bool widescreen_15_9   = true;
@@ -118,9 +119,9 @@ int main(void) {
 
         if (kDown & KEY_A) {
             if (!s_arm11_uploaded) {
-                fifoSendValue32(FIFO_USER_01, BIFROST_IPC_UPLOAD_PLUGIN);
+                pxiSend(PxiChannel_User0, BIFROST_IPC_UPLOAD_PLUGIN);
             } else {
-                fifoSendValue32(FIFO_USER_01, BIFROST_IPC_PING_ARM11);
+                pxiSend(PxiChannel_User0, BIFROST_IPC_PING_ARM11);
             }
         }
         if (kDown & KEY_B) {
@@ -140,7 +141,7 @@ int main(void) {
         }
         if (kDown & KEY_Y) {
             uint32_t next_state = s_dmpgl_hook_on ? 0u : 1u;
-            fifoSendValue32(FIFO_USER_01, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
+            pxiSend(PxiChannel_User0, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
         }
         if (kDown & (KEY_L | KEY_R)) {
             widescreen_15_9 = !widescreen_15_9;
@@ -174,7 +175,7 @@ int main(void) {
 
             /* Poll ARM11 LGYFB1 VRAM probe once every 30 frames when connected */
             if (s_arm11_uploaded && (frame % 30u == 15u)) {
-                fifoSendValue32(FIFO_USER_01, BIFROST_IPC_PROBE_LGYFB1);
+                pxiSend(PxiChannel_User0, BIFROST_IPC_PROBE_LGYFB1);
             }
         }
 

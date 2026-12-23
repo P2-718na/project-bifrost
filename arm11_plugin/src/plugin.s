@@ -22,6 +22,16 @@ _plugin_start:
     b       rpc_dispatch
 
 /* Pad up to exact offset +0x7C required by RTCom CMD 0x42 icache flush */
+.org 0x50
+g_patch_site:
+    .word   0
+g_orig_hw2:
+    .word   0
+g_orig_target:
+    .word   0
+g_patch_status:
+    .word   0
+
 .org 0x60
 g_call_count:
     .word   0
@@ -237,13 +247,21 @@ check_rgba8_green:
 
 /* =========================================================================
  * BIFROST_RPC_ENABLE_DMPGL_HOOK (0x30) & DISABLE (0x31)
- * Non-persistently patches TwlBg VAddr 0x00300862 in RAM via svcBackdoor (0x7C)
- * replacing `blx 0x003054B8` (04 F0 2A EE) with Thumb `blx dmpgl_frame_hook`.
+ * Non-persistently patches TwlBg's top-screen DMPGL callsite in RAM via
+ * svcBackdoor (0x7C), auto-detecting New 3DS (0x003008B2 -> 0x00305524) vs
+ * Old 3DS (0x00300862 -> 0x003054B8) by verifying the original Thumb bytes
+ * before touching .text.
  * ========================================================================= */
 .L_cmd_enable_hook:
     adr     r0, k_install_patch
     svc     0x7C                    /* svcBackdoor: executes k_install_patch in SVC mode */
-    ldr     r0, =0x00300860
+    adr     r4, g_patch_status
+    ldr     r0, [r4]
+    cmp     r0, #0x30
+    bne     .L_enable_hook_fail
+    adr     r4, g_patch_site
+    ldr     r0, [r4]
+    bic     r0, r0, #3
     mov     r1, #16
     svc     0x7A                    /* Flush icache on patched callsite */
     adr     r4, g_hook_enabled
@@ -252,12 +270,21 @@ check_rgba8_green:
     mov     r0, #0x30
     pop     {r4-r8, pc}
 
+.L_enable_hook_fail:
+    mov     r0, #0xFE
+    pop     {r4-r8, pc}
+
 .L_cmd_disable_hook:
     adr     r0, k_remove_patch
     svc     0x7C
-    ldr     r0, =0x00300860
+    adr     r4, g_patch_site
+    ldr     r0, [r4]
+    cmp     r0, #0
+    beq     .L_disable_hook_done
+    bic     r0, r0, #3
     mov     r1, #16
     svc     0x7A
+.L_disable_hook_done:
     adr     r4, g_hook_enabled
     mov     r1, #0
     str     r1, [r4]
@@ -272,14 +299,49 @@ k_install_patch:
     mvn     r2, #0
     mcr     p15, 0, r2, c3, c0, 0
 
-    /* Compute Thumb-1/ARMv6 `blx dmpgl_frame_hook` from PC = 0x00300862 + 4 = 0x00300866:
-     * target = dmpgl_frame_hook (4-byte aligned ARM address in 0x00201xxx).
-     * diff = target - (0x00300866 & ~3) = target - 0x00300864 (negative ~ -0xFF7xx).
-     * High 11 bits: 0xF000 | ((diff >> 12) & 0x7FF)
-     * Low  11 bits: 0xE800 | ((diff >> 1)  & 0x7FE)  (H=11101 for BLX to ARM!) */
+    /* 1. Try New 3DS TwlBg signature at 0x003008B2: blx 0x00305524 (F004 EE38) */
+    ldr     r0, =0x003008B2
+    ldrh    r1, [r0]
+    ldr     r2, =0xF004
+    cmp     r1, r2
+    bne     .L_try_o3ds
+    ldrh    r1, [r0, #2]
+    ldr     r2, =0xEE38
+    cmp     r1, r2
+    bne     .L_try_o3ds
+    ldr     ip, =0x00305524
+    b       .L_sig_matched
+
+.L_try_o3ds:
+    /* 2. Try Old 3DS TwlBg signature at 0x00300862: blx 0x003054B8 (F004 EE2A) */
     ldr     r0, =0x00300862
+    ldrh    r1, [r0]
+    ldr     r2, =0xF004
+    cmp     r1, r2
+    bne     .L_sig_mismatch
+    ldrh    r1, [r0, #2]
+    ldr     r2, =0xEE2A
+    cmp     r1, r2
+    bne     .L_sig_mismatch
+    ldr     ip, =0x003054B8
+
+.L_sig_matched:
+    /* Record matched callsite metadata for clean unhook and trampoline call */
+    adr     r1, g_patch_site
+    str     r0, [r1]
+    adr     r1, g_orig_hw2
+    str     r2, [r1]
+    adr     r1, g_orig_target
+    str     ip, [r1]
+
+    /* Compute Thumb-1/ARMv6 `blx dmpgl_frame_hook`:
+     * pc_aligned = (patch_site + 4) & ~3
+     * diff = dmpgl_frame_hook - pc_aligned
+     * High 11 bits: 0xF000 | ((diff >> 12) & 0x7FF)
+     * Low  11 bits: 0xE800 | ((diff >> 1)  & 0x7FE) (H=11101 for BLX to ARM!) */
+    add     r2, r0, #4
+    bic     r2, r2, #3
     adr     r1, dmpgl_frame_hook
-    ldr     r2, =0x00300864
     sub     r1, r1, r2
 
     mov     r2, r1, asr #12
@@ -294,12 +356,23 @@ k_install_patch:
     orr     r2, r2, #0xE800
     strh    r2, [r0, #2]
 
-    /* Clean D-cache & invalidate I-cache for 0x00300860 */
+    /* Clean D-cache & invalidate I-cache for patched callsite */
     bic     r0, r0, #31
     mcr     p15, 0, r0, c7, c10, 1  /* Clean D-cache MVA */
     mov     r1, #0
     mcr     p15, 0, r1, c7, c10, 4  /* DSB */
     mcr     p15, 0, r1, c7, c5, 0   /* Invalidate entire I-cache */
+
+    adr     r1, g_patch_status
+    mov     r2, #0x30
+    str     r2, [r1]
+    mcr     p15, 0, r3, c3, c0, 0   /* Restore original DACR */
+    bx      lr
+
+.L_sig_mismatch:
+    adr     r1, g_patch_status
+    mov     r2, #0xFE
+    str     r2, [r1]
     mcr     p15, 0, r3, c3, c0, 0   /* Restore original DACR */
     bx      lr
 
@@ -309,10 +382,15 @@ k_remove_patch:
     mvn     r2, #0
     mcr     p15, 0, r2, c3, c0, 0
 
-    ldr     r0, =0x00300862
+    adr     r1, g_patch_site
+    ldr     r0, [r1]
+    cmp     r0, #0
+    beq     .L_remove_done
+
     ldr     r1, =0xF004
     strh    r1, [r0]
-    ldr     r1, =0xEE2A             /* Original `blx 0x003054B8` */
+    adr     r2, g_orig_hw2
+    ldr     r1, [r2]
     strh    r1, [r0, #2]
 
     bic     r0, r0, #31
@@ -320,12 +398,17 @@ k_remove_patch:
     mov     r1, #0
     mcr     p15, 0, r1, c7, c10, 4
     mcr     p15, 0, r1, c7, c5, 0
+
+.L_remove_done:
+    adr     r1, g_patch_status
+    mov     r2, #0
+    str     r2, [r1]
     mcr     p15, 0, r3, c3, c0, 0
     bx      lr
 
 /* =========================================================================
  * Live TwlBg DMPGL Frame Hook (4-byte aligned ARM target)
- * Invoked every 60Hz frame from TwlBg 0x00300862!
+ * Invoked every 60Hz frame from TwlBg 0x003008B2 (N3DS) or 0x00300862 (O3DS)!
  * ========================================================================= */
 .balign 4
 dmpgl_frame_hook:
@@ -337,10 +420,9 @@ dmpgl_frame_hook:
     add     r0, r0, #1
     str     r0, [r4]
 
-    /* 2. Invoke TwlBg's original DMPGL uProjection + screen pass (0x003054B8)
-     *    (Phase 2 replaces/augments this with custom 400x240 VBO submission
-     *    via TwlBg's glUniformMatrix4fv @ 0x0031C1B8 once VRAM stride is locked) */
-    ldr     r3, =0x003054B8
+    /* 2. Invoke TwlBg's original DMPGL uProjection + screen pass */
+    adr     r4, g_orig_target
+    ldr     r3, [r4]
     blx     r3
 
     pop     {r4, pc}

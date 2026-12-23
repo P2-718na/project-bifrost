@@ -9,10 +9,10 @@ include $(DEVKITARM)/ds_rules
 TARGET   := arm7
 BUILD    := build
 SOURCES  := source
-INCLUDES := source ../../../common/include
+INCLUDES := source ../../common/include
 
-ARCH     := -mthumb-interwork -march=armv4t -mtune=arm7tdmi
-CFLAGS   := -g -Wall -O2 -ffunction-sections -fdata-sections $(ARCH) $(INCLUDE) -DARM7
+ARCH     := -march=armv4t -mtune=arm7tdmi -mthumb
+CFLAGS   := -g -Wall -Os -std=gnu99 -ffunction-sections -fdata-sections $(ARCH) $(INCLUDE) -DARM7
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=ds_arm7.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 

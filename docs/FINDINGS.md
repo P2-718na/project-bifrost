@@ -73,8 +73,16 @@ Inspecting the decompressed `TwlBg.cxi` dumped from `sd:/luma/sysmodules/TwlBg.c
 | **`0x1F300000 .. 0x1F5FFFFF`** | **3DS VRAM** (renderbuffers, `LGYFB` capture textures, ~2.5–3.0 MB free for custom textures/VBOs) |
 | `0x1FF00000` | DSP RAM |
 
-### 4.2. `RTCom` Is Already Active at `0x0031F328`
-Disassembly of `0x0031F328` in `TwlBg` (matching `twpatch.elf` offset `0x88F84`) confirms `RTCom` runs every frame and polls `LGY_RTC` (`0x1EC47100` offset `+0x12`), supporting dynamic ARM11 code upload from the running NDS title:
+### 4.2. `RTCom` Is Already Active in Both Old 3DS & New 3DS `TwlBg.cxi`
+Disassembly confirms `TWPatch`'s `RTCom` handler runs every frame with identical ABI across both console families, polling `LGY_RTC` (`0x1EC47100` offset `+0x12`):
+
+| Console Dump | Decompressed `.code` Size | `.text` Size | `RTCom` VAddr | Top-Screen `DMPGL` Callsite | Original Target (`blx`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Old 3DS (`dumps/TwlBg.cxi`) | `0x1A9EC0` | `0x046978` | `0x0031F328` | `0x00300862` (`F004 EE2A`) | `0x003054B8` |
+| New 3DS (`dumps/TwlBg_n3ds.cxi`) | `0x1AA750` | `0x04720C` | `0x0031F580` | `0x003008B2` (`F004 EE38`) | `0x00305524` |
+
+Both builds enable privileged SVCs `0x7A` & `0x7C` and expose the pre-allocated RWX plugin buffer at `0x00201000`. `arm11_plugin/src/plugin.s` auto-detects New 3DS vs. Old 3DS by verifying the original Thumb halfwords at the callsite before writing a RAM-only `blx` hook.
+
 * **Command `0x41` (`'A'`)**: Writes incoming byte from NDS ARM7 sequentially into ARM11 RAM at `0x00201000` (offset `-4` + counter).
 * **Command `0x42` (`'B'`)**: Executes `svc 0x7A` (`svcInvalidateInstructionCacheRange`—already enabled in `TwlBg.cxi`'s ExHeader alongside `svc 0x7C` `svcBackdoor`) to make uploaded ARM11 code executable.
 * **Command `0x44` (`'D'`)**: Branches (`blx r2`) directly into `0x00201000` on ARM11 inside `TwlBg`'s render loop and returns a 1-byte status result back over `LGY_RTC`.

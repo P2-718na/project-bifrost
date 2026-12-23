@@ -4,11 +4,13 @@ endif
 
 include $(DEVKITARM)/ds_rules
 
-TARGET     := project-bifrost
-GAME_TITLE := PROJECT BIFROST;NDS->3DS Native;240p GXFIFO Bridge
+TARGET         := project-bifrost
+GAME_TITLE     := Project Bifrost
+GAME_SUBTITLE1 := NDS->3DS Native
+GAME_SUBTITLE2 := 240p GXFIFO Bridge
 
-ARM9_ELF   := arm9/arm9.elf
-ARM7_ELF   := arm7/arm7.elf
+ARM9_ELF       := arm9/arm9.elf
+ARM7_ELF       := arm7/arm7.elf
 
 .PHONY: all clean arm9_build arm7_build
 
@@ -22,7 +24,7 @@ arm7_build:
 	$(MAKE) -C arm7
 
 $(TARGET).nds: arm9_build arm7_build
-	ndstool -c $@ -9 $(ARM9_ELF) -7 $(ARM7_ELF) -t "$(GAME_TITLE)"
+	ndstool -c $@ -9 $(ARM9_ELF) -7 $(ARM7_ELF) -b $(GAME_ICON) "$(GAME_TITLE);$(GAME_SUBTITLE1);$(GAME_SUBTITLE2)"
 	@echo "[+] Built $@"
 
 clean:

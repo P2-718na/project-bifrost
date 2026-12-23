@@ -20,18 +20,18 @@ This file tracks both **immediate next actions** (for the next session with `dev
   - [x] `bifrost_protocol`: 8-pixel RGB555 calibration sentinel, `'BFR1'` packet framing, CRC-16/CCITT, and lossless 15-bit `VRAM_A` codec (92,145 bytes/frame).
   - [x] `bifrost_gxfifo`: Packed DS `GXFIFO` parser & builder (`MTX` stack, fixed-point vertices, `TRIANGLES`/`QUADS`/`TRI_STRIP`/`QUAD_STRIP` triangulation, and 400×240 `0.8×` widescreen vs. 320×240 `4:3` projection output).
   - [x] `bifrost_demo_scene` & `tests/test_runner.c` (all host unit tests passing).
-- [x] Assembled freestanding ARMv6K `arm11_plugin` (936 bytes @ `0x00201000`) and embedded into `common/include/bifrost_arm11_blob.h`.
-- [x] Wrote dual-CPU NDS 4-stage interactive test ROM (`nds/arm7` + `nds/arm9`) and standalone 3DS 400×240 Citro3D replay harness (`ctr_harness/`).
+- [x] Assembled freestanding ARMv6K `arm11_plugin` (1,160 bytes @ `0x00201000`, with safe Old-3DS / New-3DS `DMPGL` callsite auto-detection) and embedded into `common/include/bifrost_arm11_blob.h`.
+- [x] Built & verified dual-CPU NDS 4-stage interactive test ROM (`nds/project-bifrost.nds`, 142 KB, `calico` PXI + RTC) and standalone 3DS 400×240 Citro3D replay harness (`ctr_harness/ctr_harness.3dsx`, 156 KB) in Ubuntu 24.04 WSL `devkitPro`.
 
 ---
 
-## Immediate Next Steps (Toolchain Build & First 3DS Hardware Session)
+## Immediate Next Steps (First 3DS Hardware Session)
 
 ### 1. Build `.nds` and `.3dsx` Binaries with `devkitPro`
-- [ ] Run `make all` on a setup with `devkitPro` (`devkitARM`, `nds-dev`, `3ds-dev`, `citro3d` at `/opt/devkitpro`) to compile:
+- [x] Run `make all` on a setup with `devkitPro` (`devkitARM`, `nds-dev`, `3ds-dev`, `citro3d` at `/opt/devkitpro`) to compile:
   - `nds/project-bifrost.nds`
   - `ctr_harness/ctr_harness.3dsx`
-- [ ] Resolve any minor header/API differences against the installed `libnds`/`calico` and `libctru` versions if warnings appear.
+- [x] Resolve header/API differences against installed `libnds`/`calico` (switched ARM9↔ARM7 IPC to `calico` `PxiChannel_User0`, ARM7 RTC to `rtcReadRegister8`/`rtcWriteRegister8`, and `ctr_harness` shader rule to `$(bin2o)`).
 - [ ] *(Optional offline check)* Boot `nds/project-bifrost.nds` in **melonDS** (confirm Stage 1 local 3D scene spins and `[X]` displays the `VRAM_A` sync bar + data pixels without hanging when `RTCom` times out) and boot `ctr_harness/ctr_harness.3dsx` in **Azahar / Citra** (confirm 400×240 15:9 vs. 320×240 4:3 rendering).
 
 ### 2. Run the 4-Stage Hardware Bring-Up on Physical 3DS

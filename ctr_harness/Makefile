@@ -9,16 +9,16 @@ include $(DEVKITARM)/3ds_rules
 
 TARGET   := ctr_harness
 BUILD    := build
-SOURCES  := source ../../common/src
+SOURCES  := source ../common/src
 DATA     := data
-INCLUDES := source ../../common/include
+INCLUDES := source ../common/include
 
 APP_TITLE       := Project Bifrost 3DS Harness
 APP_DESCRIPTION := Native 400x240 GXFIFO + 15-bit VRAM_A Replay Engine
 APP_AUTHOR      := Matteo
 
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-CFLAGS   := -g -Wall -O2 -std=c99 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDE) -D__3DS__
+CFLAGS   := -g -Wall -O2 -std=gnu99 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDE) -D__3DS__
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
@@ -85,13 +85,11 @@ $(OUTPUT).3dsx : $(OUTPUT).elf $(OUTPUT).smdh
 $(OFILES_SOURCES) : $(HFILES)
 $(OUTPUT).elf : $(OFILES)
 
+.PRECIOUS: %.shbin
+
 %.shbin.o %_shbin.h : %.shbin
-	@echo $(notdir $<)
-	@$(bin2s) $< | $(AS) -o $*.shbin.o
-	@echo "extern const u8" `(echo $(notdir $*) | sed -e 's/^\([0-9]\)/_\1/' | tr . _)`"_end[];" > `(echo $(notdir $*) | tr . _)`_h
-	@echo "extern const u8" `(echo $(notdir $*) | sed -e 's/^\([0-9]\)/_\1/' | tr . _)`"[];" >> `(echo $(notdir $*) | tr . _)`_h
-	@echo "extern const u32" `(echo $(notdir $*) | sed -e 's/^\([0-9]\)/_\1/' | tr . _)`_size";" >> `(echo $(notdir $*) | tr . _)`_h
-	@mv `(echo $(notdir $*) | tr . _)`_h $*_shbin.h
+	$(SILENTMSG) $(notdir $<)
+	$(bin2o)
 
 -include $(DEPENDS)
 

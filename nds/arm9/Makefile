@@ -8,11 +8,11 @@ include $(DEVKITARM)/ds_rules
 
 TARGET   := arm9
 BUILD    := build
-SOURCES  := source ../../../common/src
-INCLUDES := source ../../../common/include
+SOURCES  := source ../../common/src
+INCLUDES := source ../../common/include
 
 ARCH     := -march=armv5te -mtune=arm946e-s
-CFLAGS   := -g -Wall -O2 -std=c99 -ffunction-sections -fdata-sections $(ARCH) $(INCLUDE) -DARM9
+CFLAGS   := -g -Wall -O2 -std=gnu99 -ffunction-sections -fdata-sections $(ARCH) $(INCLUDE) -DARM9
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=ds_arm9.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 

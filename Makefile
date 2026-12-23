@@ -41,6 +41,9 @@ test:
 	@if [ -f dumps/TwlBg.cxi ]; then \
 		python3 tools/twlbg_tool.py info dumps/TwlBg.cxi; \
 	fi
+	@if [ -f dumps/TwlBg_n3ds.cxi ]; then \
+		python3 tools/twlbg_tool.py info dumps/TwlBg_n3ds.cxi; \
+	fi
 
 arm11:
 	$(MAKE) -C arm11_plugin

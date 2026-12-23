@@ -2,12 +2,13 @@
 #
 # Targets that run on ANY machine with gcc + python3 + arm-none-eabi-binutils:
 #   make test        - Compile & run C99 host unit tests + verify TwlBg.cxi BLZ if present
-#   make arm11       - Assemble freestanding ARM11 RTCom plugin (0x00201000) & C header
+#   make arm11       - Assemble freestanding Thumb-1 ARM11 RTCom plugin (.text cave)
+#   make twlbg       - Embed arm11_plugin.bin into dumps/TwlBg*.cxi if present
 #
 # Targets requiring devkitPro (DEVKITARM=/opt/devkitpro/devkitARM):
 #   make nds         - Build dual-CPU NDS ROM (nds/project-bifrost.nds)
 #   make ctr         - Build standalone 3DS 400x240 harness (ctr_harness/ctr_harness.3dsx)
-#   make all         - Run host tests, build arm11 plugin, and build nds + ctr if DEVKITARM is set
+#   make all         - Run host tests, build arm11 + TwlBg CXIs, and build nds + ctr if DEVKITARM is set
 
 DEVKITPRO ?= /opt/devkitpro
 ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
@@ -15,9 +16,9 @@ ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
     export DEVKITARM ?= $(DEVKITPRO)/devkitARM
 endif
 
-.PHONY: all test arm11 nds ctr deploy clean
+.PHONY: all test arm11 twlbg nds ctr deploy clean
 
-all: test arm11
+all: test arm11 twlbg
 ifneq ($(strip $(DEVKITARM)),)
 	$(MAKE) nds
 	$(MAKE) ctr
@@ -48,7 +49,15 @@ test:
 arm11:
 	$(MAKE) -C arm11_plugin
 
-nds: arm11
+twlbg: arm11
+	@if [ -f dumps/TwlBg_n3ds.cxi ]; then \
+		python3 tools/twlbg_tool.py embed-plugin dumps/TwlBg_n3ds.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_n3ds_bifrost.cxi; \
+	fi
+	@if [ -f dumps/TwlBg.cxi ]; then \
+		python3 tools/twlbg_tool.py embed-plugin dumps/TwlBg.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_bifrost.cxi; \
+	fi
+
+nds:
 	$(MAKE) -C nds
 
 ctr:

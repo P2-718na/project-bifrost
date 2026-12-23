@@ -4,8 +4,9 @@
  * Dual-purpose NDS ARM7 firmware for Project Bifrost (calico / libnds v2):
  *  1) Runs standard calico system servers (keypad, VBlank, RTC, PM, block, touch).
  *  2) Drives the TWPatch RTCom bridge via calico's RTC API
- *     (RtcReg_ClockAdj / RtcReg_User) to upload our ARM11 plugin to TwlBg
- *     (0x00201000, RW data at 0x00202000) and execute RPC commands.
+ *     (RtcReg_ClockAdj / RtcReg_User) to communicate with our build-time
+ *     embedded Thumb-1 ARM11 plugin inside TwlBg.cxi .text (no runtime upload,
+ *     no svc 0x7A, no L1 D/I-cache coherency issues).
  *
  * Polarity note:
  *   calico shifts RTC bytes LSB-first while 3DS LGY_RTC (+0x12 ClockAdj and
@@ -19,13 +20,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "bifrost_protocol.h"
-#include "bifrost_arm11_blob.h"
 #include "../../include_ipc.h"
 
 /*
  * RTCom endpoints in TwlBg:
- *   - Old 3DS TwlBg.cxi     : RTCom @ 0x0031F328
- *   - New 3DS TwlBg_n3ds.cxi: RTCom @ 0x0031F580
+ *   - Old 3DS TwlBg.cxi     : RTCom @ 0x0031F328 (embedded plugin @ 0x003026BD)
+ *   - New 3DS TwlBg_n3ds.cxi: RTCom @ 0x0031F580 (embedded plugin @ 0x00302729)
  *
  * Register mapping (matches LGY_RTC +0x12 and +0x13):
  *   - RtcReg_ClockAdj (0x6) = LGY_RTC +0x12 (RTCom data/param & return byte)
@@ -33,6 +33,14 @@
  */
 static bool    s_rtc_bitrev    = true;
 static uint8_t s_last_rtc_user = 0x00u;
+
+static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
+    0x003008B2u,                 /* 0: N3DS DMPGL callsite (aligned 0x003008B0) */
+    BIFROST_ARM11_VRAM_HIT_ADDR, /* 1: 0x0020200C g_vram_hit_addr               */
+    BIFROST_ARM11_DATA_BASE,     /* 2: 0x00202000 g_call_count                  */
+    0x0031F63Cu,                 /* 3: N3DS RTCom plugin_base literal           */
+    0x00300862u                  /* 4: O3DS DMPGL callsite (aligned 0x00300860) */
+};
 
 static uint8_t bit_reverse8(uint8_t v) {
     uint8_t r = 0;
@@ -99,40 +107,64 @@ static bool rtcom_exec_rpc1(uint8_t sub_cmd, uint8_t *out_val) {
     return ok;
 }
 
+/*
+ * Multi-step CMD 0x44 PEEK32:
+ *   step 0    : 0x40 -> echoes 0x40
+ *   steps 1..4: addr LE bytes -> echoes each byte; step 4 reads *(u32*)(addr & ~3)
+ *   steps 5..8: 0x00 -> returns val LE bytes 0..3
+ */
+static bool rtcom_peek32(uint32_t addr, uint32_t *out_val) {
+    uint8_t rep = 0;
+    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_EXEC, BIFROST_RPC_PEEK32, &rep, 3000)) {
+        rtcom_end_transaction();
+        return false;
+    }
+    if (rep != BIFROST_RPC_PEEK32) {
+        rtcom_end_transaction();
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        uint8_t b = (uint8_t)((addr >> (i * 8)) & 0xFFu);
+        if (!rtcom_exchange_step(BIFROST_RTCOM_CONT_NEXT, b, &rep, 2000)) {
+            rtcom_end_transaction();
+            return false;
+        }
+    }
+    uint32_t val = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t b = 0;
+        if (!rtcom_exchange_step(BIFROST_RTCOM_CONT_NEXT, 0x00u, &b, 2000)) {
+            rtcom_end_transaction();
+            return false;
+        }
+        val |= ((uint32_t)b) << (i * 8);
+    }
+    rtcom_end_transaction();
+    if (out_val) {
+        *out_val = val;
+    }
+    return true;
+}
+
 static void emit_step(uint8_t mode_bit, uint8_t step_num, uint8_t ok, uint8_t info) {
     pxiSend(
         PxiChannel_User0,
         BIFROST_PACK_IPC_REPLY(BIFROST_IPC_EVT_STEP, ok, mode_bit | step_num, info)
     );
-    /* Give ARM9 several frames to redraw the Bottom Screen before running step */
     for (int f = 0; f < 3; f++) {
         threadWaitForVBlank();
     }
 }
 
 /*
- * Uploads g_bifrost_arm11_plugin[] to TwlBg 0x00201000, maps it executable via
- * CMD 0x42 (svc 0x7A AddCodeSegment(0x00201000, 0x1000)), and verifies live
- * execution with BIFROST_RPC_PING (0x10 -> 0xB1).
- *
- * `*out_aux` packs:
- *   bit 7     = detected polarity mode (1 = symmetric bit_reverse8, 0 = raw)
- *   bits 6..0 = step reached:
- *                 1 = Keepalive (CMD 0x83 -> 0x82)
- *                 2 = Upload body (CMD 0x41 + 0x81...)
- *                 3 = AddCodeSegment / RWX (CMD 0x42 -> svc 0x7A)
- *                 4 = Exec Ping (CMD 0x44, 0x10 -> 0xB1)
+ * Verifies connectivity with the build-time embedded ARM11 plugin:
+ *   Step 1: Keepalive (CMD 0x83 -> 0x82, auto-detects bitrev vs raw polarity)
+ *   Step 2: Exec Ping (CMD 0x44, 0x10 -> 0xB1)
  */
-static bool rtcom_upload_arm11_plugin(uint8_t *out_aux, uint8_t *out_val) {
-    /*
-     * RTCom CMD 0x41 writes step 0..3 to 0x00200FFC..0x00200FFF,
-     * and step 4 onwards directly to 0x00201000.
-     * Pre-pad stores little-endian 0x00001000 (matching +0x7C code page size).
-     */
-    static const uint8_t pre_pad[4] = { 0x00u, 0x10u, 0x00u, 0x00u };
+static bool rtcom_connect_embedded_plugin(uint8_t *out_aux, uint8_t *out_val) {
     uint8_t dummy = 0;
 
-    /* Step 1: Safe Keepalive (CMD 0x83 -> expects 0x82, touches NO memory/exec) */
+    /* Step 1: Safe Keepalive (CMD 0x83 -> expects 0x82) */
     s_rtc_bitrev = true;
     emit_step(0x80u, 1u, 1u, 0x00u);
 
@@ -140,7 +172,6 @@ static bool rtcom_upload_arm11_plugin(uint8_t *out_aux, uint8_t *out_val) {
     if (ka_ok) {
         rtcom_end_transaction();
     } else {
-        /* Retry with raw polarity in case mapping is not bitswapped */
         s_rtc_bitrev = false;
         emit_step(0x00u, 1u, 1u, s_last_rtc_user);
         ka_ok = rtcom_exchange_step(BIFROST_RTCOM_CMD_KEEPALIVE, 0x00u, &dummy, 600);
@@ -157,57 +188,17 @@ static bool rtcom_upload_arm11_plugin(uint8_t *out_aux, uint8_t *out_val) {
         return false;
     }
 
-    /* Step 2: Upload 4-byte pre-pad + plugin bytes via CMD 0x41 / CONT_NEXT 0x81 */
+    /* Step 2: Execute embedded Thumb-1 plugin via CMD 0x44 PING (0x10 -> 0xB1) */
     emit_step(mode_bit, 2u, 1u, BIFROST_RTCOM_STAT_DONE);
 
-    uint8_t up_reply = 0;
-    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_UPLOAD, pre_pad[0], &up_reply, 2000)) {
-        rtcom_end_transaction();
+    uint8_t ping_val = 0;
+    if (!rtcom_exec_rpc1(BIFROST_RPC_PING, &ping_val)) {
         *out_aux = mode_bit | 2u;
         *out_val = s_last_rtc_user;
         return false;
     }
-    for (int i = 1; i < 4; i++) {
-        if (!rtcom_exchange_step(BIFROST_RTCOM_CONT_NEXT, pre_pad[i], &dummy, 2000)) {
-            rtcom_end_transaction();
-            *out_aux = mode_bit | 2u;
-            *out_val = s_last_rtc_user;
-            return false;
-        }
-    }
-    for (size_t i = 0; i < sizeof(g_bifrost_arm11_plugin); i++) {
-        if (!rtcom_exchange_step(BIFROST_RTCOM_CONT_NEXT, g_bifrost_arm11_plugin[i], &dummy, 2000)) {
-            rtcom_end_transaction();
-            *out_aux = mode_bit | 2u;
-            *out_val = s_last_rtc_user;
-            return false;
-        }
-    }
-    rtcom_end_transaction();
 
-    /* Step 3: Trigger CMD 0x42 (ARM11 L1 D-cache eviction sweep, param_byte must be 0x00) */
-    emit_step(mode_bit, 3u, 1u, up_reply);
-
-    uint8_t rwx_reply = 0;
-    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_FLUSH_ICACHE, 0x00u, &rwx_reply, 3000)) {
-        rtcom_end_transaction();
-        *out_aux = mode_bit | 3u;
-        *out_val = s_last_rtc_user;
-        return false;
-    }
-    rtcom_end_transaction();
-
-    /* Step 4: Verify live ARM11 execution with BIFROST_RPC_PING (0x10 -> 0xB1) */
-    emit_step(mode_bit, 4u, 1u, rwx_reply);
-
-    uint8_t ping_val = 0;
-    if (!rtcom_exec_rpc1(BIFROST_RPC_PING, &ping_val)) {
-        *out_aux = mode_bit | 4u;
-        *out_val = s_last_rtc_user;
-        return false;
-    }
-
-    *out_aux = mode_bit | 4u;
+    *out_aux = mode_bit | 2u;
     *out_val = ping_val;
     return (ping_val == BIFROST_RPC_ACK_MAGIC);
 }
@@ -222,31 +213,21 @@ static void arm7_pxi_cb(void *user, u32 data) {
 }
 
 int main(void) {
-    /* Read settings from NVRAM */
     envReadNvramSettings();
-
-    /* Set up extended keypad server (X/Y/hinge) */
     keypadStartExtServer();
 
-    /* Configure and enable VBlank interrupt */
     lcdSetIrqMask(DISPSTAT_IE_ALL, DISPSTAT_IE_VBLANK);
     irqEnable(IRQ_VBLANK);
 
-    /* Set up RTC */
     rtcInit();
     rtcSyncTime();
 
-    /* Initialize power management */
     pmInit();
-
-    /* Set up block device peripherals */
     blkInit();
 
-    /* Set up touch screen driver */
     touchInit();
     touchStartServer(80, MAIN_THREAD_PRIO);
 
-    /* Register Project Bifrost ARM9 <-> ARM7 PXI handler */
     pxiSetHandler(PxiChannel_User0, arm7_pxi_cb, NULL);
 
     while (pmMainLoop()) {
@@ -257,7 +238,7 @@ int main(void) {
             uint32_t op = cmd & BIFROST_IPC_CMD_MASK;
             if (op == BIFROST_IPC_UPLOAD_PLUGIN) {
                 uint8_t aux = 0, val = 0;
-                bool ok = rtcom_upload_arm11_plugin(&aux, &val);
+                bool ok = rtcom_connect_embedded_plugin(&aux, &val);
                 pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(BIFROST_IPC_EVT_UPLOAD, ok ? 1 : 0, aux, val));
             } else if (op == BIFROST_IPC_PING_ARM11) {
                 uint8_t ping_val = 0, cnt_val = 0;
@@ -279,6 +260,26 @@ int main(void) {
                 uint8_t rep = 0;
                 bool ok = rtcom_exec_rpc1(rpc, &rep);
                 pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(BIFROST_IPC_EVT_HOOK, ok ? 1 : 0, enable, ok ? rep : s_last_rtc_user));
+            } else if (op == BIFROST_IPC_PEEK32) {
+                uint8_t idx = (uint8_t)(cmd & 0xFFu);
+                if (idx >= BIFROST_PEEK_PRESET_COUNT) {
+                    idx = 0u;
+                }
+                uint32_t val = 0;
+                bool ok = rtcom_peek32(k_peek_addrs[idx], &val);
+                if (ok) {
+                    pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
+                        BIFROST_IPC_EVT_PEEK_LO, 1u,
+                        (uint8_t)((val >> 8) & 0xFFu),
+                        (uint8_t)(val & 0xFFu)));
+                    pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
+                        BIFROST_IPC_EVT_PEEK_HI, 1u,
+                        (uint8_t)((val >> 24) & 0xFFu),
+                        (uint8_t)((val >> 16) & 0xFFu)));
+                } else {
+                    pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
+                        BIFROST_IPC_EVT_PEEK_HI, 0u, idx, s_last_rtc_user));
+                }
             }
         }
         threadWaitForVBlank();

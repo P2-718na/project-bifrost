@@ -51,9 +51,10 @@ from twlbg_tool import (  # noqa: E402
     RTCOM_SIGNATURE,
     STOCK_RTCOM_PLUGIN_BASE,
     blz_decompress,
+    embed_plugin_in_text,
     inspect_rtcom_plugin_base,
+    is_embedded_plugin_base,
     parse_ncch_and_exheader,
-    patch_rtcom_rwx,
     repack_cxi_bytes,
 )
 
@@ -396,11 +397,36 @@ def eject_sd_card(sd_root: Path) -> bool:
     return False
 
 
+def _embed_plugin_bytes_from_repo(orig_cxi: Path, out_cxi: Path) -> Path:
+    plugin_bin = REPO_ROOT / "arm11_plugin" / "build" / "arm11_plugin.bin"
+    if not plugin_bin.is_file():
+        raise FileNotFoundError(
+            f"Missing built ARM11 plugin binary: {plugin_bin} (run `make arm11` first)"
+        )
+    data = orig_cxi.read_bytes()
+    meta = parse_ncch_and_exheader(data)
+    raw_code = data[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+    decomp, _ = (
+        blz_decompress(raw_code, verify_inplace=True)
+        if meta["is_compressed"]
+        else (raw_code, 0)
+    )
+    patched_decomp, _ = embed_plugin_in_text(
+        decomp, plugin_bin.read_bytes(), text_va=meta["text"][0], thumb=True
+    )
+    final_cxi, _ = repack_cxi_bytes(data, patched_decomp)
+    out_cxi.parent.mkdir(parents=True, exist_ok=True)
+    out_cxi.write_bytes(final_cxi)
+    print(f"[+] Wrote Bifrost embedded-plugin TwlBg -> {out_cxi} ({len(final_cxi):,} B)")
+    return out_cxi
+
+
 def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) -> Path:
     """
-    Ensures `cxi_path` has the Bifrost RTCom RWX patch (plugin @ 0x0012F000).
-    If `cxi_path` still uses stock TWPatch 0x00201000 (XN on stock TWL_FIRM),
-    generates the patched CXI at `out_path` (or in-place with a `.stock_rtcom.bak` backup).
+    Ensures `cxi_path` has the Bifrost ARM11 plugin embedded directly in its
+    kernel-mapped .text cave (DsFatalError vtable region). If `cxi_path` still
+    uses stock TWPatch (0x00201000) or legacy dynamic RWX (0x0012F000), embeds
+    `arm11_plugin/build/arm11_plugin.bin` (saving `.stock_rtcom.bak` if in-place).
     """
     data = cxi_path.read_bytes()
     meta = parse_ncch_and_exheader(data)
@@ -414,38 +440,43 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
     if rt_off == -1:
         return cxi_path
 
-    pbase = inspect_rtcom_plugin_base(decomp, rt_off)
-    if pbase == BIFROST_RTCOM_PLUGIN_BASE:
+    pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
+    if is_embedded_plugin_base(decomp, pbase, text_va=meta["text"][0]):
         return cxi_path
 
     target = out_path if out_path is not None else cxi_path
-    if target == cxi_path:
-        bak = cxi_path.with_name(cxi_path.name + ".stock_rtcom.bak")
-        if not bak.is_file():
-            shutil.copy2(cxi_path, bak)
-            print(f"[*] Backed up stock-RTCom TwlBg.cxi -> {bak}")
+    bak = cxi_path.with_name(cxi_path.name + ".stock_rtcom.bak")
+    if target == cxi_path and pbase == STOCK_RTCOM_PLUGIN_BASE and not bak.is_file():
+        shutil.copy2(cxi_path, bak)
+        print(f"[*] Backed up stock-RTCom TwlBg.cxi -> {bak}")
 
-    print(
-        f"[*] Applying Bifrost RTCom RWX patch (0x{STOCK_RTCOM_PLUGIN_BASE:08X} -> "
-        f"0x{BIFROST_RTCOM_PLUGIN_BASE:08X}) to {cxi_path.name} ..."
-    )
-    src_sha = sha256_file(cxi_path)
+    src_for_embed = bak if (target == cxi_path and pbase == BIFROST_RTCOM_PLUGIN_BASE and bak.is_file()) else cxi_path
+    pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
+    print(f"[*] Upgrading {cxi_path.name} ({pbase_str}) to Bifrost embedded .text plugin ...")
+
+    src_sha = sha256_file(src_for_embed)
     for raw_cand, prebuilt_cand in (
         (REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi", REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"),
         (REPO_ROOT / "dumps" / "TwlBg.cxi", REPO_ROOT / "dumps" / "TwlBg_bifrost.cxi"),
     ):
         if raw_cand.is_file() and prebuilt_cand.is_file() and sha256_file(raw_cand) == src_sha:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(prebuilt_cand, target)
-            print(f"[+] Installed prebuilt Bifrost RWX TwlBg ({prebuilt_cand.name}) -> {target}")
-            return target
+            pb_data = prebuilt_cand.read_bytes()
+            pb_meta = parse_ncch_and_exheader(pb_data)
+            pb_raw = pb_data[pb_meta["code_start"] : pb_meta["code_start"] + pb_meta["code_size"]]
+            pb_dec, _ = (
+                blz_decompress(pb_raw, verify_inplace=True)
+                if pb_meta["is_compressed"]
+                else (pb_raw, 0)
+            )
+            pb_rt = pb_dec.find(RTCOM_SIGNATURE)
+            pb_base = inspect_rtcom_plugin_base(pb_dec, pb_rt, text_va=pb_meta["text"][0])
+            if is_embedded_plugin_base(pb_dec, pb_base, text_va=pb_meta["text"][0]):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(prebuilt_cand, target)
+                print(f"[+] Installed prebuilt embedded TwlBg ({prebuilt_cand.name}) -> {target}")
+                return target
 
-    patched_decomp, _ = patch_rtcom_rwx(decomp, text_va=meta["text"][0])
-    final_cxi, _ = repack_cxi_bytes(data, patched_decomp)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(final_cxi)
-    print(f"[+] Wrote Bifrost RWX TwlBg -> {target} ({len(final_cxi):,} B)")
-    return target
+    return _embed_plugin_bytes_from_repo(src_for_embed, target)
 
 
 def check_twlbg(twlbg_path: Path) -> None:
@@ -470,12 +501,18 @@ def check_twlbg(twlbg_path: Path) -> None:
         rt_off = decomp.find(RTCOM_SIGNATURE)
         if rt_off != -1:
             rt_va = meta["text"][0] + rt_off
-            pbase = inspect_rtcom_plugin_base(decomp, rt_off)
-            if pbase == BIFROST_RTCOM_PLUGIN_BASE:
+            pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
+            if is_embedded_plugin_base(decomp, pbase, text_va=meta["text"][0]):
+                mode = "Thumb-1" if (pbase & 1) else "ARM"
                 print(
                     f"\n[+] TwlBg check: {twlbg_path} OK "
                     f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
-                    f"Plugin RWX @ 0x{pbase:08X})"
+                    f"Embedded plugin @ 0x{pbase:08X} {mode})"
+                )
+            elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
+                print(
+                    f"\n[!] WARNING: {twlbg_path} has legacy dynamic RWX @ 0x{pbase:08X} "
+                    "(rebuild/redeploy with embedded .text plugin)!"
                 )
             else:
                 pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
@@ -566,11 +603,11 @@ def main() -> int:
     if args.twlbg_n3ds:
         raw_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi"
         bifrost_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"
-        twlbg_src = bifrost_n3ds if bifrost_n3ds.is_file() else ensure_bifrost_twlbg_cxi(raw_n3ds, bifrost_n3ds)
+        twlbg_src = ensure_bifrost_twlbg_cxi(bifrost_n3ds if bifrost_n3ds.is_file() else raw_n3ds, bifrost_n3ds)
     elif args.twlbg_o3ds:
         raw_o3ds = REPO_ROOT / "dumps" / "TwlBg.cxi"
         bifrost_o3ds = REPO_ROOT / "dumps" / "TwlBg_bifrost.cxi"
-        twlbg_src = bifrost_o3ds if bifrost_o3ds.is_file() else ensure_bifrost_twlbg_cxi(raw_o3ds, bifrost_o3ds)
+        twlbg_src = ensure_bifrost_twlbg_cxi(bifrost_o3ds if bifrost_o3ds.is_file() else raw_o3ds, bifrost_o3ds)
     elif args.twlbg:
         twlbg_src = args.twlbg.resolve()
 

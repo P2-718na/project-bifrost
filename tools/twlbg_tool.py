@@ -17,8 +17,9 @@ Usage:
   python3 tools/twlbg_tool.py extract     <TwlBg.cxi> <out_decomp.bin>
   python3 tools/twlbg_tool.py decompress  <in_comp.bin> <out_decomp.bin>
   python3 tools/twlbg_tool.py compress    <in_decomp.bin> <out_comp.bin>
-  python3 tools/twlbg_tool.py repack      <orig.cxi> <patched_decomp.bin> <out.cxi>
-  python3 tools/twlbg_tool.py patch-rtcom <orig.cxi> <out.cxi>
+  python3 tools/twlbg_tool.py repack       <orig.cxi> <patched_decomp.bin> <out.cxi>
+  python3 tools/twlbg_tool.py patch-rtcom  <orig.cxi> <out.cxi>
+  python3 tools/twlbg_tool.py embed-plugin <orig.cxi> <plugin.bin> <out.cxi>
 """
 
 import argparse
@@ -27,6 +28,9 @@ import struct
 from typing import Optional, Tuple
 
 RTCOM_SIGNATURE = bytes.fromhex("ffb44646774610e007b50321")
+DSFATAL_ANCHOR = b"DsFatalError.bclyt"
+DSFATAL_CAVE_OFFSET_FROM_ANCHOR = -0x150
+DSFATAL_CAVE_SIZE = 0x284  # 644 bytes
 STOCK_RTCOM_PLUGIN_BASE = 0x00201000
 BIFROST_RTCOM_PLUGIN_BASE = 0x0012F000
 BIFROST_INNER_END_VA = 0x00130000
@@ -285,7 +289,39 @@ def blz_compress(raw: bytes, prefix_keep: int = 0xB0C) -> bytes:
     )
 
 
-def inspect_rtcom_plugin_base(decomp: bytes, rtcom_off: int) -> Optional[int]:
+def find_dsfatal_cave(decomp: bytes, text_va: int = 0x00300000) -> Tuple[int, int, int]:
+    """
+    Locates the unused DsFatalError vtable code cave inside TwlBg.cxi .text.
+    Returns (cave_off, cave_va, cave_size).
+      - N3DS: string @ 0x00302878 -> cave @ 0x00302728 (644 B)
+      - O3DS: string @ 0x0030280C -> cave @ 0x003026BC (644 B)
+    If the anchor string was already overwritten by a previously embedded plugin,
+    recovers the cave address from RTCom's plugin_base literal.
+    """
+    idx = decomp.find(DSFATAL_ANCHOR)
+    if idx != -1:
+        cave_off = idx + DSFATAL_CAVE_OFFSET_FROM_ANCHOR
+        if cave_off < 0 or (cave_off % 4) != 0 or cave_off + DSFATAL_CAVE_SIZE > len(decomp):
+            raise ValueError(
+                f"Computed DsFatalError cave offset 0x{cave_off:X} is invalid or out of bounds."
+            )
+        return cave_off, text_va + cave_off, DSFATAL_CAVE_SIZE
+
+    rtcom_off = decomp.find(RTCOM_SIGNATURE)
+    if rtcom_off != -1:
+        end = min(len(decomp) - 3, rtcom_off + 0x100)
+        for off in range(rtcom_off, end, 2):
+            val = struct.unpack_from("<I", decomp, off)[0]
+            base = val & ~1
+            if 0x00302500 <= base < 0x00302A00:
+                cave_off = base - text_va
+                if 0 <= cave_off and cave_off + DSFATAL_CAVE_SIZE <= len(decomp):
+                    return cave_off, base, DSFATAL_CAVE_SIZE
+
+    raise ValueError("Could not locate 'DsFatalError.bclyt' anchor or embedded cave in TwlBg .code.")
+
+
+def inspect_rtcom_plugin_base(decomp: bytes, rtcom_off: int, text_va: int = 0x00300000) -> Optional[int]:
     if rtcom_off < 0:
         return None
     end = min(len(decomp) - 3, rtcom_off + 0x100)
@@ -293,7 +329,76 @@ def inspect_rtcom_plugin_base(decomp: bytes, rtcom_off: int) -> Optional[int]:
         val = struct.unpack_from("<I", decomp, off)[0]
         if val in (BIFROST_RTCOM_PLUGIN_BASE, STOCK_RTCOM_PLUGIN_BASE):
             return val
+        if 0x00302500 <= (val & ~1) < 0x00302A00:
+            return val
     return None
+
+
+def is_embedded_plugin_base(decomp: bytes, pbase: Optional[int], text_va: int = 0x00300000) -> bool:
+    if pbase is None:
+        return False
+    base = pbase & ~1
+    if not (0x00302500 <= base < 0x00302A00):
+        return False
+    off = base - text_va
+    if off < 0 or off + 4 > len(decomp):
+        return False
+    return decomp[off : off + 4] != b"\x00\x00\x00\x00"
+
+
+def embed_plugin_in_text(
+    decomp: bytes,
+    plugin_bytes: bytes,
+    text_va: int = 0x00300000,
+    thumb: bool = True,
+) -> Tuple[bytes, dict]:
+    """
+    Embeds a freestanding position-independent ARM11 plugin binary directly
+    into TwlBg's kernel-mapped R-X .text cave (DsFatalError vtable region)
+    and repoints TWPatch RTCom CMD 0x44's plugin_base literal to it.
+    Leaves startup_7a, .bss, and CMD 0x42 completely untouched.
+    """
+    buf = bytearray(decomp)
+    cave_off, cave_va, cave_size = find_dsfatal_cave(buf, text_va=text_va)
+    if len(plugin_bytes) == 0 or len(plugin_bytes) > cave_size:
+        raise ValueError(
+            f"Plugin size ({len(plugin_bytes)} B) must be between 1 and {cave_size} bytes."
+        )
+
+    buf[cave_off : cave_off + cave_size] = plugin_bytes.ljust(cave_size, b"\x00")
+
+    rtcom_off = buf.find(RTCOM_SIGNATURE)
+    if rtcom_off == -1:
+        raise ValueError("TWPatch RTCom signature not found in TwlBg .code.")
+
+    rt_end = min(len(buf) - 3, rtcom_off + 0x100)
+    pbase_off = None
+    old_pbase = None
+    for off in range(rtcom_off, rt_end + 4, 2):
+        val = struct.unpack_from("<I", buf, off)[0]
+        if val in (STOCK_RTCOM_PLUGIN_BASE, BIFROST_RTCOM_PLUGIN_BASE) or (
+            0x00302500 <= val < 0x00302A00
+        ):
+            pbase_off = off
+            old_pbase = val
+            break
+    if pbase_off is None:
+        raise ValueError("Could not locate RTCom plugin_base literal.")
+
+    new_pbase = cave_va | (1 if thumb else 0)
+    struct.pack_into("<I", buf, pbase_off, new_pbase)
+
+    info = {
+        "rtcom_va": text_va + rtcom_off,
+        "pbase_lit_va": text_va + pbase_off,
+        "cave_va": cave_va,
+        "cave_size": cave_size,
+        "plugin_size": len(plugin_bytes),
+        "old_plugin_base": old_pbase,
+        "new_plugin_base": new_pbase,
+        "thumb": thumb,
+    }
+    return bytes(buf), info
 
 
 def patch_rtcom_rwx(decomp: bytes, text_va: int = 0x00300000) -> Tuple[bytes, dict]:
@@ -455,11 +560,14 @@ def cmd_info(args):
     rtcom_off = decomp.find(RTCOM_SIGNATURE)
     if rtcom_off != -1:
         rtcom_va = t_a + rtcom_off
-        pbase = inspect_rtcom_plugin_base(decomp, rtcom_off)
-        if pbase == BIFROST_RTCOM_PLUGIN_BASE:
-            tag = f"Plugin RWX @ 0x{pbase:08X} [Bifrost RWX ready]"
+        pbase = inspect_rtcom_plugin_base(decomp, rtcom_off, text_va=t_a)
+        if is_embedded_plugin_base(decomp, pbase, text_va=t_a):
+            mode = "Thumb-1" if (pbase & 1) else "ARM"
+            tag = f"Plugin @ 0x{pbase:08X} ({mode}) [Bifrost embedded .text ready]"
+        elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
+            tag = f"Plugin RWX @ 0x{pbase:08X} [Legacy dynamic RWX — rebuild with embed-plugin]"
         elif pbase is not None:
-            tag = f"Plugin @ 0x{pbase:08X} [Stock XN — needs patch-rtcom]"
+            tag = f"Plugin @ 0x{pbase:08X} [Stock XN — needs embed-plugin]"
         else:
             tag = "Plugin base unknown"
         print(f"  TWPatch RTCom     : DETECTED at VAddr 0x{rtcom_va:08X} ({tag})")
@@ -549,6 +657,42 @@ def cmd_patch_rtcom(args):
     print(f"[+] Wrote Bifrost RWX TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
 
 
+def cmd_embed_plugin(args):
+    with open(args.orig_cxi, "rb") as f:
+        orig_cxi = f.read()
+    with open(args.plugin_bin, "rb") as f:
+        plugin_bytes = f.read()
+
+    meta = parse_ncch_and_exheader(orig_cxi)
+    code_raw = orig_cxi[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+    decomp, prefix = (
+        blz_decompress(code_raw, verify_inplace=True)
+        if meta["is_compressed"]
+        else (code_raw, 0)
+    )
+
+    patched_decomp, info = embed_plugin_in_text(
+        decomp,
+        plugin_bytes,
+        text_va=meta["text"][0],
+        thumb=not args.arm,
+    )
+    mode = "Thumb-1" if info["thumb"] else "ARM"
+    print(
+        f"[*] Embedded {info['plugin_size']} / {info['cave_size']} B ({mode}) into "
+        f".text cave @ 0x{info['cave_va']:08X}; "
+        f"RTCom @ 0x{info['rtcom_va']:08X} lit 0x{info['pbase_lit_va']:08X}: "
+        f"0x{info['old_plugin_base']:08X} -> 0x{info['new_plugin_base']:08X}"
+    )
+    print(f"[*] Recompressing 0x{len(patched_decomp):X} bytes (prefix 0x{prefix:X}) & verifying BLZ safety...")
+    final_cxi, code_len = repack_cxi_bytes(orig_cxi, patched_decomp)
+
+    with open(args.out_cxi, "wb") as f:
+        f.write(final_cxi)
+
+    print(f"[+] Wrote Bifrost embedded TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
+
+
 def main():
     p = argparse.ArgumentParser(description="BLZ-aware TwlBg.cxi inspection and patching utility")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -582,6 +726,13 @@ def main():
     p_prt.add_argument("orig_cxi")
     p_prt.add_argument("out_cxi")
     p_prt.set_defaults(func=cmd_patch_rtcom)
+
+    p_emb = sub.add_parser("embed-plugin")
+    p_emb.add_argument("orig_cxi")
+    p_emb.add_argument("plugin_bin")
+    p_emb.add_argument("out_cxi")
+    p_emb.add_argument("--arm", action="store_true", help="Mark entry as ARM instead of Thumb-1")
+    p_emb.set_defaults(func=cmd_embed_plugin)
 
     args = p.parse_args()
     args.func(args)

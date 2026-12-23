@@ -79,11 +79,14 @@ typedef enum {
 /* =========================================================================
  * 2. RTCom (LGY_RTC 0x1EC47100 <-> NDS ARM7 REG_RTC) Control & RPC Channel
  * =========================================================================
- * Matches Bifrost-patched TWPatch RTCom handler (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
- *   - 0x41: Upload byte to (0x0012EFFC + step_index) inside boot-mapped RWX segment
- *   - 0x42: User-mode L1 D-cache eviction sweep (returns 0x42 in +0x12)
- *   - 0x44: Execute ARM function uint8_t fn(uint8_t param, uint32_t step_idx)
- *           at 0x0012F000 and return 8-bit status via RTC_REG_CLKADJ (+0x12).
+ * Matches Bifrost-embedded TWPatch RTCom handler (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
+ *   - Plugin is embedded at build time inside TwlBg.cxi .text (DsFatalError
+ *     vtable cave, kernel-mapped R-X at boot — zero runtime upload or svc 0x7A):
+ *       * N3DS TwlBg_n3ds.cxi: 0x00302728 .. 0x003029AC (644 bytes, Thumb-1 | 1)
+ *       * O3DS TwlBg.cxi     : 0x003026BC .. 0x00302940 (644 bytes, Thumb-1 | 1)
+ *   - 0x44: Execute Thumb-1 function uint8_t fn(uint8_t param, uint32_t step_idx)
+ *           and return 8-bit status via RTC_REG_CLKADJ (+0x12). Multi-step calls
+ *           continue with CONT_NEXT (0x81).
  *   - 0x83: Keepalive (replies 0x82 and stays in RTCom loop)
  *   - 0xFE: End transaction (clears LGY_RTC +0x13 to 0x00 and exits RTCom)
  */
@@ -99,11 +102,9 @@ typedef enum {
 #define BIFROST_RTCOM_CMD_END          0xFEu
 #define BIFROST_RTCOM_CONT_END         BIFROST_RTCOM_CMD_END
 
-#define BIFROST_ARM11_PLUGIN_BASE      0x0012F000u /* Boot-mapped RWX code page   */
-#define BIFROST_ARM11_UPLOAD_BASE      0x0012EFFCu /* CMD 0x41 starts at base - 4 */
-#define BIFROST_ARM11_CODE_PAGE_SIZE   0x00001000u /* 4KB page-aligned for svc 0x7A */
+#define BIFROST_ARM11_CAVE_MAX_SIZE    644u        /* 0x284 bytes in .text cave   */
 #define BIFROST_ARM11_DATA_BASE        0x00202000u /* Dedicated RW data page      */
-#define BIFROST_ARM11_SIZE_FIELD_OFF   0x7Cu       /* *(u32*)(0x0020107C)         */
+#define BIFROST_ARM11_VRAM_HIT_ADDR    0x0020200Cu /* g_vram_hit_addr in RW page  */
 
 /* Sub-commands passed in `param` (step 0) of BIFROST_RTCOM_CMD_EXEC (0x44) */
 #define BIFROST_RPC_PING               0x10u /* Returns BIFROST_RPC_ACK_MAGIC     */
@@ -112,6 +113,7 @@ typedef enum {
 #define BIFROST_RPC_GET_LAST_FRAME_LO  0x21u /* Low byte of last decoded frame_id */
 #define BIFROST_RPC_ENABLE_DMPGL_HOOK  0x30u /* Read-only callsite sig verify (0x3A=N3DS, 0x3B=O3DS, 0xFE=mismatch) */
 #define BIFROST_RPC_DISABLE_DMPGL_HOOK 0x31u /* Clear signature status (returns 0x31) */
+#define BIFROST_RPC_PEEK32             0x40u /* Multi-step 32-bit ARM11 memory read (steps 1..4=addr LE, 5..8=val LE) */
 
 #define BIFROST_RPC_ACK_MAGIC          0xB1u /* 'B1' = Bifrost v1 online          */
 

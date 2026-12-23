@@ -1,15 +1,14 @@
 /*
  * nds/arm9/source/main.c
  *
- * Project Bifrost — NDS ARM9 Generic GXFIFO Producer & Interactive 4-Stage
- * Hardware Debugger:
- *   [Default / B] Stage 1: Local DS 3D Preview (blasts genuine packed GXFIFO
- *                          words directly to 0x04000400 REG_GXFIFO)
- *   [Button A]    Stage 2: Upload ARM11 Plugin (0x00201000) & RTCom Ping
- *   [Button X]    Stage 3: Toggle High-Bandwidth VRAM_A (MODE_FB0) -> LGYFB1
- *                          15-bit GXFIFO stream & query ARM11 VRAM telemetry
- *   [Button Y]    Stage 4: Toggle Opt-in RAM-only TwlBg DMPGL 400x240 Hook
- *   [Button L/R]           Toggle Widescreen 15:9 (400x240) vs 4:3 (320x240) flag
+ * Project Bifrost — NDS ARM9 Generic GXFIFO Producer & Interactive
+ * Hardware Debugger (with build-time embedded ARM11 RTCom plugin + PEEK32):
+ *   [Default / B] Stage 1: Local DS 3D Preview (REG_GXFIFO)
+ *   [Button A]    Stage 2: Connect & Ping embedded ARM11 RTCom plugin
+ *   [Button X]    Stage 3: Toggle VRAM_A (MODE_FB0) -> LGYFB1 15-bit stream
+ *   [Button Y]    Stage 4: Read-only TwlBg callsite signature check
+ *   [SELECT]               Cycle & run live ARM11 PEEK32 memory reader
+ *   [Button L/R]           Toggle Widescreen 15:9 (400x240) / 4:3 (320x240)
  */
 
 #include <calico.h>
@@ -30,10 +29,18 @@ typedef enum {
     TOP_MODE_LGYFB1_STREAM = 1
 } TopOutputMode;
 
-static volatile bool     s_arm11_uploaded  = false;
+static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
+    0x003008B2u,                 /* 0: N3DS callsite */
+    BIFROST_ARM11_VRAM_HIT_ADDR, /* 1: g_vram_hit    */
+    BIFROST_ARM11_DATA_BASE,     /* 2: g_call_count  */
+    0x0031F63Cu,                 /* 3: RTCom pbase   */
+    0x00300862u                  /* 4: O3DS callsite */
+};
+
+static volatile bool     s_arm11_connected = false;
 static volatile bool     s_rtcom_ok        = false;
 static volatile uint8_t  s_rtc_mode        = 0;
-static volatile uint8_t  s_upload_step     = 0;
+static volatile uint8_t  s_connect_step    = 0;
 static volatile uint8_t  s_step_info       = 0;
 static volatile uint8_t  s_last_ping_ack   = 0;
 static volatile uint8_t  s_arm11_calls     = 0;
@@ -45,6 +52,14 @@ static volatile uint8_t  s_last_evt        = 0;
 static volatile uint8_t  s_last_aux        = 0;
 static volatile uint8_t  s_last_res        = 0;
 static volatile uint32_t s_pxi_rx_cnt      = 0;
+
+static volatile uint8_t  s_peek_idx        = 0;
+static volatile bool     s_peek_ok         = false;
+static volatile bool     s_peek_has_val    = false;
+static volatile bool     s_peek_auto_vram  = false;
+static volatile bool     s_peek_auto_init  = false;
+static volatile uint32_t s_peek_val_lo     = 0;
+static volatile uint32_t s_peek_val        = 0;
 
 static uint32_t s_gxfifo_buf[1024];
 
@@ -63,27 +78,45 @@ static void arm9_pxi_cb(void *user, u32 val) {
 
     switch (evt) {
         case BIFROST_IPC_EVT_STEP:
-            s_rtc_mode       = (uint8_t)((aux >> 7) & 1u);
-            s_upload_step    = (uint8_t)(aux & 0x7Fu);
-            s_step_info      = res;
+            s_rtc_mode        = (uint8_t)((aux >> 7) & 1u);
+            s_connect_step    = (uint8_t)(aux & 0x7Fu);
+            s_step_info       = res;
             break;
         case BIFROST_IPC_EVT_UPLOAD:
-            s_rtc_mode       = (uint8_t)((aux >> 7) & 1u);
-            s_upload_step    = 0;
-            s_arm11_uploaded = (ok != 0u) && (res == BIFROST_RPC_ACK_MAGIC);
-            s_last_ping_ack  = res;
+            s_rtc_mode        = (uint8_t)((aux >> 7) & 1u);
+            s_connect_step    = 0;
+            s_arm11_connected = (ok != 0u) && (res == BIFROST_RPC_ACK_MAGIC);
+            s_last_ping_ack   = res;
+            if (s_arm11_connected) {
+                s_peek_auto_init = true;
+            }
             break;
         case BIFROST_IPC_EVT_PING:
-            s_last_ping_ack  = res;
-            s_arm11_calls    = aux;
+            s_last_ping_ack   = res;
+            s_arm11_calls     = aux;
             break;
         case BIFROST_IPC_EVT_PROBE:
-            s_probe_mask     = res;
-            s_hook_frames_lo = aux;
+            s_probe_mask      = res;
+            s_hook_frames_lo  = aux;
+            if ((ok != 0u) && (res & BIFROST_PROBE_FOUND_SYNC)) {
+                s_peek_auto_vram = true;
+            }
             break;
         case BIFROST_IPC_EVT_HOOK:
-            s_dmpgl_hook_on  = (ok != 0u) && (aux != 0u) && (res == 0x3Au || res == 0x3Bu);
-            s_last_hook_rc   = res;
+            s_dmpgl_hook_on   = (ok != 0u) && (aux != 0u) && (res == 0x3Au || res == 0x3Bu);
+            s_last_hook_rc    = res;
+            break;
+        case BIFROST_IPC_EVT_PEEK_LO:
+            s_peek_val_lo     = (((uint32_t)aux) << 8) | (uint32_t)res;
+            break;
+        case BIFROST_IPC_EVT_PEEK_HI:
+            s_peek_has_val    = true;
+            s_peek_ok         = (ok != 0u);
+            if (ok != 0u) {
+                s_peek_val    = ((((uint32_t)aux) << 24) | (((uint32_t)res) << 16)) | s_peek_val_lo;
+            } else {
+                s_peek_val    = (uint32_t)res;
+            }
             break;
         default:
             break;
@@ -102,7 +135,6 @@ static void setup_local_ds_3d_mode(void) {
 }
 
 static void setup_lgyfb1_vram_tunnel_mode(void) {
-    /* Map VRAM_A (0x06800000, 128KB) directly to Engine A LCD scanout -> LGYFB1 DMA */
     vramSetBankA(VRAM_A_LCD);
     videoSetMode(MODE_FB0);
 }
@@ -110,7 +142,6 @@ static void setup_lgyfb1_vram_tunnel_mode(void) {
 int main(void) {
     defaultExceptionHandler();
 
-    /* Bottom Screen = Interactive Diagnostic Console (uses VRAM_C so VRAM_A stays 100% free!) */
     videoSetModeSub(MODE_0_2D);
     vramSetBankC(VRAM_C_SUB_BG);
     consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
@@ -123,11 +154,12 @@ int main(void) {
 
     iprintf("\x1b[2J");
     iprintf("== PROJECT BIFROST (NDS->3DS) ==\n");
-    iprintf("[A] Upload & Ping ARM11 RTCom\n");
+    iprintf("[A] Connect & Ping ARM11 (Emb)\n");
     iprintf("[X] Toggle LGYFB1 VRAM_A Stream\n");
     iprintf("[B] Return to Local DS 3D\n");
     iprintf("[Y] Verify TwlBg Callsite Sig\n");
-    iprintf("[L] Aspect: 400x240 / 320x240\n");
+    iprintf("[SEL] Peek32 ARM11 Addr\n");
+    iprintf("[L/R] Aspect: 400x240 / 320x240\n");
     iprintf("--------------------------------");
 
     uint32_t frame = 0;
@@ -142,7 +174,7 @@ int main(void) {
         }
 
         if (kDown & KEY_A) {
-            if (!s_arm11_uploaded) {
+            if (!s_arm11_connected) {
                 pxiSend(PxiChannel_User0, BIFROST_IPC_UPLOAD_PLUGIN);
             } else {
                 pxiSend(PxiChannel_User0, BIFROST_IPC_PING_ARM11);
@@ -164,24 +196,39 @@ int main(void) {
             }
         }
         if (kDown & KEY_Y) {
-            if (!s_arm11_uploaded) {
-                s_last_hook_rc = 0xAAu; /* need [A] upload first */
+            if (!s_arm11_connected) {
+                s_last_hook_rc = 0xAAu;
             } else {
                 uint32_t next_state = s_dmpgl_hook_on ? 0u : 1u;
                 pxiSend(PxiChannel_User0, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
+            }
+        }
+        if (kDown & KEY_SELECT) {
+            if (s_arm11_connected) {
+                uint8_t next_idx = (uint8_t)((s_peek_idx + 1u) % BIFROST_PEEK_PRESET_COUNT);
+                s_peek_idx = next_idx;
+                pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | next_idx);
             }
         }
         if (kDown & (KEY_L | KEY_R)) {
             widescreen_15_9 = !widescreen_15_9;
         }
 
-        /* 1. Build genuine packed DS GXFIFO command stream for this frame */
+        if (s_peek_auto_init && s_arm11_connected) {
+            s_peek_auto_init = false;
+            s_peek_idx = BIFROST_PEEK_N3DS_CALLSITE;
+            pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | BIFROST_PEEK_N3DS_CALLSITE);
+        } else if (s_peek_auto_vram && s_arm11_connected) {
+            s_peek_auto_vram = false;
+            s_peek_idx = BIFROST_PEEK_VRAM_HIT_ADDR;
+            pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | BIFROST_PEEK_VRAM_HIT_ADDR);
+        }
+
         size_t gx_words = bifrost_build_demo_gxfifo_frame(s_gxfifo_buf, 1024, angle);
         uint16_t gx_bytes = (uint16_t)(gx_words * sizeof(uint32_t));
         angle += 1.5f;
         if (angle >= 360.0f) angle -= 360.0f;
 
-        /* 2. Dispatch either to local DS Geometry Engine or 15-bit VRAM_A -> LGYFB1 DMA */
         if (top_mode == TOP_MODE_LOCAL_3D) {
             for (size_t i = 0; i < gx_words; i++) {
                 REG_GXFIFO_RAW = s_gxfifo_buf[i];
@@ -190,7 +237,6 @@ int main(void) {
             uint16_t flags = BIFROST_FLAG_FRAME_END |
                 (widescreen_15_9 ? BIFROST_FLAG_WIDESCREEN_15_9 : BIFROST_FLAG_PILLARBOX_4_3);
 
-            /* Flush CPU data cache after encoding into VRAM_A (0x06800000) */
             bifrost_encode_vram_frame(
                 VRAM_A,
                 BIFROST_PKT_GXFIFO,
@@ -201,8 +247,7 @@ int main(void) {
             );
             DC_FlushRange(VRAM_A, BIFROST_VRAM_PIXELS * sizeof(uint16_t));
 
-            /* Poll ARM11 LGYFB1 VRAM probe once every 30 frames when connected */
-            if (s_arm11_uploaded && (frame % 30u == 15u)) {
+            if (s_arm11_connected && (frame % 30u == 15u)) {
                 pxiSend(PxiChannel_User0, BIFROST_IPC_PROBE_LGYFB1);
             }
         }
@@ -210,7 +255,7 @@ int main(void) {
         swiWaitForVBlank();
         frame++;
 
-        if ((frame & 3u) == 0u || s_upload_step > 0u) {
+        if ((frame & 3u) == 0u || s_connect_step > 0u) {
             iprintf("\x1b[9;1HMode     : %-20s",
                 (top_mode == TOP_MODE_LOCAL_3D) ? "LOCAL DS 3D (256p)" : "LGYFB1 VRAM_A 15-bit");
             iprintf("\x1b[10;1HAspect   : %-20s",
@@ -218,12 +263,12 @@ int main(void) {
             iprintf("\x1b[11;1HGX Stream: %u w (%u B)      ", (unsigned)gx_words, (unsigned)gx_bytes);
             iprintf("\x1b[12;1HFrame    : %-12lu", (unsigned long)frame);
 
-            if (s_arm11_uploaded) {
+            if (s_arm11_connected) {
                 iprintf("\x1b[14;1HARM11 RPC:\x1b[32mON 0x%02X M%u #%-3u\x1b[39m  ",
                     (unsigned)s_last_ping_ack, (unsigned)s_rtc_mode, (unsigned)s_arm11_calls);
-            } else if (s_upload_step > 0u) {
-                iprintf("\x1b[14;1HARM11 RPC:\x1b[33mSTEP %u/4 M%u r%02X\x1b[39m  ",
-                    (unsigned)s_upload_step, (unsigned)s_rtc_mode, (unsigned)s_step_info);
+            } else if (s_connect_step > 0u) {
+                iprintf("\x1b[14;1HARM11 RPC:\x1b[33mSTEP %u/2 M%u r%02X\x1b[39m  ",
+                    (unsigned)s_connect_step, (unsigned)s_rtc_mode, (unsigned)s_step_info);
             } else if (s_pxi_rx_cnt > 0u) {
                 iprintf("\x1b[14;1HARM11 RPC:\x1b[31mERR %u s%02X r%02X\x1b[39m   ",
                     s_rtcom_ok ? 1u : 0u, (unsigned)s_last_aux, (unsigned)s_last_res);
@@ -251,7 +296,20 @@ int main(void) {
             iprintf("\x1b[16;1HTwlBg Sig: %s rc=%02X F=%-3u  ",
                 sig_label,
                 (unsigned)s_last_hook_rc, (unsigned)s_hook_frames_lo);
-            iprintf("\x1b[17;1HPXI / Key: rx=%-3lu e=%u k=%04lX ",
+
+            uint32_t peek_addr = k_peek_addrs[s_peek_idx];
+            if (s_peek_has_val && s_peek_ok) {
+                iprintf("\x1b[17;1HPeek32   : %08lX=%08lX",
+                    (unsigned long)(peek_addr & ~3u), (unsigned long)s_peek_val);
+            } else if (s_peek_has_val) {
+                iprintf("\x1b[17;1HPeek32   :\x1b[31mERR r%02lX @%08lX\x1b[39m",
+                    (unsigned long)s_peek_val, (unsigned long)(peek_addr & ~3u));
+            } else {
+                iprintf("\x1b[17;1HPeek32   : %08lX [SEL]   ",
+                    (unsigned long)(peek_addr & ~3u));
+            }
+
+            iprintf("\x1b[18;1HPXI / Key: rx=%-3lu e=%u k=%04lX ",
                 (unsigned long)s_pxi_rx_cnt, (unsigned)s_last_evt, (unsigned long)last_keys);
         }
     }

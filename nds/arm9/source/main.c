@@ -32,11 +32,17 @@ typedef enum {
 
 static volatile bool     s_arm11_uploaded  = false;
 static volatile bool     s_rtcom_ok        = false;
+static volatile uint8_t  s_rtc_mode        = 0;
 static volatile uint8_t  s_last_ping_ack   = 0;
 static volatile uint8_t  s_arm11_calls     = 0;
 static volatile uint8_t  s_probe_mask      = 0;
 static volatile uint8_t  s_hook_frames_lo  = 0;
 static volatile bool     s_dmpgl_hook_on   = false;
+static volatile uint8_t  s_last_hook_rc    = 0;
+static volatile uint8_t  s_last_evt        = 0;
+static volatile uint8_t  s_last_aux        = 0;
+static volatile uint8_t  s_last_res        = 0;
+static volatile uint32_t s_pxi_rx_cnt      = 0;
 
 static uint32_t s_gxfifo_buf[1024];
 
@@ -48,9 +54,14 @@ static void arm9_pxi_cb(void *user, u32 val) {
     uint8_t res = (uint8_t)(val & 0xFFu);
 
     s_rtcom_ok = (ok != 0u);
+    s_last_evt = evt;
+    s_last_aux = aux;
+    s_last_res = res;
+    s_pxi_rx_cnt++;
 
     switch (evt) {
         case BIFROST_IPC_EVT_UPLOAD:
+            s_rtc_mode       = (uint8_t)((aux >> 7) & 1u);
             s_arm11_uploaded = (ok != 0u) && (res == BIFROST_RPC_ACK_MAGIC);
             s_last_ping_ack  = res;
             break;
@@ -63,7 +74,8 @@ static void arm9_pxi_cb(void *user, u32 val) {
             s_hook_frames_lo = aux;
             break;
         case BIFROST_IPC_EVT_HOOK:
-            s_dmpgl_hook_on  = (ok != 0u) && (aux != 0u);
+            s_dmpgl_hook_on  = (ok != 0u) && (aux != 0u) && (res == 0x30u);
+            s_last_hook_rc   = res;
             break;
         default:
             break;
@@ -111,11 +123,15 @@ int main(void) {
     iprintf("--------------------------------");
 
     uint32_t frame = 0;
+    uint32_t last_keys = 0;
     float angle = 0.0f;
 
     while (pmMainLoop()) {
         scanKeys();
         uint32_t kDown = keysDown();
+        if (kDown != 0u) {
+            last_keys = kDown;
+        }
 
         if (kDown & KEY_A) {
             if (!s_arm11_uploaded) {
@@ -184,26 +200,31 @@ int main(void) {
 
         if ((frame & 3u) == 0u) {
             iprintf("\x1b[9;1HMode     : %-20s",
-                (top_mode == TOP_MODE_LOCAL_3D) ? "LOCAL DS 3D (256x192)" : "LGYFB1 STREAM (VRAM_A)");
+                (top_mode == TOP_MODE_LOCAL_3D) ? "LOCAL DS 3D (256p)" : "LGYFB1 VRAM_A 15-bit");
             iprintf("\x1b[10;1HAspect   : %-20s",
                 widescreen_15_9 ? "400x240 Widescreen" : "320x240 Exact 4:3");
-            iprintf("\x1b[11;1HGX Stream: %u words (%u B)    ", (unsigned)gx_words, (unsigned)gx_bytes);
+            iprintf("\x1b[11;1HGX Stream: %u w (%u B)      ", (unsigned)gx_words, (unsigned)gx_bytes);
             iprintf("\x1b[12;1HFrame    : %-12lu", (unsigned long)frame);
 
             if (s_arm11_uploaded) {
-                iprintf("\x1b[14;1HARM11 RPC: \x1b[32mONLINE (ACK 0x%02X #%u)\x1b[39m ",
-                    (unsigned)s_last_ping_ack, (unsigned)s_arm11_calls);
-            } else if (s_last_ping_ack != 0u || !s_rtcom_ok) {
-                iprintf("\x1b[14;1HARM11 RPC: \x1b[33mWAIT / press [A]    \x1b[39m");
+                iprintf("\x1b[14;1HARM11 RPC:\x1b[32mON 0x%02X M%u #%-3u\x1b[39m  ",
+                    (unsigned)s_last_ping_ack, (unsigned)s_rtc_mode, (unsigned)s_arm11_calls);
+            } else if (s_pxi_rx_cnt > 0u) {
+                iprintf("\x1b[14;1HARM11 RPC:\x1b[31mERR %u s%02X r%02X\x1b[39m   ",
+                    s_rtcom_ok ? 1u : 0u, (unsigned)s_last_aux, (unsigned)s_last_res);
+            } else {
+                iprintf("\x1b[14;1HARM11 RPC:\x1b[33mWAIT / press [A]\x1b[39m ");
             }
 
-            iprintf("\x1b[15;1HLGYFB1   : Sync=%d Tile=%d BFR1=%d ",
+            iprintf("\x1b[15;1HLGYFB1   : S=%d T=%d B=%d        ",
                 (s_probe_mask & BIFROST_PROBE_FOUND_SYNC)   ? 1 : 0,
                 (s_probe_mask & BIFROST_PROBE_MORTON_TILED) ? 1 : 0,
                 (s_probe_mask & BIFROST_PROBE_FOUND_MAGIC)  ? 1 : 0);
-            iprintf("\x1b[16;1HDMPGL Hk : %s (FrmLo %-3u)  ",
-                s_dmpgl_hook_on ? "\x1b[32mACTIVE\x1b[39m" : "OFF   ",
-                (unsigned)s_hook_frames_lo);
+            iprintf("\x1b[16;1HDMPGL Hk : %s rc=%02X Frm=%-3u ",
+                s_dmpgl_hook_on ? "\x1b[32mON \x1b[39m" : "OFF",
+                (unsigned)s_last_hook_rc, (unsigned)s_hook_frames_lo);
+            iprintf("\x1b[17;1HPXI / Key: rx=%-3lu e=%u k=%04lX ",
+                (unsigned long)s_pxi_rx_cnt, (unsigned)s_last_evt, (unsigned long)last_keys);
         }
     }
 

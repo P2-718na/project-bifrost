@@ -1,0 +1,194 @@
+#ifndef BIFROST_GXFIFO_H
+#define BIFROST_GXFIFO_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* =========================================================================
+ * Nintendo DS Hardware GXFIFO (0x04000400) Command Opcodes & State Machine
+ * ========================================================================= */
+
+#define GX_CMD_NOP             0x00u
+#define GX_CMD_MTX_MODE        0x10u
+#define GX_CMD_MTX_PUSH        0x11u
+#define GX_CMD_MTX_POP         0x12u
+#define GX_CMD_MTX_STORE       0x13u
+#define GX_CMD_MTX_RESTORE     0x14u
+#define GX_CMD_MTX_IDENTITY    0x15u
+#define GX_CMD_MTX_LOAD_4x4    0x16u
+#define GX_CMD_MTX_LOAD_4x3    0x17u
+#define GX_CMD_MTX_MULT_4x4    0x18u
+#define GX_CMD_MTX_MULT_4x3    0x19u
+#define GX_CMD_MTX_MULT_3x3    0x1Au
+#define GX_CMD_MTX_SCALE       0x1Bu
+#define GX_CMD_MTX_TRANS       0x1Cu
+
+#define GX_CMD_COLOR           0x20u
+#define GX_CMD_NORMAL          0x21u
+#define GX_CMD_TEXCOORD        0x22u
+#define GX_CMD_VTX_16          0x23u
+#define GX_CMD_VTX_10          0x24u
+#define GX_CMD_VTX_XY          0x25u
+#define GX_CMD_VTX_XZ          0x26u
+#define GX_CMD_VTX_YZ          0x27u
+#define GX_CMD_VTX_DIFF        0x28u
+#define GX_CMD_POLYGON_ATTR    0x29u
+#define GX_CMD_TEXIMAGE_PARAM  0x2Au
+#define GX_CMD_PLTT_BASE       0x2Bu
+
+#define GX_CMD_DIF_AMB         0x30u
+#define GX_CMD_SPE_EMI         0x31u
+#define GX_CMD_LIGHT_VECTOR    0x32u
+#define GX_CMD_LIGHT_COLOR     0x33u
+#define GX_CMD_SHININESS       0x34u
+
+#define GX_CMD_BEGIN_VTXS      0x40u
+#define GX_CMD_END_VTXS        0x41u
+#define GX_CMD_SWAP_BUFFERS    0x50u
+#define GX_CMD_VIEWPORT        0x60u
+
+/* Matrix modes (MTX_MODE parameter & 3) */
+#define GX_MTX_MODE_PROJECTION 0u
+#define GX_MTX_MODE_POSITION   1u
+#define GX_MTX_MODE_POS_VECTOR 2u
+#define GX_MTX_MODE_TEXTURE    3u
+
+/* Primitive types (BEGIN_VTXS parameter & 3) */
+#define GX_PRIM_TRIANGLES      0u
+#define GX_PRIM_QUADS          1u
+#define GX_PRIM_TRI_STRIP      2u
+#define GX_PRIM_QUAD_STRIP     3u
+
+/* DS Fixed-point helpers (1.19.12 fx32 and 1.3.12 v16) */
+#define BIFROST_FX32_ONE       4096
+#define BIFROST_FLOAT_TO_FX32(f) ((int32_t)((f) * 4096.0f))
+#define BIFROST_FX32_TO_FLOAT(x) ((float)(x) * (1.0f / 4096.0f))
+#define BIFROST_FLOAT_TO_V16(f)  ((int16_t)((f) * 4096.0f))
+
+/* 3DS Target Aspect-Ratio Projection Modes */
+typedef enum {
+    BIFROST_ASPECT_WIDESCREEN_400x240 = 0, /* True 15:9 widescreen: proj[0] *= 0.8f */
+    BIFROST_ASPECT_PILLARBOX_320x240  = 1, /* Exact 4:3 centered: unmodified proj   */
+    BIFROST_ASPECT_STRETCH_400x240    = 2  /* Stretched 4:3 across 400x240          */
+} BifrostAspectMode;
+
+typedef struct {
+    float m[16]; /* DS row-vector layout: rows 0..2 = X,Y,Z basis; row 3 = translation */
+} BifrostMtx4x4;
+
+/* Output triangulated vertex in View Space (pre-multiplied by active DS ModelView) */
+typedef struct {
+    float x, y, z;
+    float r, g, b, a;
+    float u, v;
+} BifrostTriVertex;
+
+#define BIFROST_MV_STACK_DEPTH 32u
+
+typedef struct {
+    uint32_t mtx_mode;
+
+    BifrostMtx4x4 proj_curr;
+    BifrostMtx4x4 proj_store;
+
+    BifrostMtx4x4 pos_curr;
+    BifrostMtx4x4 pos_stack[BIFROST_MV_STACK_DEPTH];
+    uint32_t      pos_sp;
+
+    BifrostMtx4x4 tex_curr;
+
+    /* Active vertex attributes */
+    float cur_x, cur_y, cur_z; /* Untransformed local position (for VTX_XY/XZ/YZ/DIFF) */
+    float cur_r, cur_g, cur_b, cur_a;
+    float cur_u, cur_v;
+    uint32_t polygon_attr;
+    uint32_t teximage_param;
+    uint32_t pltt_base;
+    uint32_t viewport;
+    uint32_t swap_flags;
+    bool     frame_swapped;
+
+    /* Primitive assembly staging ring (holds up to 4 view-space vertices) */
+    bool             in_begin;
+    uint32_t         prim_type;
+    uint32_t         prim_vtx_count;
+    BifrostTriVertex staging[4];
+} BifrostGxState;
+
+/* =========================================================================
+ * Decoder / State Machine API
+ * ========================================================================= */
+
+void   bifrost_gx_init(BifrostGxState *st);
+void   bifrost_gx_reset_frame(BifrostGxState *st);
+size_t bifrost_gx_cmd_param_words(uint8_t cmd);
+
+/*
+ * Executes a buffer of packed 32-bit DS GXFIFO words, transforming vertices by
+ * the active DS ModelView matrix and emitting triangulated GPU_TRIANGLES
+ * vertices into `out_tris` (up to `max_tris_verts`, multiple of 3).
+ * Returns total number of triangle vertices emitted.
+ */
+size_t bifrost_gx_execute(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts
+);
+
+/*
+ * Exports the active Projection matrix adjusted for the 3DS screen in
+ * column-vector row-major order (`out_rows[row][col]`, matching PICA200 `dp4`
+ * vertex shader rows: outpos.x = dot(row0, v_view), etc.).
+ */
+void bifrost_gx_get_pica_projection(
+    const BifrostGxState *st,
+    BifrostAspectMode aspect,
+    float out_rows[4][4]
+);
+
+/* =========================================================================
+ * Packed GXFIFO Command Stream Builder (Used by NDS Producer & Host Tests)
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t *buf;
+    size_t    cap;
+    size_t    len;
+    /* Open 4-command pack state */
+    size_t    pack_idx;
+    unsigned  pack_slot; /* 0..4 */
+} BifrostGxWriter;
+
+void bifrost_gxw_init(BifrostGxWriter *w, uint32_t *buf, size_t cap_words);
+void bifrost_gxw_cmd(BifrostGxWriter *w, uint8_t cmd, const uint32_t *params, size_t param_count);
+void bifrost_gxw_flush_pack(BifrostGxWriter *w);
+
+/* Convenience emitters producing genuine DS GXFIFO hardware command words */
+void bifrost_gxw_mtx_mode(BifrostGxWriter *w, uint32_t mode);
+void bifrost_gxw_mtx_push(BifrostGxWriter *w);
+void bifrost_gxw_mtx_pop(BifrostGxWriter *w, int32_t count);
+void bifrost_gxw_mtx_identity(BifrostGxWriter *w);
+void bifrost_gxw_mtx_perspective(BifrostGxWriter *w, float fov_y_deg, float aspect, float z_near, float z_far);
+void bifrost_gxw_mtx_trans(BifrostGxWriter *w, float x, float y, float z);
+void bifrost_gxw_mtx_scale(BifrostGxWriter *w, float x, float y, float z);
+void bifrost_gxw_mtx_rot_xyz_deg(BifrostGxWriter *w, float rx_deg, float ry_deg, float rz_deg);
+void bifrost_gxw_polygon_attr(BifrostGxWriter *w, uint32_t attr);
+void bifrost_gxw_begin(BifrostGxWriter *w, uint32_t prim_type);
+void bifrost_gxw_end(BifrostGxWriter *w);
+void bifrost_gxw_color_rgb8(BifrostGxWriter *w, uint8_t r, uint8_t g, uint8_t b);
+void bifrost_gxw_vtx16(BifrostGxWriter *w, float x, float y, float z);
+void bifrost_gxw_vtx_diff(BifrostGxWriter *w, float dx, float dy, float dz);
+void bifrost_gxw_swap_buffers(BifrostGxWriter *w, uint32_t flags);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BIFROST_GXFIFO_H */

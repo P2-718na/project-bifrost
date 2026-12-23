@@ -1,0 +1,35 @@
+# Proprietary firmware / external binary dumps (NEVER commit)
+dumps/
+*.cxi
+*.cia
+*.3ds
+*.nds
+*.srl
+*.3dsx
+*.smdh
+*.firm
+
+# Build outputs & object files
+build/
+**/build/
+*.o
+*.d
+*.elf
+*.map
+*.bin
+*.vram
+*.shbin
+*.shbin.h
+*_shbin.h
+
+# Host test binaries
+tests/test_runner
+tests/test_runner.exe
+
+# Editor / OS clutter
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

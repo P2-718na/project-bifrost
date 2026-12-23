@@ -1,0 +1,681 @@
+#include "bifrost_gxfifo.h"
+#include <math.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static void mtx_set_identity(BifrostMtx4x4 *mtx) {
+    memset(mtx->m, 0, sizeof(mtx->m));
+    mtx->m[0]  = 1.0f;
+    mtx->m[5]  = 1.0f;
+    mtx->m[10] = 1.0f;
+    mtx->m[15] = 1.0f;
+}
+
+/*
+ * DS hardware matrix multiplication:
+ * In DS row-vector convention (v' = v * Current), pushing a local transform L
+ * pre-multiplies L onto Current: Current_new = L * Current_old
+ * (identical in memory to column-major OpenGL glMultMatrixf: C_col * L_col).
+ */
+static void mtx_pre_multiply(BifrostMtx4x4 *curr, const BifrostMtx4x4 *local) {
+    BifrostMtx4x4 res;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            res.m[r * 4 + c] =
+                local->m[r * 4 + 0] * curr->m[0 * 4 + c] +
+                local->m[r * 4 + 1] * curr->m[1 * 4 + c] +
+                local->m[r * 4 + 2] * curr->m[2 * 4 + c] +
+                local->m[r * 4 + 3] * curr->m[3 * 4 + c];
+        }
+    }
+    *curr = res;
+}
+
+static BifrostMtx4x4 *active_mtx(BifrostGxState *st) {
+    switch (st->mtx_mode & 3u) {
+        case GX_MTX_MODE_PROJECTION: return &st->proj_curr;
+        case GX_MTX_MODE_TEXTURE:    return &st->tex_curr;
+        default:                     return &st->pos_curr;
+    }
+}
+
+void bifrost_gx_init(BifrostGxState *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    mtx_set_identity(&st->proj_curr);
+    mtx_set_identity(&st->proj_store);
+    mtx_set_identity(&st->pos_curr);
+    for (uint32_t i = 0; i < BIFROST_MV_STACK_DEPTH; i++) {
+        mtx_set_identity(&st->pos_stack[i]);
+    }
+    mtx_set_identity(&st->tex_curr);
+    st->cur_r = 1.0f;
+    st->cur_g = 1.0f;
+    st->cur_b = 1.0f;
+    st->cur_a = 1.0f;
+    st->polygon_attr = (31u << 16); /* Opaque alpha 31 */
+}
+
+void bifrost_gx_reset_frame(BifrostGxState *st) {
+    if (!st) return;
+    st->frame_swapped = false;
+    st->in_begin = false;
+    st->prim_vtx_count = 0;
+}
+
+size_t bifrost_gx_cmd_param_words(uint8_t cmd) {
+    switch (cmd) {
+        case GX_CMD_NOP:            return 0;
+        case GX_CMD_MTX_MODE:       return 1;
+        case GX_CMD_MTX_PUSH:       return 0;
+        case GX_CMD_MTX_POP:        return 1;
+        case GX_CMD_MTX_STORE:      return 1;
+        case GX_CMD_MTX_RESTORE:    return 1;
+        case GX_CMD_MTX_IDENTITY:   return 0;
+        case GX_CMD_MTX_LOAD_4x4:   return 16;
+        case GX_CMD_MTX_LOAD_4x3:   return 12;
+        case GX_CMD_MTX_MULT_4x4:   return 16;
+        case GX_CMD_MTX_MULT_4x3:   return 12;
+        case GX_CMD_MTX_MULT_3x3:   return 9;
+        case GX_CMD_MTX_SCALE:      return 3;
+        case GX_CMD_MTX_TRANS:      return 3;
+        case GX_CMD_COLOR:          return 1;
+        case GX_CMD_NORMAL:         return 1;
+        case GX_CMD_TEXCOORD:       return 1;
+        case GX_CMD_VTX_16:         return 2;
+        case GX_CMD_VTX_10:         return 1;
+        case GX_CMD_VTX_XY:         return 1;
+        case GX_CMD_VTX_XZ:         return 1;
+        case GX_CMD_VTX_YZ:         return 1;
+        case GX_CMD_VTX_DIFF:       return 1;
+        case GX_CMD_POLYGON_ATTR:   return 1;
+        case GX_CMD_TEXIMAGE_PARAM: return 1;
+        case GX_CMD_PLTT_BASE:      return 1;
+        case GX_CMD_DIF_AMB:        return 1;
+        case GX_CMD_SPE_EMI:        return 1;
+        case GX_CMD_LIGHT_VECTOR:   return 1;
+        case GX_CMD_LIGHT_COLOR:    return 1;
+        case GX_CMD_SHININESS:      return 32;
+        case GX_CMD_BEGIN_VTXS:     return 1;
+        case GX_CMD_END_VTXS:       return 0;
+        case GX_CMD_SWAP_BUFFERS:   return 1;
+        case GX_CMD_VIEWPORT:       return 1;
+        default:                    return 0;
+    }
+}
+
+static void emit_tri(
+    BifrostTriVertex *out_tris,
+    size_t max_verts,
+    size_t *out_count,
+    const BifrostTriVertex *a,
+    const BifrostTriVertex *b,
+    const BifrostTriVertex *c
+) {
+    if (*out_count + 3u <= max_verts) {
+        out_tris[*out_count + 0u] = *a;
+        out_tris[*out_count + 1u] = *b;
+        out_tris[*out_count + 2u] = *c;
+        *out_count += 3u;
+    }
+}
+
+static void submit_current_vertex(
+    BifrostGxState *st,
+    BifrostTriVertex *out_tris,
+    size_t max_verts,
+    size_t *out_count
+) {
+    if (!st->in_begin) {
+        return;
+    }
+
+    /* Transform local vertex into View Space by active Position (ModelView) matrix */
+    const float *m = st->pos_curr.m;
+    const float lx = st->cur_x;
+    const float ly = st->cur_y;
+    const float lz = st->cur_z;
+
+    BifrostTriVertex tv;
+    tv.x = lx * m[0] + ly * m[4] + lz * m[8]  + m[12];
+    tv.y = lx * m[1] + ly * m[5] + lz * m[9]  + m[13];
+    tv.z = lx * m[2] + ly * m[6] + lz * m[10] + m[14];
+    tv.r = st->cur_r;
+    tv.g = st->cur_g;
+    tv.b = st->cur_b;
+    tv.a = st->cur_a;
+    tv.u = st->cur_u;
+    tv.v = st->cur_v;
+
+    uint32_t n = st->prim_vtx_count;
+
+    switch (st->prim_type & 3u) {
+        case GX_PRIM_TRIANGLES: {
+            uint32_t slot = n % 3u;
+            st->staging[slot] = tv;
+            if (slot == 2u) {
+                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &st->staging[2]);
+            }
+            break;
+        }
+        case GX_PRIM_QUADS: {
+            uint32_t slot = n % 4u;
+            st->staging[slot] = tv;
+            if (slot == 3u) {
+                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &st->staging[2]);
+                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[2], &st->staging[3]);
+            }
+            break;
+        }
+        case GX_PRIM_TRI_STRIP: {
+            if (n < 2u) {
+                st->staging[n] = tv;
+            } else {
+                if ((n & 1u) == 0u) {
+                    emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &tv);
+                } else {
+                    emit_tri(out_tris, max_verts, out_count, &st->staging[1], &st->staging[0], &tv);
+                }
+                st->staging[0] = st->staging[1];
+                st->staging[1] = tv;
+            }
+            break;
+        }
+        case GX_PRIM_QUAD_STRIP: {
+            if (n < 3u) {
+                st->staging[n] = tv;
+            } else if ((n & 1u) == 1u) {
+                /* Pair (v0=staging[0], v1=staging[1]) with (v2=staging[2], v3=tv) */
+                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &tv);
+                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &tv, &st->staging[2]);
+                st->staging[0] = st->staging[2];
+                st->staging[1] = tv;
+            } else {
+                st->staging[2] = tv;
+            }
+            break;
+        }
+    }
+
+    st->prim_vtx_count = n + 1u;
+}
+
+static inline float sign_extend_10bit(uint32_t raw10, float scale) {
+    int32_t s = (int32_t)(raw10 & 0x3FFu);
+    if (s & 0x200) {
+        s -= 0x400;
+    }
+    return (float)s * scale;
+}
+
+static void execute_single_cmd(
+    BifrostGxState *st,
+    uint8_t cmd,
+    const uint32_t *p,
+    BifrostTriVertex *out_tris,
+    size_t max_verts,
+    size_t *out_count
+) {
+    switch (cmd) {
+        case GX_CMD_NOP:
+            break;
+
+        case GX_CMD_MTX_MODE:
+            st->mtx_mode = p[0] & 3u;
+            break;
+
+        case GX_CMD_MTX_PUSH:
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
+                st->proj_store = st->proj_curr;
+            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+                if (st->pos_sp < BIFROST_MV_STACK_DEPTH) {
+                    st->pos_stack[st->pos_sp++] = st->pos_curr;
+                }
+            }
+            break;
+
+        case GX_CMD_MTX_POP: {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
+                st->proj_curr = st->proj_store;
+            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+                /* 6-bit signed pop offset on DS hardware */
+                int32_t pop_n = (int32_t)(p[0] & 0x3Fu);
+                if (pop_n & 0x20) pop_n -= 0x40;
+                int32_t target = (int32_t)st->pos_sp - pop_n;
+                if (target < 0) target = 0;
+                if (target >= (int32_t)BIFROST_MV_STACK_DEPTH) target = (int32_t)BIFROST_MV_STACK_DEPTH - 1;
+                st->pos_sp = (uint32_t)target;
+                st->pos_curr = st->pos_stack[st->pos_sp];
+            }
+            break;
+        }
+
+        case GX_CMD_MTX_STORE:
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
+                st->proj_store = st->proj_curr;
+            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+                uint32_t idx = p[0] & 0x1Fu;
+                st->pos_stack[idx] = st->pos_curr;
+            }
+            break;
+
+        case GX_CMD_MTX_RESTORE:
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
+                st->proj_curr = st->proj_store;
+            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+                uint32_t idx = p[0] & 0x1Fu;
+                st->pos_curr = st->pos_stack[idx];
+            }
+            break;
+
+        case GX_CMD_MTX_IDENTITY:
+            mtx_set_identity(active_mtx(st));
+            break;
+
+        case GX_CMD_MTX_LOAD_4x4: {
+            BifrostMtx4x4 *dst = active_mtx(st);
+            for (int i = 0; i < 16; i++) {
+                dst->m[i] = BIFROST_FX32_TO_FLOAT((int32_t)p[i]);
+            }
+            break;
+        }
+
+        case GX_CMD_MTX_LOAD_4x3: {
+            BifrostMtx4x4 *dst = active_mtx(st);
+            mtx_set_identity(dst);
+            for (int r = 0; r < 4; r++) {
+                dst->m[r * 4 + 0] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 0]);
+                dst->m[r * 4 + 1] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 1]);
+                dst->m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
+            }
+            break;
+        }
+
+        case GX_CMD_MTX_MULT_4x4: {
+            BifrostMtx4x4 loc;
+            for (int i = 0; i < 16; i++) {
+                loc.m[i] = BIFROST_FX32_TO_FLOAT((int32_t)p[i]);
+            }
+            mtx_pre_multiply(active_mtx(st), &loc);
+            break;
+        }
+
+        case GX_CMD_MTX_MULT_4x3: {
+            BifrostMtx4x4 loc;
+            mtx_set_identity(&loc);
+            for (int r = 0; r < 4; r++) {
+                loc.m[r * 4 + 0] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 0]);
+                loc.m[r * 4 + 1] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 1]);
+                loc.m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
+            }
+            mtx_pre_multiply(active_mtx(st), &loc);
+            break;
+        }
+
+        case GX_CMD_MTX_MULT_3x3: {
+            BifrostMtx4x4 loc;
+            mtx_set_identity(&loc);
+            for (int r = 0; r < 3; r++) {
+                loc.m[r * 4 + 0] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 0]);
+                loc.m[r * 4 + 1] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 1]);
+                loc.m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
+            }
+            mtx_pre_multiply(active_mtx(st), &loc);
+            break;
+        }
+
+        case GX_CMD_MTX_SCALE: {
+            BifrostMtx4x4 loc;
+            mtx_set_identity(&loc);
+            loc.m[0]  = BIFROST_FX32_TO_FLOAT((int32_t)p[0]);
+            loc.m[5]  = BIFROST_FX32_TO_FLOAT((int32_t)p[1]);
+            loc.m[10] = BIFROST_FX32_TO_FLOAT((int32_t)p[2]);
+            mtx_pre_multiply(active_mtx(st), &loc);
+            break;
+        }
+
+        case GX_CMD_MTX_TRANS: {
+            BifrostMtx4x4 loc;
+            mtx_set_identity(&loc);
+            loc.m[12] = BIFROST_FX32_TO_FLOAT((int32_t)p[0]);
+            loc.m[13] = BIFROST_FX32_TO_FLOAT((int32_t)p[1]);
+            loc.m[14] = BIFROST_FX32_TO_FLOAT((int32_t)p[2]);
+            mtx_pre_multiply(active_mtx(st), &loc);
+            break;
+        }
+
+        case GX_CMD_COLOR: {
+            uint32_t c = p[0];
+            st->cur_r = (float)(c & 0x1Fu) * (1.0f / 31.0f);
+            st->cur_g = (float)((c >> 5) & 0x1Fu) * (1.0f / 31.0f);
+            st->cur_b = (float)((c >> 10) & 0x1Fu) * (1.0f / 31.0f);
+            break;
+        }
+
+        case GX_CMD_TEXCOORD: {
+            int16_t s_fx = (int16_t)(p[0] & 0xFFFFu);
+            int16_t t_fx = (int16_t)((p[0] >> 16) & 0xFFFFu);
+            st->cur_u = (float)s_fx * (1.0f / 16.0f);
+            st->cur_v = (float)t_fx * (1.0f / 16.0f);
+            break;
+        }
+
+        case GX_CMD_VTX_16: {
+            int16_t vx = (int16_t)(p[0] & 0xFFFFu);
+            int16_t vy = (int16_t)((p[0] >> 16) & 0xFFFFu);
+            int16_t vz = (int16_t)(p[1] & 0xFFFFu);
+            st->cur_x = (float)vx * (1.0f / 4096.0f);
+            st->cur_y = (float)vy * (1.0f / 4096.0f);
+            st->cur_z = (float)vz * (1.0f / 4096.0f);
+            submit_current_vertex(st, out_tris, max_verts, out_count);
+            break;
+        }
+
+        case GX_CMD_VTX_10: {
+            st->cur_x = sign_extend_10bit(p[0],       1.0f / 64.0f);
+            st->cur_y = sign_extend_10bit(p[0] >> 10, 1.0f / 64.0f);
+            st->cur_z = sign_extend_10bit(p[0] >> 20, 1.0f / 64.0f);
+            submit_current_vertex(st, out_tris, max_verts, out_count);
+            break;
+        }
+
+        case GX_CMD_VTX_XY: {
+            int16_t vx = (int16_t)(p[0] & 0xFFFFu);
+            int16_t vy = (int16_t)((p[0] >> 16) & 0xFFFFu);
+            st->cur_x = (float)vx * (1.0f / 4096.0f);
+            st->cur_y = (float)vy * (1.0f / 4096.0f);
+            submit_current_vertex(st, out_tris, max_verts, out_count);
+            break;
+        }
+
+        case GX_CMD_VTX_XZ: {
+            int16_t vx = (int16_t)(p[0] & 0xFFFFu);
+            int16_t vz = (int16_t)((p[0] >> 16) & 0xFFFFu);
+            st->cur_x = (float)vx * (1.0f / 4096.0f);
+            st->cur_z = (float)vz * (1.0f / 4096.0f);
+            submit_current_vertex(st, out_tris, max_verts, out_count);
+            break;
+        }
+
+        case GX_CMD_VTX_YZ: {
+            int16_t vy = (int16_t)(p[0] & 0xFFFFu);
+            int16_t vz = (int16_t)((p[0] >> 16) & 0xFFFFu);
+            st->cur_y = (float)vy * (1.0f / 4096.0f);
+            st->cur_z = (float)vz * (1.0f / 4096.0f);
+            submit_current_vertex(st, out_tris, max_verts, out_count);
+            break;
+        }
+
+        case GX_CMD_VTX_DIFF: {
+            st->cur_x += sign_extend_10bit(p[0],       1.0f / 4096.0f);
+            st->cur_y += sign_extend_10bit(p[0] >> 10, 1.0f / 4096.0f);
+            st->cur_z += sign_extend_10bit(p[0] >> 20, 1.0f / 4096.0f);
+            submit_current_vertex(st, out_tris, max_verts, out_count);
+            break;
+        }
+
+        case GX_CMD_POLYGON_ATTR: {
+            st->polygon_attr = p[0];
+            uint32_t alpha5 = (p[0] >> 16) & 0x1Fu;
+            st->cur_a = (float)alpha5 * (1.0f / 31.0f);
+            break;
+        }
+
+        case GX_CMD_TEXIMAGE_PARAM:
+            st->teximage_param = p[0];
+            break;
+
+        case GX_CMD_PLTT_BASE:
+            st->pltt_base = p[0];
+            break;
+
+        case GX_CMD_BEGIN_VTXS:
+            st->in_begin = true;
+            st->prim_type = p[0] & 3u;
+            st->prim_vtx_count = 0u;
+            break;
+
+        case GX_CMD_END_VTXS:
+            st->in_begin = false;
+            break;
+
+        case GX_CMD_SWAP_BUFFERS:
+            st->swap_flags = p[0];
+            st->frame_swapped = true;
+            break;
+
+        case GX_CMD_VIEWPORT:
+            st->viewport = p[0];
+            break;
+
+        default:
+            break;
+    }
+}
+
+size_t bifrost_gx_execute(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts
+) {
+    if (!st || (!words && word_count > 0u)) {
+        return 0;
+    }
+
+    size_t out_count = 0;
+    size_t idx = 0;
+
+    while (idx < word_count) {
+        uint32_t pack = words[idx++];
+        for (int slot = 0; slot < 4; slot++) {
+            uint8_t cmd = (uint8_t)((pack >> (slot * 8)) & 0xFFu);
+            if (cmd == GX_CMD_NOP) {
+                continue;
+            }
+            size_t nparams = bifrost_gx_cmd_param_words(cmd);
+            if (idx + nparams > word_count) {
+                return out_count; /* Truncated stream guard */
+            }
+            execute_single_cmd(st, cmd, &words[idx], out_tris, max_tris_verts, &out_count);
+            idx += nparams;
+        }
+    }
+
+    return out_count;
+}
+
+void bifrost_gx_get_pica_projection(
+    const BifrostGxState *st,
+    BifrostAspectMode aspect,
+    float out_rows[4][4]
+) {
+    const float *p = st->proj_curr.m;
+    float x_scale = 1.0f;
+    if (aspect == BIFROST_ASPECT_WIDESCREEN_400x240) {
+        /* Widen 4:3 horizontal FOV to 5:3 (400/240) without horizontal stretching */
+        x_scale = (4.0f / 3.0f) / (400.0f / 240.0f); /* 0.8f */
+    }
+
+    /*
+     * Transpose DS row-vector matrix (v' = v * P) into column-vector rows
+     * (v' = P^T * v) for PICA200 `dp4 outpos.i, mvp[i], v`:
+     */
+    for (int r = 0; r < 4; r++) {
+        out_rows[r][0] = p[0 * 4 + r] * ((r == 0) ? x_scale : 1.0f);
+        out_rows[r][1] = p[1 * 4 + r] * ((r == 0) ? x_scale : 1.0f);
+        out_rows[r][2] = p[2 * 4 + r] * ((r == 0) ? x_scale : 1.0f);
+        out_rows[r][3] = p[3 * 4 + r] * ((r == 0) ? x_scale : 1.0f);
+    }
+}
+
+/* =========================================================================
+ * Packed GXFIFO Stream Builder Implementation
+ * ========================================================================= */
+
+void bifrost_gxw_init(BifrostGxWriter *w, uint32_t *buf, size_t cap_words) {
+    w->buf = buf;
+    w->cap = cap_words;
+    w->len = 0;
+    w->pack_idx = 0;
+    w->pack_slot = 4; /* Force new command-pack word on first emit */
+}
+
+void bifrost_gxw_flush_pack(BifrostGxWriter *w) {
+    w->pack_slot = 4;
+}
+
+void bifrost_gxw_cmd(BifrostGxWriter *w, uint8_t cmd, const uint32_t *params, size_t param_count) {
+    if (!w || !w->buf) return;
+
+    /*
+     * On DS hardware, if a packed word holds multiple commands, ALL parameter
+     * words follow the single command-pack word sequentially.
+     */
+    if (w->pack_slot >= 4u) {
+        if (w->len + 1u + param_count > w->cap) return;
+        w->pack_idx = w->len;
+        w->buf[w->len++] = 0u;
+        w->pack_slot = 0u;
+    } else {
+        if (w->len + param_count > w->cap) return;
+    }
+
+    w->buf[w->pack_idx] |= ((uint32_t)cmd) << (w->pack_slot * 8u);
+    w->pack_slot++;
+
+    for (size_t i = 0; i < param_count; i++) {
+        w->buf[w->len++] = params[i];
+    }
+}
+
+void bifrost_gxw_mtx_mode(BifrostGxWriter *w, uint32_t mode) {
+    bifrost_gxw_cmd(w, GX_CMD_MTX_MODE, &mode, 1);
+}
+
+void bifrost_gxw_mtx_push(BifrostGxWriter *w) {
+    bifrost_gxw_cmd(w, GX_CMD_MTX_PUSH, NULL, 0);
+}
+
+void bifrost_gxw_mtx_pop(BifrostGxWriter *w, int32_t count) {
+    uint32_t p = (uint32_t)(count & 0x3F);
+    bifrost_gxw_cmd(w, GX_CMD_MTX_POP, &p, 1);
+}
+
+void bifrost_gxw_mtx_identity(BifrostGxWriter *w) {
+    bifrost_gxw_cmd(w, GX_CMD_MTX_IDENTITY, NULL, 0);
+}
+
+void bifrost_gxw_mtx_perspective(BifrostGxWriter *w, float fov_y_deg, float aspect, float z_near, float z_far) {
+    float f = 1.0f / tanf((fov_y_deg * (float)M_PI / 180.0f) * 0.5f);
+    float nf = 1.0f / (z_near - z_far);
+
+    int32_t m[16];
+    memset(m, 0, sizeof(m));
+    m[0]  = BIFROST_FLOAT_TO_FX32(f / aspect);
+    m[5]  = BIFROST_FLOAT_TO_FX32(f);
+    m[10] = BIFROST_FLOAT_TO_FX32((z_far + z_near) * nf);
+    m[11] = BIFROST_FLOAT_TO_FX32(-1.0f);
+    m[14] = BIFROST_FLOAT_TO_FX32(2.0f * z_far * z_near * nf);
+
+    bifrost_gxw_cmd(w, GX_CMD_MTX_LOAD_4x4, (const uint32_t *)m, 16);
+}
+
+void bifrost_gxw_mtx_trans(BifrostGxWriter *w, float x, float y, float z) {
+    uint32_t p[3] = {
+        (uint32_t)BIFROST_FLOAT_TO_FX32(x),
+        (uint32_t)BIFROST_FLOAT_TO_FX32(y),
+        (uint32_t)BIFROST_FLOAT_TO_FX32(z)
+    };
+    bifrost_gxw_cmd(w, GX_CMD_MTX_TRANS, p, 3);
+}
+
+void bifrost_gxw_mtx_scale(BifrostGxWriter *w, float x, float y, float z) {
+    uint32_t p[3] = {
+        (uint32_t)BIFROST_FLOAT_TO_FX32(x),
+        (uint32_t)BIFROST_FLOAT_TO_FX32(y),
+        (uint32_t)BIFROST_FLOAT_TO_FX32(z)
+    };
+    bifrost_gxw_cmd(w, GX_CMD_MTX_SCALE, p, 3);
+}
+
+static void emit_rot_axis_3x3(BifrostGxWriter *w, int axis, float deg) {
+    if (deg == 0.0f) return;
+    float rad = deg * ((float)M_PI / 180.0f);
+    float c = cosf(rad);
+    float s = sinf(rad);
+    int32_t m[9];
+    /* Row-vector rotation matching glRotatef(deg, axis) */
+    if (axis == 0) { /* X */
+        m[0] = BIFROST_FX32_ONE; m[1] = 0;                        m[2] = 0;
+        m[3] = 0;                m[4] = BIFROST_FLOAT_TO_FX32(c);  m[5] = BIFROST_FLOAT_TO_FX32(s);
+        m[6] = 0;                m[7] = BIFROST_FLOAT_TO_FX32(-s); m[8] = BIFROST_FLOAT_TO_FX32(c);
+    } else if (axis == 1) { /* Y */
+        m[0] = BIFROST_FLOAT_TO_FX32(c); m[1] = 0;                m[2] = BIFROST_FLOAT_TO_FX32(-s);
+        m[3] = 0;                        m[4] = BIFROST_FX32_ONE; m[5] = 0;
+        m[6] = BIFROST_FLOAT_TO_FX32(s); m[7] = 0;                m[8] = BIFROST_FLOAT_TO_FX32(c);
+    } else { /* Z */
+        m[0] = BIFROST_FLOAT_TO_FX32(c);  m[1] = BIFROST_FLOAT_TO_FX32(s); m[2] = 0;
+        m[3] = BIFROST_FLOAT_TO_FX32(-s); m[4] = BIFROST_FLOAT_TO_FX32(c); m[5] = 0;
+        m[6] = 0;                         m[7] = 0;                        m[8] = BIFROST_FX32_ONE;
+    }
+    bifrost_gxw_cmd(w, GX_CMD_MTX_MULT_3x3, (const uint32_t *)m, 9);
+}
+
+void bifrost_gxw_mtx_rot_xyz_deg(BifrostGxWriter *w, float rx_deg, float ry_deg, float rz_deg) {
+    emit_rot_axis_3x3(w, 0, rx_deg);
+    emit_rot_axis_3x3(w, 1, ry_deg);
+    emit_rot_axis_3x3(w, 2, rz_deg);
+}
+
+void bifrost_gxw_polygon_attr(BifrostGxWriter *w, uint32_t attr) {
+    bifrost_gxw_cmd(w, GX_CMD_POLYGON_ATTR, &attr, 1);
+}
+
+void bifrost_gxw_begin(BifrostGxWriter *w, uint32_t prim_type) {
+    bifrost_gxw_cmd(w, GX_CMD_BEGIN_VTXS, &prim_type, 1);
+}
+
+void bifrost_gxw_end(BifrostGxWriter *w) {
+    bifrost_gxw_cmd(w, GX_CMD_END_VTXS, NULL, 0);
+}
+
+void bifrost_gxw_color_rgb8(BifrostGxWriter *w, uint8_t r, uint8_t g, uint8_t b) {
+    uint32_t rgb5 = ((uint32_t)(r >> 3)) | (((uint32_t)(g >> 3)) << 5) | (((uint32_t)(b >> 3)) << 10);
+    bifrost_gxw_cmd(w, GX_CMD_COLOR, &rgb5, 1);
+}
+
+void bifrost_gxw_vtx16(BifrostGxWriter *w, float x, float y, float z) {
+    uint16_t vx = (uint16_t)BIFROST_FLOAT_TO_V16(x);
+    uint16_t vy = (uint16_t)BIFROST_FLOAT_TO_V16(y);
+    uint16_t vz = (uint16_t)BIFROST_FLOAT_TO_V16(z);
+    uint32_t p[2] = {
+        ((uint32_t)vx) | (((uint32_t)vy) << 16),
+        (uint32_t)vz
+    };
+    bifrost_gxw_cmd(w, GX_CMD_VTX_16, p, 2);
+}
+
+static inline int32_t clamp_s10(int32_t v) {
+    if (v < -512) return -512;
+    if (v >  511) return  511;
+    return v;
+}
+
+void bifrost_gxw_vtx_diff(BifrostGxWriter *w, float dx, float dy, float dz) {
+    /* DS VTX_DIFF uses 10-bit signed deltas in 1/4096 units (range ~ +-0.125) */
+    uint32_t ix = (uint32_t)(clamp_s10((int32_t)(dx * 4096.0f)) & 0x3FF);
+    uint32_t iy = (uint32_t)(clamp_s10((int32_t)(dy * 4096.0f)) & 0x3FF);
+    uint32_t iz = (uint32_t)(clamp_s10((int32_t)(dz * 4096.0f)) & 0x3FF);
+    uint32_t p = ix | (iy << 10) | (iz << 20);
+    bifrost_gxw_cmd(w, GX_CMD_VTX_DIFF, &p, 1);
+}
+
+void bifrost_gxw_swap_buffers(BifrostGxWriter *w, uint32_t flags) {
+    bifrost_gxw_cmd(w, GX_CMD_SWAP_BUFFERS, &flags, 1);
+    bifrost_gxw_flush_pack(w);
+}

@@ -1,0 +1,30 @@
+; PICA200 Vertex Shader for Project Bifrost (View-Space -> 3DS Clip-Space)
+;
+; bifrost_gx_execute() transforms DS vertices into View Space using the active
+; DS ModelView stack, so a single draw call handles arbitrary MTX_PUSH/POP trees
+; while the 4x4 `proj` uniform handles 400x240 widescreen (0.8x) vs 320x240 4:3.
+
+.fvec proj[4]
+
+.constf myconst(0.0, 1.0, -1.0, 0.5)
+.alias  ones myconst.yyyy
+
+.out outpos position
+.out outclr color
+
+.alias inpos v0
+.alias inclr v1
+
+.proc main
+    mov r0.xyz, inpos
+    mov r0.w,   ones
+
+    ; Clip-space position: outpos = proj * v_view
+    dp4 outpos.x, proj[0], r0
+    dp4 outpos.y, proj[1], r0
+    dp4 outpos.z, proj[2], r0
+    dp4 outpos.w, proj[3], r0
+
+    mov outclr, inclr
+    end
+.end

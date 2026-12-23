@@ -1,0 +1,150 @@
+#ifndef BIFROST_PROTOCOL_H
+#define BIFROST_PROTOCOL_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* =========================================================================
+ * 1. LGYFB1 (VRAM_A 256x192x15-bit) High-Bandwidth Data Tunnel
+ * =========================================================================
+ * In DS MODE_FB0, Engine A scans out VRAM_A (256x192 uint16_t pixels) directly
+ * to the Top Screen PPU -> 3DS LGYFB1 capture DMA -> 3DS VRAM.
+ * Bits [14:0] (BGR555) are preserved losslessly (15 bits per pixel).
+ *
+ * Pixels [0..7] carry an 8-color RGB555 calibration sentinel so ARM11 can
+ * auto-detect LGYFB1's buffer base, Morton 8x8 tiling, and 90-deg rotation.
+ * Pixels [8..49151] (49,144 pixels) carry up to 92,145 lossless bytes/frame.
+ */
+
+#define BIFROST_VRAM_WIDTH             256u
+#define BIFROST_VRAM_HEIGHT            192u
+#define BIFROST_VRAM_PIXELS            (BIFROST_VRAM_WIDTH * BIFROST_VRAM_HEIGHT)
+#define BIFROST_SYNC_PIXELS            8u
+#define BIFROST_DATA_PIXELS            (BIFROST_VRAM_PIXELS - BIFROST_SYNC_PIXELS)
+#define BIFROST_MAX_FRAME_BYTES        ((BIFROST_DATA_PIXELS * 15u) / 8u) /* 92,145 bytes */
+
+#define BIFROST_PACKET_MAGIC           0x31524642u /* ASCII 'BFR1' (little-endian) */
+#define BIFROST_PROTOCOL_VERSION       1u
+
+/* 8-pixel RGB555 calibration bar at scanline 0, x = 0..7 */
+#define BIFROST_SYNC_P0_WHITE          0x7FFFu
+#define BIFROST_SYNC_P1_RED            0x001Fu
+#define BIFROST_SYNC_P2_GREEN          0x03E0u
+#define BIFROST_SYNC_P3_BLUE           0x7C00u
+#define BIFROST_SYNC_P4_YELLOW         0x03FFu
+#define BIFROST_SYNC_P5_MAGENTA        0x7C1Fu
+#define BIFROST_SYNC_P6_CYAN           0x7FE0u
+#define BIFROST_SYNC_P7_KEY            0x5294u
+
+typedef enum {
+    BIFROST_PKT_NOP        = 0x00,
+    BIFROST_PKT_GXFIFO     = 0x01, /* Phase 1: Packed DS GXFIFO 3D command stream  */
+    BIFROST_PKT_TEX_DELTA  = 0x02, /* Phase 2 (Reserved): Dirty Texture/Pltt block */
+    BIFROST_PKT_OAM_HUD    = 0x03, /* Phase 2 (Reserved): Top-Screen 2D OAM/BG HUD */
+    BIFROST_PKT_DISPCAP    = 0x04, /* Phase 2 (Reserved): DISPCAPCNT render-to-tex */
+    BIFROST_PKT_DIAG_PING  = 0x7F  /* LGYFB1 link self-test payload                */
+} BifrostPacketType;
+
+typedef enum {
+    BIFROST_FLAG_FRAME_END       = (1u << 0), /* Triggers buffer swap on consumer */
+    BIFROST_FLAG_WIDESCREEN_15_9 = (1u << 1), /* True 400x240 (0.8x proj[0][0])   */
+    BIFROST_FLAG_PILLARBOX_4_3   = (1u << 2)  /* Exact 320x240 4:3 centered       */
+} BifrostPacketFlags;
+
+typedef struct {
+    uint32_t magic;         /* Must equal BIFROST_PACKET_MAGIC ('BFR1')         */
+    uint8_t  version;       /* BIFROST_PROTOCOL_VERSION (1)                     */
+    uint8_t  pkt_type;      /* BifrostPacketType                                */
+    uint16_t flags;         /* BifrostPacketFlags                               */
+    uint32_t frame_id;      /* Monotonically increasing frame counter           */
+    uint16_t payload_len;   /* Byte length of payload immediately after header  */
+    uint16_t payload_crc16; /* CRC-16/CCITT-FALSE over payload[0..payload_len)  */
+} BifrostPacketHeader;      /* 16 bytes exact                                   */
+
+typedef enum {
+    BIFROST_OK = 0,
+    BIFROST_ERR_NULL_ARG = -1,
+    BIFROST_ERR_TOO_LARGE = -2,
+    BIFROST_ERR_NO_SYNC = -3,
+    BIFROST_ERR_BAD_MAGIC = -4,
+    BIFROST_ERR_BAD_VERSION = -5,
+    BIFROST_ERR_CRC_MISMATCH = -6
+} BifrostStatus;
+
+/* =========================================================================
+ * 2. RTCom (LGY_RTC 0x1EC47100 <-> NDS ARM7 REG_RTC) Control & RPC Channel
+ * =========================================================================
+ * Matches TWPatch's RTCom handler at VAddr 0x0031F328 in TwlBg.cxi:
+ *   - 0x41: Upload byte to (0x00200FFC + step_index)
+ *   - 0x42: Flush icache on 0x00201000 using size at *(uint32_t*)0x0020107C
+ *   - 0x44: Execute ARM function uint8_t fn(uint8_t param, uint32_t step_idx)
+ *           at 0x00201000 and return 8-bit status via RTC_REG_CLKADJ (+0x12).
+ */
+
+#define BIFROST_RTCOM_CMD_UPLOAD       0x41u
+#define BIFROST_RTCOM_CMD_FLUSH_ICACHE 0x42u
+#define BIFROST_RTCOM_CMD_EXEC         0x44u
+
+#define BIFROST_RTCOM_STAT_READY       0x80u
+#define BIFROST_RTCOM_CONT_NEXT        0x81u
+#define BIFROST_RTCOM_STAT_DONE        0x82u
+#define BIFROST_RTCOM_CONT_END         0x83u
+
+#define BIFROST_ARM11_PLUGIN_BASE      0x00201000u
+#define BIFROST_ARM11_UPLOAD_BASE      0x00200FFCu /* CMD 0x41 starts at base - 4 */
+#define BIFROST_ARM11_SIZE_FIELD_OFF   0x7Cu       /* *(u32*)(0x0020107C)         */
+
+/* Sub-commands passed in `param` (step 0) of BIFROST_RTCOM_CMD_EXEC (0x44) */
+#define BIFROST_RPC_PING               0x10u /* Returns BIFROST_RPC_ACK_MAGIC     */
+#define BIFROST_RPC_GET_CALL_COUNT     0x11u /* Returns low 8 bits of call count  */
+#define BIFROST_RPC_PROBE_LGYFB1       0x20u /* Scans 3DS VRAM for LGYFB1 packet  */
+#define BIFROST_RPC_GET_LAST_FRAME_LO  0x21u /* Low byte of last decoded frame_id */
+#define BIFROST_RPC_ENABLE_DMPGL_HOOK  0x30u /* Opt-in RAM hook of TwlBg 0x300862 */
+#define BIFROST_RPC_DISABLE_DMPGL_HOOK 0x31u /* Restore original TwlBg 0x300862   */
+
+#define BIFROST_RPC_ACK_MAGIC          0xB1u /* 'B1' = Bifrost v1 online          */
+
+/* Bitmask returned by BIFROST_RPC_PROBE_LGYFB1 */
+#define BIFROST_PROBE_FOUND_SYNC       (1u << 0)
+#define BIFROST_PROBE_MORTON_TILED     (1u << 1)
+#define BIFROST_PROBE_FOUND_MAGIC      (1u << 2)
+#define BIFROST_PROBE_CRC_VALID        (1u << 3)
+#define BIFROST_PROBE_HOOK_ACTIVE      (1u << 4)
+
+/* =========================================================================
+ * Protocol API
+ * ========================================================================= */
+
+uint16_t bifrost_crc16_ccitt(const void *data, size_t len);
+
+/* Raw 15-bit bitstream <-> RGB555 pixel packing helpers */
+size_t bifrost_pack_15bit(const uint8_t *src, size_t src_len, uint16_t *dst_pixels, size_t max_pixels);
+void   bifrost_unpack_15bit(const uint16_t *src_pixels, uint8_t *dst, size_t dst_len);
+
+/* Full VRAM_A (256x192) frame encoder & decoder */
+BifrostStatus bifrost_encode_vram_frame(
+    uint16_t *vram_256x192,
+    uint8_t pkt_type,
+    uint16_t flags,
+    uint32_t frame_id,
+    const void *payload,
+    uint16_t payload_len
+);
+
+BifrostStatus bifrost_decode_vram_frame(
+    const uint16_t *vram_256x192,
+    BifrostPacketHeader *out_hdr,
+    void *out_payload,
+    size_t max_payload_len
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BIFROST_PROTOCOL_H */

@@ -1,0 +1,153 @@
+# NDS-on-3DS Native Resolution Rendering (`TwlBg`) — Technical Findings & Architecture
+
+*Last updated: 2026-12-23*
+
+## 1. Project Goal
+
+Render Nintendo DS 3D games at the Nintendo 3DS Top Screen's **native 240p resolution** (**400×240** widescreen 15:9, or **320×240** pillarboxed 4:3) while running natively inside `TWL_FIRM` (hardware DS/DSi mode), by intercepting 3D draw commands on the NDS ARM9 CPU and executing them on the 3DS ARM11 **DMP PICA200 GPU** inside `TwlBg.cxi`.
+
+---
+
+## 2. Current Repository State (`nds-3d-poc`)
+
+| Component | Key Files | Status |
+| :--- | :--- | :--- |
+| **NDS ARM9 Producer PoC** | `source/main.c`, `include/shared_scene.h`, `nds-3d-poc.nds` | **Working** on hardware & melonDS (interpreter). Draws a spinning 3D cube locally at 256×192, displays diagnostics on the bottom screen, and writes a `SharedScenePacket` (`'3DSP'`) to `0x037F8000`. *(Note: CP15 MPU Region 3 override on `0x03000000` breaks melonDS JIT but runs in interpreter/hardware.)* |
+| **3DS 400×240 Renderer PoC** | `ctr_renderer/source/main.c`, `ctr_renderer/source/vshader.v.pica`, `ctr_renderer/ctr_renderer.3dsx` | **Working** standalone in CTR `.3dsx` mode. Renders the cube smoothly at native **400×240** using Citro3D and a PICA200 vertex shader. |
+| **CXI Unpack/Repack Utility** | `repack_twlbg.py` | **Working** for NCCH/ExeFS SHA-256 hash recalculation, *provided* `.code` BLZ compression is handled properly first. |
+| **ARM11 `TwlBg` Hook Attempt** | `hook.s`, `inject_hook.py`, `TwlBg.cxi.hooked` | **Broken (Black Screen on TWiLight Menu++ boot)**. Root causes documented below. |
+
+---
+
+## 3. Root-Cause Diagnosis: Why the Last Attempt Failed
+
+Testing `TwlBg.cxi.hooked` at `sd:/luma/sysmodules/TwlBg.cxi` caused the 3DS to freeze on a black screen as soon as `TWL_FIRM` launched (before TWiLight Menu++ could appear). Reverse-engineering `TwlBg.cxi` revealed **three separate layers of issues**:
+
+### 3.1. Immediate Crash Cause: Patching `TwlBg.code.bin` While Still BLZ-Compressed
+At the end of the October 2026 session, it was assumed `hook.s` executed and triggered a Data Abort reading `0xEFF80000`. **In reality, `hook.s` never executed a single instruction:**
+
+* **ExHeader Compression Flag**: `TwlBg.cxi`'s ExHeader (`offset 0x20D`) has `SCI Flags = 0x01` (`CompressedExefsCode = True`).
+  * Compressed `.code` size in ExeFS: **`0x13A800` bytes** (1,288,192 bytes).
+  * Decompressed `.code` size in RAM: **`0x1A9EC0` bytes** (1,744,576 bytes):
+    * `.text`: `VAddr 0x00300000`, size `0x46978` (71 pages / `0x47000`)
+    * `.rodata`: `VAddr 0x00346978`, size `0x16308C` (356 pages / `0x164000`)
+    * `.data`: `VAddr 0x004A9A04`, size `0x4BC` (1 page / `0x1000`)
+    * `.bss`: `VAddr 0x004A9EC0 .. 0x004BAE10`, size `0x10F50`
+* **Why `0x00300862` Looked Uncompressed**: Nintendo's BLZ (Backward LZ77) footer at the end of `TwlBg.code.bin` specifies `comp_size = 0x139CF4`, `hdr_len = 8`, `add_size = 0x6F6C0`, leaving an **uncompressed prefix of `0xB0C` bytes (`0x0000..0x0B0B`)** at the start of the file. Because `0x862 < 0xB0C`, disassembling offset `0x862` happened to show real Thumb instructions (`blx 0x003054B8`).
+* **Stream Corruption**: Everything from `0xB0C` to `0x13A800` is compressed backwards-LZ77 data. `inject_hook.py` searched the *compressed* binary for `0xFF` bytes, mistook 48 bytes of `0xFF` at compressed offset `0x3E9EC` (BLZ flag bytes indicating runs of 8 LZ back-references) for an executable code cave, and overwrote them with `hook.bin`.
+* Running BLZ decompression on `TwlBg_patched.code.bin` confirms that **343,743 bytes of `TwlBg`'s `.text` section were scrambled**, `hook.bin` never existed at `VAddr 0x0033E9EC`, and real `VAddr 0x0033E9EC` is live ARM VFP code rather than a cave.
+
+### 3.2. Architectural Issue: NDS `0x037F8000` and 3DS `0x1FF80000` / `0xEFF80000` Are Not Connected
+Even with proper BLZ decompression/recompression, the shared-WRAM design in `shared_scene.h` and `hook.s` cannot cross the TWL ↔ CTR boundary:
+
+1. **`0xEFF80000` is unmapped in `TwlBg`**: Full literal-pool and ExHeader capability analysis of decompressed `TwlBg` confirms `0xEFF80000` is not mapped in `TWL_FIRM` `TwlBg` userland. Dereferencing it causes an immediate ARM11 Data Abort.
+2. **Hardware Memory Isolation in `TWL_FIRM`**:
+   * **DS Shared WRAM (`0x037F8000`, 32 KB)** resides inside the isolated **LGY (Legacy TWL)** silicon block—it is *not* CTR AXI WRAM (`0x1FF80000`, 512 KB) and cannot be read by ARM11.
+   * **CTR AXI WRAM (`0x1FF80000`, 512 KB)** resides strictly on the ARM11 side (hosting `TWL_FIRM` `Kernel11` and `TwlBg` while main FCRAM is switched offline from ARM11 via `PDN_FCRAM_CNT` and handed exclusively to the legacy TWL subsystem).
+   * Consequently, **ARM11 and NDS ARM9 share zero directly memory-mapped RAM during active DS gameplay.**
+
+### 3.3. GPU Context Ownership: `TwlBg` Already Drives PICA200 via `DMPGL`
+* Decompressed `TwlBg` string & code analysis shows `TwlBg` already initializes and drives the **PICA200 GPU (`0x1EF00000`)** every frame via Nintendo's internal OpenGL-ES-like **`DMPGL`** layer (with built-in shaders exposing `aPosition`, `aColor`, `aTexCoord`, `uModelView`, `uProjection`, and `dmp_TexEnv[0..5]`).
+* Specifically, `0x00300862` calls `0x003054B8`, which constructs the 4×4 `uProjection` matrix on the stack, uploads it via `glUniformMatrix4fv` (`0x0031C1B8`), and draws the DS screen quad (`0x003053C4`).
+* Initializing a separate `Citro3D` driver blindly inside `TwlBg` would clash with `DMPGL`'s PICA200 register state and command buffers. Instead, our ARM11 renderer must either call `TwlBg`'s built-in `DMPGL` functions or cleanly save/swap PICA200 command buffers at `TwlBg`'s frame boundary.
+
+---
+
+## 4. Verified `TwlBg` Memory Map & Existing `RTCom` Infrastructure
+
+Inspecting the decompressed `TwlBg.cxi` dumped from `sd:/luma/sysmodules/TwlBg.cxi` revealed that **it was already patched by Sono's `TWPatch`**, giving us major built-in capabilities out of the box:
+
+### 4.1. `TwlBg` Process Address Space (in `TWL_FIRM`)
+| Virtual Address | Purpose |
+| :--- | :--- |
+| `0x00100000 .. 0x001FD800` | Original `TWL_FIRM` static/shared code & data (mapped via ExHeader `Desc[14]: PA 0x00380000`) |
+| **`0x00201000`** | **Pre-allocated RWX ARM11 Plugin Buffer** created by `TWPatch`'s `RTCom` |
+| `0x00300000 .. 0x00346978` | Relocated `TwlBg` `.text` (executable code) |
+| `0x00346978 .. 0x004A9A04` | Relocated `TwlBg` `.rodata` (shaders, layouts, tables) |
+| `0x004A9A04 .. 0x004BAE10` | Relocated `TwlBg` `.data` + `.bss` (stack pointer initialized to `0x004B2CB8`) |
+| `0x1EC03000 .. 0x1EC03400` | PXI / Interrupt registers |
+| **`0x1EC11000 / 0x1EC11200`** | **`LGYFB0` (Bottom Screen) & `LGYFB1` (Top Screen) Legacy Framebuffer Capture Hardware** |
+| `0x1EC40000 .. 0x1EC48000` | `CFG11` / `LGY` control & **`0x1EC47100` (`LGY_RTC` registers used by `RTCom`)** |
+| `0x1ED02000 .. 0x1ED02C00` | `PDC0` / `PDC1` (3DS LCD Display Controllers) |
+| **`0x1EF00000 .. 0x1EF018C0`** | **DMP PICA200 3D GPU Hardware Registers** |
+| **`0x1F300000 .. 0x1F5FFFFF`** | **3DS VRAM** (renderbuffers, `LGYFB` capture textures, ~2.5–3.0 MB free for custom textures/VBOs) |
+| `0x1FF00000` | DSP RAM |
+
+### 4.2. `RTCom` Is Already Active at `0x0031F328`
+Disassembly of `0x0031F328` in `TwlBg` (matching `twpatch.elf` offset `0x88F84`) confirms `RTCom` runs every frame and polls `LGY_RTC` (`0x1EC47100` offset `+0x12`), supporting dynamic ARM11 code upload from the running NDS title:
+* **Command `0x41` (`'A'`)**: Writes incoming byte from NDS ARM7 sequentially into ARM11 RAM at `0x00201000` (offset `-4` + counter).
+* **Command `0x42` (`'B'`)**: Executes `svc 0x7A` (`svcInvalidateInstructionCacheRange`—already enabled in `TwlBg.cxi`'s ExHeader alongside `svc 0x7C` `svcBackdoor`) to make uploaded ARM11 code executable.
+* **Command `0x44` (`'D'`)**: Branches (`blx r2`) directly into `0x00201000` on ARM11 inside `TwlBg`'s render loop and returns a 1-byte status result back over `LGY_RTC`.
+
+> **Implication**: During development, we do **not** even need to repack `TwlBg.cxi` to test ARM11 rendering code—`nds-3d-poc.nds` can upload and invoke its ARM11 renderer plugin dynamically at runtime via `RTCom`, keeping TWiLight Menu++ 100% safe from boot crashes.
+
+---
+
+## 5. Dual-Channel Data Bridge Architecture (NDS → ARM11 at 60 FPS)
+
+Because NDS RAM and ARM11 RAM are isolated in `TWL_FIRM`, we combine the two hardware buses that physically cross the `LGY` boundary:
+
+```
+┌───────────────────────────┐                     ┌──────────────────────────────────┐
+│    NDS Subsystem (LGY)    │                     │      3DS ARM11 (TwlBg.cxi)       │
+│                           │  1. RTCom (LGY_RTC) │                                  │
+│  ARM7 ◄───────────────────┼────────────────────►│  0x0031F328 -> Plugin @ 0x201000 │
+│   ▲   (Code upload, ACK,  │     0x1EC47100      │  (Bootstraps ARM11 hook, sync)   │
+│   │    small control msg) │                     │                                  │
+│  ARM9                     │  2. LGYFB1 HW DMA   │                                  │
+│   │   VRAM_A (MODE_FB0) ──┼────────────────────►│  0x1EC11200 -> 3DS VRAM Buffer   │
+│   └── 256x192x15-bit raw  │  92,160 B/frame     │  Decodes GXFIFO + Texture deltas │
+│       command/tex packet  │  (5.5 MB/s @ 60Hz)  │  Renders 400x240 on PICA200 GPU  │
+└───────────────────────────┘                     └──────────────────────────────────┘
+```
+
+1. **Control & Bootstrap Channel (`RTCom` via `LGY_RTC` `0x1EC47100`)**:
+   * Bidirectional, low bandwidth (~bytes/frame).
+   * Uploads the ARM11 renderer plugin to `0x00201000` at NDS game startup, configures `LGYFB1` for raw 1:1 unfiltered capture, and handles handshakes/mode flags.
+2. **High-Bandwidth Command & Asset Stream (`VRAM_A` → `LGYFB1` `0x1EC11200`)**:
+   * Unidirectional (NDS → ARM11), **92,160 lossless bytes/frame (5.53 MB/s at 60 FPS)** with zero CPU polling (pure hardware DMA).
+   * Since ARM11 replaces the Top Screen with native 400×240 PICA200 output, NDS ARM9 sets Top Screen `DISPCNT = MODE_FB0` (direct `VRAM_A` bitmap display). Every `uint16_t` pixel written to `VRAM_A` (`256 × 192 = 49,152` pixels) delivers **15 exact, lossless bits** across `LGYFB1` into 3DS VRAM every VBlank, while Bottom Screen (`LGYFB0`) continues rendering normal 2D DS gameplay/touch UI untouched.
+   * On pure 2D screens (when 3D is inactive), ARM9 omits the packet magic header and restores normal `DISPCNT`, so `TwlBg` automatically falls back to displaying the standard 2D Top Screen.
+
+---
+
+## 6. Scaling to Commercial Games (Case Study: *Mario Kart DS*)
+
+### 6.1. Can We Preload *All* Game Assets Into 3DS VRAM at Boot, or Per-Scene?
+* **Entire ROM at initial boot — No (>6 MB)**:
+  * *Mario Kart DS* is a 32 MB ROM (~24+ MB of compressed `.carc` archives). Excluding ~7 MB of audio, all 32 tracks, battle stages, 36 karts, and characters decompress to **~40–60 MB** of raw DS assets.
+  * Furthermore, PICA200 does not natively sample DS 2bpp (`4x4` compressed) or 4bpp/8bpp paletted textures; expanding DS 4bpp paletted textures (`BGR555` + 1-bit alpha) into PICA200 16-bit `GPU_RGBA5551` multiplies texture size by **4×** (pushing the full ROM's textures past ~100 MB).
+  * Inside `TwlBg`, 3DS VRAM is **6 MB total**, of which `TwlBg`'s 400×240 + 320×240 double-buffered color/depth renderbuffers, `LGYFB` capture buffers, and UI leave roughly **~2.5–3.0 MB of free 3DS VRAM** (and main 128 MB FCRAM is isolated to the TWL side).
+* **Preloading *Per-Race / Per-Scene* into 3DS VRAM — YES (Fits Easily!)**:
+  * A single DS scene can **never** exceed the DS hardware ceiling of **512 KB of active 3D Texture VRAM** (typically 256–384 KB per *Mario Kart DS* race) and ~1 MB of active models in DS Main RAM.
+  * Decoded into 16-bit PICA200 `RGBA5551` / `RGBA4` textures (or PICA200 hardware **4bpp/8bpp `ETC1`/`ETC1A4`**, which keeps 512 KB at ~0.5–1.0 MB!) plus cached static VBOs (~0.3–0.5 MB), **100% of an active race's textures and static track/kart meshes (~1.5–2.5 MB total) fit inside free 3DS VRAM**.
+  * *Mario Kart DS* already has a ~1-second fade-to-black course loading screen where it uploads the track & racer textures via `GX_BeginLoadTex` / `GX_EndLoadTex`. Streaming 384–512 KB across `LGYFB1` during that load takes only **~6 frames (~0.1 seconds)**. Once cached in 3DS VRAM, active 60 FPS race frames only transmit **~4–8 KB/frame** of matrix updates, draw-mesh IDs, and 2D HUD OAM state!
+
+### 6.2. Additional Real-Game Considerations
+* **Top-Screen 2D HUD Compositing**: During races, *Mario Kart DS* overlays 2D sprites/tiles (lap counter, item roulette, `"1st"` indicator) onto the Top Screen. Because `VRAM_A` is occupied transmitting our binary packet, ARM9 appends Engine A's `OAM` (1 KB), 2D palettes (1 KB), 2D registers (~96 B), and dirty HUD tile deltas (~1–2 KB) to the `LGYFB1` packet so ARM11 composites crisp 2D HUD quads over the 400×240 3D scene.
+* **ARM9 CPU & RAM Headroom**: Unlocking **TWL 134 MHz ARM9 clock (2× DS speed)** and **DSi Extended RAM (`0x0C400000`, +12 MB unused by DS titles)** gives our ARM9 capture code megabytes of shadow RAM (e.g. shadowing `VRAM_A` textures so `VRAM_A` can act as the `MODE_FB0` transmitter) with zero slowdown to the game.
+
+### 6.3. Generic Data Bridge vs. Per-Game Patching
+* **ARM11 `TwlBg` Renderer & `LGYFB1` Protocol — 100% Universal**:
+  * Every DS 3D game targets the exact same fixed-function hardware **`GXFIFO` (`0x04000400`)** (~35 opcodes). Once `TwlBg` implements the `GXFIFO` + Texture + 2D HUD renderer on PICA200, the ARM11 side works across all games without per-game code.
+* **NDS ARM9 `GXFIFO` & VRAM Capture — ~80–90% Generic via Automated Binary Hooking**:
+  * Writes to `0x04000400` cannot be snooped passively in hardware, so ARM9 code must intercept them.
+  * Like `nds-bootstrap`, an automated patcher can scan any `.nds` binary for standard `NitroSDK` signatures (`MI_SendGXCommand*`, `G3_SwapBuffers`, `GX_BeginLoadTex` / `GX_EndLoadTex`, `DMA3` GXFIFO transfers) plus scan literal pools for inline `0x04000400..0x040005FF` register writes.
+  * **Small Per-Game Profiles** are only needed for:
+    1. **400×240 Widescreen Frustum Culling** (reusing TWiLight Menu++ / TWPatch's existing per-game widescreen aspect-ratio table; 320×240 4:3 needs none).
+    2. **Special `DISPCAPCNT` modes** (dual-screen 30 FPS 3D or render-to-texture shadow/blur passes; *Mario Kart DS* is single-screen 60 FPS 3D).
+
+---
+
+## 7. Concrete Next-Steps Roadmap
+
+1. **Milestone 1 — Safe `RTCom` ARM11 Handshake (No `TwlBg.cxi` Modification)**:
+   * Restore the working TWPatch-generated `TwlBg.cxi` backup on the 3DS SD card.
+   * Add an ARM7 `RTCom` driver to `nds-3d-poc` that uploads a small ARM11 stub to `0x00201000` (`CMD 0x41` + `0x42`) and exchanges a live frame counter (`CMD 0x44`) displayed on the NDS bottom screen.
+2. **Milestone 2 — Native 400×240 Cube Inside `TwlBg` (`DMPGL` / PICA200)**:
+   * Decompile `TwlBg`'s `DMPGL` draw pipeline (`0x0030084A`, `0x003053C4`, `0x003054B8`, `0x0031C1B8`) using Ghidra (`C:\GHIDRA`) on decompressed `TwlBg` (`base 0x00300000`).
+   * Drive the 400×240 spinning cube on the 3DS Top Screen inside `TWL_FIRM` using live rotation angles sent from `nds-3d-poc.nds` over `RTCom`.
+3. **Milestone 3 — High-Bandwidth `VRAM_A` → `LGYFB1` Command Tunnel**:
+   * Set `LGYFB1` (`0x1EC11200`) to unfiltered 1:1 capture, transmit serialized vertex/matrix buffers via `VRAM_A` (`MODE_FB0`) with a magic header + CRC, and render dynamic geometry sent from NDS ARM9 at 60 FPS.
+4. **Milestone 4 — Universal `GXFIFO` + Per-Scene Texture Cache & *Mario Kart DS* Test**:
+   * Implement the `GXFIFO` opcode interpreter and 3DS VRAM per-scene texture/VBO cache on ARM11, then hook `NitroSDK` `GX` / `DMA3` functions on a *Mario Kart DS* test build using DSi Extended RAM (`0x0C400000`).

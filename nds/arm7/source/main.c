@@ -35,11 +35,11 @@ static bool    s_rtc_bitrev    = true;
 static uint8_t s_last_rtc_user = 0x00u;
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
-    0x003008B2u,                 /* 0: N3DS DMPGL callsite (aligned 0x003008B0) */
-    BIFROST_ARM11_VRAM_HIT_ADDR, /* 1: 0x0020200C g_vram_hit_addr               */
-    BIFROST_ARM11_DATA_BASE,     /* 2: 0x00202000 g_call_count                  */
-    0x0031F63Cu,                 /* 3: N3DS RTCom plugin_base literal           */
-    0x00300862u                  /* 4: O3DS DMPGL callsite (aligned 0x00300860) */
+    0x00100540u, /* 0: RTCom entry (expect 4646B4FF) */
+    0x00202000u, /* 1: AXI WRAM data page            */
+    0x003008B0u, /* 2: N3DS TwlBg .text              */
+    0x00302728u, /* 3: DsFatalError .text cave       */
+    0x00100000u  /* 4: inner code base               */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {
@@ -266,7 +266,7 @@ int main(void) {
                     idx = 0u;
                 }
                 uint32_t val = 0;
-                bool ok = rtcom_peek32(k_peek_addrs[idx], &val);
+                bool ok = rtcom_peek32(k_peek_addrs[idx] & ~3u, &val);
                 if (ok) {
                     pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
                         BIFROST_IPC_EVT_PEEK_LO, 1u,

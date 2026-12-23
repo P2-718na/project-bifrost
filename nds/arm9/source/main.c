@@ -30,11 +30,11 @@ typedef enum {
 } TopOutputMode;
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
-    0x003008B2u,                 /* 0: N3DS callsite */
-    BIFROST_ARM11_VRAM_HIT_ADDR, /* 1: g_vram_hit    */
-    BIFROST_ARM11_DATA_BASE,     /* 2: g_call_count  */
-    0x0031F63Cu,                 /* 3: RTCom pbase   */
-    0x00300862u                  /* 4: O3DS callsite */
+    0x00100540u, /* 0: RTCom entry      */
+    0x00202000u, /* 1: AXI WRAM page    */
+    0x003008B0u, /* 2: N3DS TwlBg .text */
+    0x00302728u, /* 3: DsFatalError cave*/
+    0x00100000u  /* 4: inner code base  */
 };
 
 static volatile bool     s_arm11_connected = false;
@@ -54,10 +54,9 @@ static volatile uint8_t  s_last_res        = 0;
 static volatile uint32_t s_pxi_rx_cnt      = 0;
 
 static volatile uint8_t  s_peek_idx        = 0;
+static volatile bool     s_peek_started    = false;
 static volatile bool     s_peek_ok         = false;
 static volatile bool     s_peek_has_val    = false;
-static volatile bool     s_peek_auto_vram  = false;
-static volatile bool     s_peek_auto_init  = false;
 static volatile uint32_t s_peek_val_lo     = 0;
 static volatile uint32_t s_peek_val        = 0;
 
@@ -87,9 +86,6 @@ static void arm9_pxi_cb(void *user, u32 val) {
             s_connect_step    = 0;
             s_arm11_connected = (ok != 0u) && (res == BIFROST_RPC_ACK_MAGIC);
             s_last_ping_ack   = res;
-            if (s_arm11_connected) {
-                s_peek_auto_init = true;
-            }
             break;
         case BIFROST_IPC_EVT_PING:
             s_last_ping_ack   = res;
@@ -98,9 +94,6 @@ static void arm9_pxi_cb(void *user, u32 val) {
         case BIFROST_IPC_EVT_PROBE:
             s_probe_mask      = res;
             s_hook_frames_lo  = aux;
-            if ((ok != 0u) && (res & BIFROST_PROBE_FOUND_SYNC)) {
-                s_peek_auto_vram = true;
-            }
             break;
         case BIFROST_IPC_EVT_HOOK:
             s_dmpgl_hook_on   = (ok != 0u) && (aux != 0u) && (res == 0x3Au || res == 0x3Bu);
@@ -205,23 +198,16 @@ int main(void) {
         }
         if (kDown & KEY_SELECT) {
             if (s_arm11_connected) {
-                uint8_t next_idx = (uint8_t)((s_peek_idx + 1u) % BIFROST_PEEK_PRESET_COUNT);
+                uint8_t next_idx = s_peek_started
+                    ? (uint8_t)((s_peek_idx + 1u) % BIFROST_PEEK_PRESET_COUNT)
+                    : 0u;
+                s_peek_started = true;
                 s_peek_idx = next_idx;
                 pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | next_idx);
             }
         }
         if (kDown & (KEY_L | KEY_R)) {
             widescreen_15_9 = !widescreen_15_9;
-        }
-
-        if (s_peek_auto_init && s_arm11_connected) {
-            s_peek_auto_init = false;
-            s_peek_idx = BIFROST_PEEK_N3DS_CALLSITE;
-            pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | BIFROST_PEEK_N3DS_CALLSITE);
-        } else if (s_peek_auto_vram && s_arm11_connected) {
-            s_peek_auto_vram = false;
-            s_peek_idx = BIFROST_PEEK_VRAM_HIT_ADDR;
-            pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | BIFROST_PEEK_VRAM_HIT_ADDR);
         }
 
         size_t gx_words = bifrost_build_demo_gxfifo_frame(s_gxfifo_buf, 1024, angle);

@@ -54,7 +54,9 @@ from twlbg_tool import (  # noqa: E402
     embed_plugin_in_text,
     inspect_rtcom_plugin_base,
     is_embedded_plugin_base,
+    is_inline_dbg_rtcom,
     parse_ncch_and_exheader,
+    patch_rtcom_inline_dbg,
     repack_cxi_bytes,
 )
 
@@ -440,6 +442,9 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
     if rt_off == -1:
         return cxi_path
 
+    if is_inline_dbg_rtcom(decomp, rt_off):
+        return cxi_path
+
     pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
     if is_embedded_plugin_base(decomp, pbase, text_va=meta["text"][0]):
         return cxi_path
@@ -452,7 +457,7 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
 
     src_for_embed = bak if (target == cxi_path and pbase == BIFROST_RTCOM_PLUGIN_BASE and bak.is_file()) else cxi_path
     pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
-    print(f"[*] Upgrading {cxi_path.name} ({pbase_str}) to Bifrost embedded .text plugin ...")
+    print(f"[*] Upgrading {cxi_path.name} ({pbase_str}) to Bifrost RTCom debugger / embedded plugin ...")
 
     src_sha = sha256_file(src_for_embed)
     for raw_cand, prebuilt_cand in (
@@ -470,13 +475,29 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
             )
             pb_rt = pb_dec.find(RTCOM_SIGNATURE)
             pb_base = inspect_rtcom_plugin_base(pb_dec, pb_rt, text_va=pb_meta["text"][0])
-            if is_embedded_plugin_base(pb_dec, pb_base, text_va=pb_meta["text"][0]):
+            if is_inline_dbg_rtcom(pb_dec, pb_rt) or is_embedded_plugin_base(pb_dec, pb_base, text_va=pb_meta["text"][0]):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(prebuilt_cand, target)
-                print(f"[+] Installed prebuilt embedded TwlBg ({prebuilt_cand.name}) -> {target}")
+                print(f"[+] Installed prebuilt Bifrost TwlBg ({prebuilt_cand.name}) -> {target}")
                 return target
 
-    return _embed_plugin_bytes_from_repo(src_for_embed, target)
+    try:
+        src_data = src_for_embed.read_bytes()
+        src_meta = parse_ncch_and_exheader(src_data)
+        src_raw = src_data[src_meta["code_start"] : src_meta["code_start"] + src_meta["code_size"]]
+        src_dec, _ = (
+            blz_decompress(src_raw, verify_inplace=True)
+            if src_meta["is_compressed"]
+            else (src_raw, 0)
+        )
+        patched_dec, _ = patch_rtcom_inline_dbg(src_dec, text_va=src_meta["text"][0])
+        final_cxi, _ = repack_cxi_bytes(src_data, patched_dec)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(final_cxi)
+        print(f"[+] Wrote Bifrost inline-dbg TwlBg -> {target} ({len(final_cxi):,} B)")
+        return target
+    except ValueError:
+        return _embed_plugin_bytes_from_repo(src_for_embed, target)
 
 
 def check_twlbg(twlbg_path: Path) -> None:
@@ -501,25 +522,32 @@ def check_twlbg(twlbg_path: Path) -> None:
         rt_off = decomp.find(RTCOM_SIGNATURE)
         if rt_off != -1:
             rt_va = meta["text"][0] + rt_off
-            pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
-            if is_embedded_plugin_base(decomp, pbase, text_va=meta["text"][0]):
-                mode = "Thumb-1" if (pbase & 1) else "ARM"
+            if is_inline_dbg_rtcom(decomp, rt_off):
                 print(
                     f"\n[+] TwlBg check: {twlbg_path} OK "
                     f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
-                    f"Embedded plugin @ 0x{pbase:08X} {mode})"
-                )
-            elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
-                print(
-                    f"\n[!] WARNING: {twlbg_path} has legacy dynamic RWX @ 0x{pbase:08X} "
-                    "(rebuild/redeploy with embedded .text plugin)!"
+                    f"[Bifrost inline RTCom debugger ready])"
                 )
             else:
-                pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
-                print(
-                    f"\n[!] WARNING: {twlbg_path} has RTCom @ 0x{rt_va:08X}, "
-                    f"but plugin base is {pbase_str} (non-executable on stock TWL_FIRM)!"
-                )
+                pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
+                if is_embedded_plugin_base(decomp, pbase, text_va=meta["text"][0]):
+                    mode = "Thumb-1" if (pbase & 1) else "ARM"
+                    print(
+                        f"\n[+] TwlBg check: {twlbg_path} OK "
+                        f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
+                        f"Embedded plugin @ 0x{pbase:08X} {mode})"
+                    )
+                elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
+                    print(
+                        f"\n[!] WARNING: {twlbg_path} has legacy dynamic RWX @ 0x{pbase:08X} "
+                        "(rebuild/redeploy with embedded .text plugin)!"
+                    )
+                else:
+                    pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
+                    print(
+                        f"\n[!] WARNING: {twlbg_path} has RTCom @ 0x{rt_va:08X}, "
+                        f"but plugin base is {pbase_str} (non-executable on stock TWL_FIRM)!"
+                    )
         else:
             print(
                 f"\n[!] WARNING: {twlbg_path} is present but RTCom signature was NOT detected! "

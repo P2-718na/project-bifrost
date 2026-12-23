@@ -20,6 +20,7 @@ Usage:
   python3 tools/twlbg_tool.py repack       <orig.cxi> <patched_decomp.bin> <out.cxi>
   python3 tools/twlbg_tool.py patch-rtcom  <orig.cxi> <out.cxi>
   python3 tools/twlbg_tool.py embed-plugin <orig.cxi> <plugin.bin> <out.cxi>
+  python3 tools/twlbg_tool.py patch-dbg    <orig.cxi> <out.cxi>
 """
 
 import argparse
@@ -28,6 +29,18 @@ import struct
 from typing import Optional, Tuple
 
 RTCOM_SIGNATURE = bytes.fromhex("ffb44646774610e007b50321")
+# Self-contained 52-byte Thumb-1 PING + PEEK32 handler placed at N3DS RTCom +0x8C
+# (0x0031F60C..0x0031F63F; zero external jumps, zero stack push/pop):
+#   step 0    : 0x10 -> 0xB1 (PING), other (0x40) -> inc step_idx & echo
+#   steps 1..4: store addr LE bytes into peek_buf (+0xB8); step 4 reads *(u32*)addr
+#   steps 5..8: return val LE bytes 0..3 from peek_buf (+0xBC)
+BIFROST_INLINE_DBG_STUB = bytes.fromhex(
+    "d9b2002a03d110290cd1b121ece707a3"
+    "013a032a05d8995404d11a6812685a60"
+    "00e0995c426801324260dde700000000"
+    "00000000"
+)
+BIFROST_INLINE_DBG_MAGIC = BIFROST_INLINE_DBG_STUB[:8]
 DSFATAL_ANCHOR = b"DsFatalError.bclyt"
 DSFATAL_CAVE_OFFSET_FROM_ANCHOR = -0x150
 DSFATAL_CAVE_SIZE = 0x284  # 644 bytes
@@ -334,6 +347,44 @@ def inspect_rtcom_plugin_base(decomp: bytes, rtcom_off: int, text_va: int = 0x00
     return None
 
 
+def is_inline_dbg_rtcom(decomp: bytes, rtcom_off: int) -> bool:
+    if rtcom_off < 0 or rtcom_off + 0xC0 > len(decomp):
+        return False
+    return decomp[rtcom_off + 0x8C : rtcom_off + 0x94] == BIFROST_INLINE_DBG_MAGIC
+
+
+def patch_rtcom_inline_dbg(decomp: bytes, text_va: int = 0x00300000) -> Tuple[bytes, dict]:
+    """
+    Patches N3DS TWPatch RTCom (0x0031F580) in-place with a self-contained
+    52-byte Thumb-1 PING + PEEK32 debugger inside +0x8C..+0xBF (zero external
+    jumps, zero stack push/pop, zero 0x00300000 or 0x00202000 access on PING).
+    """
+    buf = bytearray(decomp)
+    rt = buf.find(RTCOM_SIGNATURE)
+    if rt == -1:
+        raise ValueError("TWPatch RTCom signature not found in TwlBg .code.")
+    if rt + 0xC0 > len(buf) or bytes(buf[rt + 0x74 : rt + 0x78]) != bytes.fromhex("a9740420"):
+        raise ValueError(
+            f"RTCom layout at 0x{text_va + rt:08X} does not match N3DS RTCom (patch-dbg is N3DS-only)."
+        )
+    if bytes(buf[rt + 0x68 : rt + 0x6C]) not in (
+        bytes.fromhex("442919d0"),
+        bytes.fromhex("44290fd0"),
+    ):
+        raise ValueError(
+            f"Unexpected CMD 0x44 branch instruction at 0x{text_va + rt + 0x68:08X}."
+        )
+
+    buf[rt + 0x6A : rt + 0x6C] = bytes.fromhex("0fd0")  # beq +0x0F -> +0x8C (0x31F60C)
+    buf[rt + 0x8C : rt + 0xC0] = BIFROST_INLINE_DBG_STUB
+    return bytes(buf), {
+        "rtcom_va": text_va + rt,
+        "branch_va": text_va + rt + 0x6A,
+        "stub_va": text_va + rt + 0x8C,
+        "stub_size": len(BIFROST_INLINE_DBG_STUB),
+    }
+
+
 def is_embedded_plugin_base(decomp: bytes, pbase: Optional[int], text_va: int = 0x00300000) -> bool:
     if pbase is None:
         return False
@@ -560,16 +611,19 @@ def cmd_info(args):
     rtcom_off = decomp.find(RTCOM_SIGNATURE)
     if rtcom_off != -1:
         rtcom_va = t_a + rtcom_off
-        pbase = inspect_rtcom_plugin_base(decomp, rtcom_off, text_va=t_a)
-        if is_embedded_plugin_base(decomp, pbase, text_va=t_a):
-            mode = "Thumb-1" if (pbase & 1) else "ARM"
-            tag = f"Plugin @ 0x{pbase:08X} ({mode}) [Bifrost embedded .text ready]"
-        elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
-            tag = f"Plugin RWX @ 0x{pbase:08X} [Legacy dynamic RWX — rebuild with embed-plugin]"
-        elif pbase is not None:
-            tag = f"Plugin @ 0x{pbase:08X} [Stock XN — needs embed-plugin]"
+        if is_inline_dbg_rtcom(decomp, rtcom_off):
+            tag = f"Inline stub @ 0x{rtcom_va + 0x8C:08X} (Thumb-1) [Bifrost inline RTCom debugger ready]"
         else:
-            tag = "Plugin base unknown"
+            pbase = inspect_rtcom_plugin_base(decomp, rtcom_off, text_va=t_a)
+            if is_embedded_plugin_base(decomp, pbase, text_va=t_a):
+                mode = "Thumb-1" if (pbase & 1) else "ARM"
+                tag = f"Plugin @ 0x{pbase:08X} ({mode}) [Bifrost embedded .text ready]"
+            elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
+                tag = f"Plugin RWX @ 0x{pbase:08X} [Legacy dynamic RWX — rebuild with embed-plugin]"
+            elif pbase is not None:
+                tag = f"Plugin @ 0x{pbase:08X} [Stock XN — needs patch-dbg/embed-plugin]"
+            else:
+                tag = "Plugin base unknown"
         print(f"  TWPatch RTCom     : DETECTED at VAddr 0x{rtcom_va:08X} ({tag})")
     else:
         print("  TWPatch RTCom     : Not detected (Stock TwlBg)")
@@ -693,6 +747,33 @@ def cmd_embed_plugin(args):
     print(f"[+] Wrote Bifrost embedded TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
 
 
+def cmd_patch_dbg(args):
+    with open(args.orig_cxi, "rb") as f:
+        orig_cxi = f.read()
+
+    meta = parse_ncch_and_exheader(orig_cxi)
+    code_raw = orig_cxi[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+    decomp, prefix = (
+        blz_decompress(code_raw, verify_inplace=True)
+        if meta["is_compressed"]
+        else (code_raw, 0)
+    )
+
+    patched_decomp, info = patch_rtcom_inline_dbg(decomp, text_va=meta["text"][0])
+    print(
+        f"[*] Patched N3DS RTCom @ 0x{info['rtcom_va']:08X}: "
+        f"beq @ 0x{info['branch_va']:08X} -> inline {info['stub_size']} B Thumb-1 "
+        f"PING+PEEK32 debugger @ 0x{info['stub_va']:08X}"
+    )
+    print(f"[*] Recompressing 0x{len(patched_decomp):X} bytes (prefix 0x{prefix:X}) & verifying BLZ safety...")
+    final_cxi, code_len = repack_cxi_bytes(orig_cxi, patched_decomp)
+
+    with open(args.out_cxi, "wb") as f:
+        f.write(final_cxi)
+
+    print(f"[+] Wrote Bifrost inline-dbg TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
+
+
 def main():
     p = argparse.ArgumentParser(description="BLZ-aware TwlBg.cxi inspection and patching utility")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -733,6 +814,11 @@ def main():
     p_emb.add_argument("out_cxi")
     p_emb.add_argument("--arm", action="store_true", help="Mark entry as ARM instead of Thumb-1")
     p_emb.set_defaults(func=cmd_embed_plugin)
+
+    p_dbg = sub.add_parser("patch-dbg")
+    p_dbg.add_argument("orig_cxi")
+    p_dbg.add_argument("out_cxi")
+    p_dbg.set_defaults(func=cmd_patch_dbg)
 
     args = p.parse_args()
     args.func(args)

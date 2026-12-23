@@ -8,7 +8,7 @@ BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/arm11_plugin.bin
 ELF       := $(BUILD_DIR)/arm11_plugin.elf
 OBJ       := $(BUILD_DIR)/plugin.o
-MAX_BYTES := 644
+MAX_BYTES := 252
 
 .PHONY: all clean disasm
 

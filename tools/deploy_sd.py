@@ -48,15 +48,17 @@ SKIP_ROOT_DIRS = {
 sys.path.insert(0, str(SCRIPT_DIR))
 from twlbg_tool import (  # noqa: E402
     BIFROST_RTCOM_PLUGIN_BASE,
+    INNER_CAVE_THUMB_ENTRY,
     RTCOM_SIGNATURE,
     STOCK_RTCOM_PLUGIN_BASE,
     blz_decompress,
+    embed_plugin_in_inner,
     embed_plugin_in_text,
     inspect_rtcom_plugin_base,
     is_embedded_plugin_base,
     is_inline_dbg_rtcom,
+    is_inner_embedded_rtcom,
     parse_ncch_and_exheader,
-    patch_rtcom_inline_dbg,
     repack_cxi_bytes,
 )
 
@@ -442,7 +444,7 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
     if rt_off == -1:
         return cxi_path
 
-    if is_inline_dbg_rtcom(decomp, rt_off):
+    if is_inner_embedded_rtcom(decomp, rt_off):
         return cxi_path
 
     pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
@@ -455,9 +457,9 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
         shutil.copy2(cxi_path, bak)
         print(f"[*] Backed up stock-RTCom TwlBg.cxi -> {bak}")
 
-    src_for_embed = bak if (target == cxi_path and pbase == BIFROST_RTCOM_PLUGIN_BASE and bak.is_file()) else cxi_path
-    pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
-    print(f"[*] Upgrading {cxi_path.name} ({pbase_str}) to Bifrost RTCom debugger / embedded plugin ...")
+    src_for_embed = bak if (target == cxi_path and (pbase == BIFROST_RTCOM_PLUGIN_BASE or is_inline_dbg_rtcom(decomp, rt_off)) and bak.is_file()) else cxi_path
+    pbase_str = f"0x{pbase:08X}" if pbase is not None else ("inline-dbg" if is_inline_dbg_rtcom(decomp, rt_off) else "unknown")
+    print(f"[*] Upgrading {cxi_path.name} ({pbase_str}) to Bifrost inner-embedded plugin (0x{INNER_CAVE_THUMB_ENTRY:08X}) ...")
 
     src_sha = sha256_file(src_for_embed)
     for raw_cand, prebuilt_cand in (
@@ -475,12 +477,17 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
             )
             pb_rt = pb_dec.find(RTCOM_SIGNATURE)
             pb_base = inspect_rtcom_plugin_base(pb_dec, pb_rt, text_va=pb_meta["text"][0])
-            if is_inline_dbg_rtcom(pb_dec, pb_rt) or is_embedded_plugin_base(pb_dec, pb_base, text_va=pb_meta["text"][0]):
+            if is_inner_embedded_rtcom(pb_dec, pb_rt) or is_embedded_plugin_base(pb_dec, pb_base, text_va=pb_meta["text"][0]):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(prebuilt_cand, target)
                 print(f"[+] Installed prebuilt Bifrost TwlBg ({prebuilt_cand.name}) -> {target}")
                 return target
 
+    plugin_bin = REPO_ROOT / "arm11_plugin" / "build" / "arm11_plugin.bin"
+    if not plugin_bin.is_file():
+        raise FileNotFoundError(
+            f"Missing built ARM11 plugin binary: {plugin_bin} (run `make arm11` first)"
+        )
     try:
         src_data = src_for_embed.read_bytes()
         src_meta = parse_ncch_and_exheader(src_data)
@@ -490,11 +497,11 @@ def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) ->
             if src_meta["is_compressed"]
             else (src_raw, 0)
         )
-        patched_dec, _ = patch_rtcom_inline_dbg(src_dec, text_va=src_meta["text"][0])
+        patched_dec, _ = embed_plugin_in_inner(src_dec, plugin_bin.read_bytes(), text_va=src_meta["text"][0])
         final_cxi, _ = repack_cxi_bytes(src_data, patched_dec)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(final_cxi)
-        print(f"[+] Wrote Bifrost inline-dbg TwlBg -> {target} ({len(final_cxi):,} B)")
+        print(f"[+] Wrote Bifrost inner-embedded TwlBg -> {target} ({len(final_cxi):,} B)")
         return target
     except ValueError:
         return _embed_plugin_bytes_from_repo(src_for_embed, target)
@@ -522,7 +529,13 @@ def check_twlbg(twlbg_path: Path) -> None:
         rt_off = decomp.find(RTCOM_SIGNATURE)
         if rt_off != -1:
             rt_va = meta["text"][0] + rt_off
-            if is_inline_dbg_rtcom(decomp, rt_off):
+            if is_inner_embedded_rtcom(decomp, rt_off):
+                print(
+                    f"\n[+] TwlBg check: {twlbg_path} OK "
+                    f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
+                    f"[Bifrost embedded inner 0x{INNER_CAVE_THUMB_ENTRY:08X} ready])"
+                )
+            elif is_inline_dbg_rtcom(decomp, rt_off):
                 print(
                     f"\n[+] TwlBg check: {twlbg_path} OK "
                     f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "

@@ -20,6 +20,7 @@ Usage:
   python3 tools/twlbg_tool.py repack       <orig.cxi> <patched_decomp.bin> <out.cxi>
   python3 tools/twlbg_tool.py patch-rtcom  <orig.cxi> <out.cxi>
   python3 tools/twlbg_tool.py embed-plugin <orig.cxi> <plugin.bin> <out.cxi>
+  python3 tools/twlbg_tool.py embed-inner  <orig.cxi> <plugin.bin> <out.cxi>
   python3 tools/twlbg_tool.py patch-dbg    <orig.cxi> <out.cxi>
 """
 
@@ -29,6 +30,10 @@ import struct
 from typing import Optional, Tuple
 
 RTCOM_SIGNATURE = bytes.fromhex("ffb44646774610e007b50321")
+INNER_CAVE_OFFSET_FROM_RTCOM = 0xE0  # 0x00100540 + 0xE0 = 0x00100620 (file 0x0031F660)
+INNER_CAVE_RUNTIME_VA = 0x00100620
+INNER_CAVE_THUMB_ENTRY = INNER_CAVE_RUNTIME_VA | 1  # 0x00100621
+INNER_CAVE_SIZE = 252  # 0xFC bytes (0x00100620..0x0010071B)
 # Self-contained 52-byte Thumb-1 PING + PEEK32 handler placed at N3DS RTCom +0x8C
 # (0x0031F60C..0x0031F63F; zero external jumps, zero stack push/pop):
 #   step 0    : 0x10 -> 0xB1 (PING), other (0x40) -> inc step_idx & echo
@@ -340,11 +345,61 @@ def inspect_rtcom_plugin_base(decomp: bytes, rtcom_off: int, text_va: int = 0x00
     end = min(len(decomp) - 3, rtcom_off + 0x100)
     for off in range(rtcom_off, end, 2):
         val = struct.unpack_from("<I", decomp, off)[0]
-        if val in (BIFROST_RTCOM_PLUGIN_BASE, STOCK_RTCOM_PLUGIN_BASE):
+        if val in (BIFROST_RTCOM_PLUGIN_BASE, STOCK_RTCOM_PLUGIN_BASE, INNER_CAVE_THUMB_ENTRY, INNER_CAVE_RUNTIME_VA):
             return val
         if 0x00302500 <= (val & ~1) < 0x00302A00:
             return val
     return None
+
+
+def is_inner_embedded_rtcom(decomp: bytes, rtcom_off: int) -> bool:
+    if rtcom_off < 0 or rtcom_off + INNER_CAVE_OFFSET_FROM_RTCOM + 4 > len(decomp):
+        return False
+    pbase = struct.unpack_from("<I", decomp, rtcom_off + 0xBC)[0]
+    if pbase != INNER_CAVE_THUMB_ENTRY:
+        return False
+    cave_off = rtcom_off + INNER_CAVE_OFFSET_FROM_RTCOM
+    return decomp[cave_off : cave_off + 4] != b"\x00\x00\x00\x00"
+
+
+def embed_plugin_in_inner(
+    decomp: bytes,
+    plugin_bytes: bytes,
+    text_va: int = 0x00300000,
+) -> Tuple[bytes, dict]:
+    """
+    Embeds a compact Thumb-1 ARM11 plugin (<= 252 B) directly inside N3DS
+    TwlBg's live, kernel-mapped 0x00100000 inner code segment at 0x00100620
+    (file 0x0031F660, zero inner callers) and repoints RTCom [0x0031F63C] to
+    0x00100621. Leaves CMD 0x44 beq (rt+0x6A = 19d0), startup_7a, and .bss untouched.
+    """
+    if len(plugin_bytes) == 0 or len(plugin_bytes) > INNER_CAVE_SIZE:
+        raise ValueError(
+            f"Plugin size ({len(plugin_bytes)} B) must be between 1 and {INNER_CAVE_SIZE} bytes."
+        )
+    buf = bytearray(decomp)
+    rt = buf.find(RTCOM_SIGNATURE)
+    if rt == -1:
+        raise ValueError("TWPatch RTCom signature not found in TwlBg .code.")
+    if rt + 0xC0 > len(buf) or bytes(buf[rt + 0x74 : rt + 0x78]) != bytes.fromhex("a9740420"):
+        raise ValueError(
+            f"RTCom layout at 0x{text_va + rt:08X} does not match N3DS RTCom (embed-inner is N3DS-only)."
+        )
+
+    cave_off = rt + INNER_CAVE_OFFSET_FROM_RTCOM
+    buf[cave_off : cave_off + INNER_CAVE_SIZE] = plugin_bytes.ljust(INNER_CAVE_SIZE, b"\x00")
+    old_pbase = struct.unpack_from("<I", buf, rt + 0xBC)[0]
+    struct.pack_into("<I", buf, rt + 0xBC, INNER_CAVE_THUMB_ENTRY)
+    return bytes(buf), {
+        "rtcom_va": text_va + rt,
+        "pbase_lit_va": text_va + rt + 0xBC,
+        "cave_file_va": text_va + cave_off,
+        "cave_runtime_va": INNER_CAVE_RUNTIME_VA,
+        "cave_size": INNER_CAVE_SIZE,
+        "plugin_size": len(plugin_bytes),
+        "old_plugin_base": old_pbase,
+        "new_plugin_base": INNER_CAVE_THUMB_ENTRY,
+    }
 
 
 def is_inline_dbg_rtcom(decomp: bytes, rtcom_off: int) -> bool:
@@ -611,7 +666,9 @@ def cmd_info(args):
     rtcom_off = decomp.find(RTCOM_SIGNATURE)
     if rtcom_off != -1:
         rtcom_va = t_a + rtcom_off
-        if is_inline_dbg_rtcom(decomp, rtcom_off):
+        if is_inner_embedded_rtcom(decomp, rtcom_off):
+            tag = f"Plugin @ 0x{INNER_CAVE_THUMB_ENTRY:08X} (Thumb-1) [Bifrost embedded inner 0x{INNER_CAVE_THUMB_ENTRY:08X} ready]"
+        elif is_inline_dbg_rtcom(decomp, rtcom_off):
             tag = f"Inline stub @ 0x{rtcom_va + 0x8C:08X} (Thumb-1) [Bifrost inline RTCom debugger ready]"
         else:
             pbase = inspect_rtcom_plugin_base(decomp, rtcom_off, text_va=t_a)
@@ -747,6 +804,36 @@ def cmd_embed_plugin(args):
     print(f"[+] Wrote Bifrost embedded TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
 
 
+def cmd_embed_inner(args):
+    with open(args.orig_cxi, "rb") as f:
+        orig_cxi = f.read()
+    with open(args.plugin_bin, "rb") as f:
+        plugin_bytes = f.read()
+
+    meta = parse_ncch_and_exheader(orig_cxi)
+    code_raw = orig_cxi[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+    decomp, prefix = (
+        blz_decompress(code_raw, verify_inplace=True)
+        if meta["is_compressed"]
+        else (code_raw, 0)
+    )
+
+    patched_decomp, info = embed_plugin_in_inner(decomp, plugin_bytes, text_va=meta["text"][0])
+    print(
+        f"[*] Embedded {info['plugin_size']} / {info['cave_size']} B (Thumb-1) into "
+        f"inner cave 0x{info['cave_runtime_va']:08X} (file 0x{info['cave_file_va']:08X}); "
+        f"RTCom @ 0x{info['rtcom_va']:08X} lit 0x{info['pbase_lit_va']:08X}: "
+        f"0x{info['old_plugin_base']:08X} -> 0x{info['new_plugin_base']:08X}"
+    )
+    print(f"[*] Recompressing 0x{len(patched_decomp):X} bytes (prefix 0x{prefix:X}) & verifying BLZ safety...")
+    final_cxi, code_len = repack_cxi_bytes(orig_cxi, patched_decomp)
+
+    with open(args.out_cxi, "wb") as f:
+        f.write(final_cxi)
+
+    print(f"[+] Wrote Bifrost inner-embedded TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
+
+
 def cmd_patch_dbg(args):
     with open(args.orig_cxi, "rb") as f:
         orig_cxi = f.read()
@@ -814,6 +901,12 @@ def main():
     p_emb.add_argument("out_cxi")
     p_emb.add_argument("--arm", action="store_true", help="Mark entry as ARM instead of Thumb-1")
     p_emb.set_defaults(func=cmd_embed_plugin)
+
+    p_ein = sub.add_parser("embed-inner")
+    p_ein.add_argument("orig_cxi")
+    p_ein.add_argument("plugin_bin")
+    p_ein.add_argument("out_cxi")
+    p_ein.set_defaults(func=cmd_embed_inner)
 
     p_dbg = sub.add_parser("patch-dbg")
     p_dbg.add_argument("orig_cxi")

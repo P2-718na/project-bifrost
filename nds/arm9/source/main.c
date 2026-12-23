@@ -30,11 +30,11 @@ typedef enum {
 } TopOutputMode;
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
-    0x00100540u, /* 0: RTCom entry      */
-    0x00202000u, /* 1: AXI WRAM page    */
-    0x003008B0u, /* 2: N3DS TwlBg .text */
-    0x00302728u, /* 3: DsFatalError cave*/
-    0x00100000u  /* 4: inner code base  */
+    0x0020200Cu, /* 0: g_vram_hit_addr  */
+    0x00202000u, /* 1: g_call_count     */
+    0x00100540u, /* 2: RTCom entry      */
+    0x00100620u, /* 3: embedded plugin  */
+    0x1F300000u  /* 4: 3DS VRAM base    */
 };
 
 static volatile bool     s_arm11_connected = false;
@@ -55,6 +55,7 @@ static volatile uint32_t s_pxi_rx_cnt      = 0;
 
 static volatile uint8_t  s_peek_idx        = 0;
 static volatile bool     s_peek_started    = false;
+static volatile bool     s_peek_auto_vram  = false;
 static volatile bool     s_peek_ok         = false;
 static volatile bool     s_peek_has_val    = false;
 static volatile uint32_t s_peek_val_lo     = 0;
@@ -94,6 +95,9 @@ static void arm9_pxi_cb(void *user, u32 val) {
         case BIFROST_IPC_EVT_PROBE:
             s_probe_mask      = res;
             s_hook_frames_lo  = aux;
+            if ((ok != 0u) && (res & BIFROST_PROBE_FOUND_SYNC)) {
+                s_peek_auto_vram = true;
+            }
             break;
         case BIFROST_IPC_EVT_HOOK:
             s_dmpgl_hook_on   = (ok != 0u) && (aux != 0u) && (res == 0x3Au || res == 0x3Bu);
@@ -208,6 +212,13 @@ int main(void) {
         }
         if (kDown & (KEY_L | KEY_R)) {
             widescreen_15_9 = !widescreen_15_9;
+        }
+
+        if (s_peek_auto_vram && s_arm11_connected) {
+            s_peek_auto_vram = false;
+            s_peek_started = true;
+            s_peek_idx = BIFROST_PEEK_VRAM_HIT_ADDR;
+            pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | BIFROST_PEEK_VRAM_HIT_ADDR);
         }
 
         size_t gx_words = bifrost_build_demo_gxfifo_frame(s_gxfifo_buf, 1024, angle);

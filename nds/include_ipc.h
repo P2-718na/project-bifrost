@@ -16,11 +16,11 @@
 #define BIFROST_IPC_PEEK32          0x00050000u /* ARM9 -> ARM7: low byte = preset target index 0..4  */
 
 /* Preset ARM11 PEEK32 targets (low byte of BIFROST_IPC_PEEK32, all 4B aligned) */
-#define BIFROST_PEEK_RTCOM_ENTRY    0u /* 0x00100540 (RTCom entry — expect 4646B4FF) */
-#define BIFROST_PEEK_AXI_WRAM       1u /* 0x00202000 (AXI WRAM RW data page)         */
-#define BIFROST_PEEK_N3DS_CALLSITE  2u /* 0x003008B0 (N3DS TwlBg .text)              */
-#define BIFROST_PEEK_DSFATAL_CAVE   3u /* 0x00302728 (DsFatalError .text cave)       */
-#define BIFROST_PEEK_INNER_BASE     4u /* 0x00100000 (inner code base)               */
+#define BIFROST_PEEK_VRAM_HIT_ADDR  0u /* 0x0020200C (g_vram_hit_addr)               */
+#define BIFROST_PEEK_CALL_COUNT     1u /* 0x00202000 (g_call_count)                  */
+#define BIFROST_PEEK_RTCOM_ENTRY    2u /* 0x00100540 (RTCom entry — expect 4646B4FF) */
+#define BIFROST_PEEK_PLUGIN_ENTRY   3u /* 0x00100620 (embedded Thumb-1 plugin)       */
+#define BIFROST_PEEK_VRAM_BASE      4u /* 0x1F300000 (3DS VRAM window start)         */
 #define BIFROST_PEEK_PRESET_COUNT   5u
 
 /* ARM7 -> ARM9 reply packet packed into 24 bits (fits in PXI imm26):

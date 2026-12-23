@@ -4,8 +4,8 @@ ENTRY(_plugin_start)
 
 SECTIONS
 {
-    /* Embedded inside TwlBg.cxi .text DsFatalError vtable cave (position-independent) */
-    . = 0x00302728;
+    /* Embedded inside TwlBg's live 0x00100000 inner code segment (zero inner callers) */
+    . = 0x00100620;
     .text : {
         KEEP(*(.text.entry))
         *(.text*)

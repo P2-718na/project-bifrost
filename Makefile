@@ -51,7 +51,7 @@ arm11:
 
 twlbg: arm11
 	@if [ -f dumps/TwlBg_n3ds.cxi ]; then \
-		python3 tools/twlbg_tool.py patch-dbg dumps/TwlBg_n3ds.cxi dumps/TwlBg_n3ds_bifrost.cxi; \
+		python3 tools/twlbg_tool.py embed-inner dumps/TwlBg_n3ds.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_n3ds_bifrost.cxi; \
 	fi
 	@if [ -f dumps/TwlBg.cxi ]; then \
 		python3 tools/twlbg_tool.py embed-plugin dumps/TwlBg.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_bifrost.cxi; \

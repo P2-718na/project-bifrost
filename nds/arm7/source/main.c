@@ -160,7 +160,8 @@ static bool rtcom_upload_arm11_plugin(uint8_t *out_aux, uint8_t *out_val) {
     /* Step 2: Upload 4-byte pre-pad + plugin bytes via CMD 0x41 / CONT_NEXT 0x81 */
     emit_step(mode_bit, 2u, 1u, BIFROST_RTCOM_STAT_DONE);
 
-    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_UPLOAD, pre_pad[0], &dummy, 2000)) {
+    uint8_t up_reply = 0;
+    if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_UPLOAD, pre_pad[0], &up_reply, 2000)) {
         rtcom_end_transaction();
         *out_aux = mode_bit | 2u;
         *out_val = s_last_rtc_user;
@@ -184,8 +185,8 @@ static bool rtcom_upload_arm11_plugin(uint8_t *out_aux, uint8_t *out_val) {
     }
     rtcom_end_transaction();
 
-    /* Step 3: Trigger CMD 0x42 (ARM11 svc 0x7A AddCodeSegment(0x00201000, 0x1000)) */
-    emit_step(mode_bit, 3u, 1u, 0x00u);
+    /* Step 3: Trigger CMD 0x42 (ARM11 L1 D-cache eviction sweep, param_byte must be 0x00) */
+    emit_step(mode_bit, 3u, 1u, up_reply);
 
     uint8_t rwx_reply = 0;
     if (!rtcom_exchange_step(BIFROST_RTCOM_CMD_FLUSH_ICACHE, 0x00u, &rwx_reply, 3000)) {

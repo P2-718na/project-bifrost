@@ -31,7 +31,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -46,7 +46,16 @@ SKIP_ROOT_DIRS = {
 }
 
 sys.path.insert(0, str(SCRIPT_DIR))
-from twlbg_tool import RTCOM_SIGNATURE, blz_decompress, parse_ncch_and_exheader  # noqa: E402
+from twlbg_tool import (  # noqa: E402
+    BIFROST_RTCOM_PLUGIN_BASE,
+    RTCOM_SIGNATURE,
+    STOCK_RTCOM_PLUGIN_BASE,
+    blz_decompress,
+    inspect_rtcom_plugin_base,
+    parse_ncch_and_exheader,
+    patch_rtcom_rwx,
+    repack_cxi_bytes,
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -153,6 +162,8 @@ def backup_sd_card(sd_root: Path, backup_dir: Path, force: bool = False) -> None
     print(f"[*] Backing up full SD card {sd_root} -> {backup_dir} ...")
 
     file_count = 0
+    reused_count = 0
+    skipped_errors = []
     total_bytes = 0
     last_reported_bytes = 0
     progress_byte_step = 50 * 1024 * 1024  # 50 MB
@@ -173,34 +184,44 @@ def backup_sd_card(sd_root: Path, backup_dir: Path, force: bool = False) -> None
             src_file = cur_dir / fname
             dst_file = dst_dir / fname
             try:
-                size = src_file.stat().st_size
-                shutil.copy2(src_file, dst_file)
-            except PermissionError as exc:
-                # Only warn for root OS metadata files; fail for user/3DS files.
-                if rel_dir == Path(".") or any(
-                    part.lower() in SKIP_ROOT_DIRS for part in rel_dir.parts
-                ):
-                    print(f"[!] Skipping protected OS file {src_file}: {exc}")
-                    continue
-                raise
+                src_stat = src_file.stat()
+                size = src_stat.st_size
+                if dst_file.is_file() and dst_file.stat().st_size == size:
+                    reused_count += 1
+                else:
+                    shutil.copy2(src_file, dst_file)
+            except OSError as exc:
+                # Do not abort the entire backup/deploy on a bad FAT32 cluster (e.g. LOST.DIR / WinError 1117)
+                if dst_file.exists():
+                    try:
+                        dst_file.unlink()
+                    except OSError:
+                        pass
+                print(f"[!] WARNING: Skipping unreadable file {src_file}: {exc}")
+                skipped_errors.append(f"{src_file}: {exc}")
+                continue
 
             file_count += 1
             total_bytes += size
             if (file_count % 100 == 0) or (total_bytes - last_reported_bytes >= progress_byte_step):
                 last_reported_bytes = total_bytes
                 mb = total_bytes / (1024 ** 2)
-                print(f"    ... {file_count} files copied ({mb:.1f} MB)")
+                print(f"    ... {file_count} files backed up ({mb:.1f} MB)")
 
     timestamp = datetime.now(timezone.utc).isoformat()
     sentinel.write_text(
         f"timestamp={timestamp}\n"
         f"source={sd_root}\n"
         f"files={file_count}\n"
-        f"bytes={total_bytes}\n",
+        f"reused={reused_count}\n"
+        f"skipped_errors={len(skipped_errors)}\n"
+        f"bytes={total_bytes}\n"
+        + "".join(f"error={e}\n" for e in skipped_errors),
         encoding="utf-8",
     )
     mb = total_bytes / (1024 ** 2)
-    print(f"[+] Full SD card backup complete: {backup_dir} ({file_count} files, {mb:.1f} MB)")
+    extra = f", {len(skipped_errors)} unreadable file(s) skipped" if skipped_errors else ""
+    print(f"[+] Full SD card backup complete: {backup_dir} ({file_count} files, {mb:.1f} MB{extra})")
 
 
 def extract_windows_drive_letter(sd_root: Path) -> Optional[str]:
@@ -238,36 +259,130 @@ def _is_windows_drive_present(drive_letter: str, sd_root: Path) -> bool:
         return False
 
 
+def _eject_win32_ioctl(drive_letter: str) -> Tuple[bool, str]:
+    """
+    Locale-independent Win32 media eject via CreateFileW(\\\\?\\X:) +
+    FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME / IOCTL_STORAGE_EJECT_MEDIA.
+    Works across all Windows display languages (unlike Shell InvokeVerb('Eject')).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_WRITE = 0x00000002
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    FSCTL_LOCK_VOLUME = 0x00090018
+    FSCTL_DISMOUNT_VOLUME = 0x00090020
+    IOCTL_STORAGE_MEDIA_REMOVAL = 0x002D4804
+    IOCTL_STORAGE_EJECT_MEDIA = 0x002D4808
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.DeviceIoControl.restype = wintypes.BOOL
+    k32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    k32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    dev_path = f"\\\\.\\{drive_letter}:"
+    handle = k32.CreateFileW(
+        dev_path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        handle = k32.CreateFileW(
+            dev_path,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            0,
+            None,
+        )
+    if handle == INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        return False, f"CreateFileW({dev_path}) failed with WinError {err}"
+
+    try:
+        bytes_ret = wintypes.DWORD(0)
+        k32.FlushFileBuffers(handle)
+
+        locked = False
+        for _ in range(6):
+            if k32.DeviceIoControl(handle, FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(bytes_ret), None):
+                locked = True
+                break
+            time.sleep(0.3)
+
+        dismounted = bool(
+            k32.DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(bytes_ret), None)
+        )
+        prevent = ctypes.c_byte(0)
+        k32.DeviceIoControl(
+            handle, IOCTL_STORAGE_MEDIA_REMOVAL,
+            ctypes.byref(prevent), ctypes.sizeof(prevent),
+            None, 0, ctypes.byref(bytes_ret), None,
+        )
+        ejected = bool(
+            k32.DeviceIoControl(handle, IOCTL_STORAGE_EJECT_MEDIA, None, 0, None, 0, ctypes.byref(bytes_ret), None)
+        )
+        err = ctypes.get_last_error()
+        if ejected or (locked and dismounted):
+            return True, "ok"
+        return False, f"IOCTL_STORAGE_EJECT_MEDIA failed (WinError {err}, locked={locked}, dismounted={dismounted})"
+    finally:
+        k32.CloseHandle(handle)
+
+
 def eject_sd_card(sd_root: Path) -> bool:
     sys.stdout.flush()
     drive_letter = extract_windows_drive_letter(sd_root)
-    ps_exe = shutil.which("powershell.exe") if os.name != "nt" else "powershell.exe"
 
+    if os.name == "nt" and drive_letter:
+        ok, detail = _eject_win32_ioctl(drive_letter)
+        if ok:
+            for _ in range(6):
+                if not _is_windows_drive_present(drive_letter, sd_root):
+                    break
+                time.sleep(0.25)
+            print(f"[+] Safely ejected {drive_letter}:\\ — you can now remove the SD card.")
+            return True
+
+    ps_exe = shutil.which("powershell.exe") if os.name != "nt" else "powershell.exe"
     if drive_letter and ps_exe:
         ps_cmd = (
             "$shell = New-Object -ComObject Shell.Application; "
             f"$item = $shell.Namespace(17).ParseName('{drive_letter}:'); "
             "if ($null -eq $item) { exit 2 }; "
-            "$item.InvokeVerb('Eject')"
+            "$verb = $item.Verbs() | Where-Object { $_.Name -match 'Eject|Espelli' } | Select-Object -First 1; "
+            "if ($null -ne $verb) { $verb.DoIt() } else { $item.InvokeVerb('Eject') }"
         )
         res = subprocess.run(
             [ps_exe, "-NoProfile", "-Command", ps_cmd],
             capture_output=True,
             text=True,
         )
-        if res.returncode != 0:
-            err = res.stderr.strip() or f"exit code {res.returncode}"
-            print(
-                f"[!] WARNING: Failed to request eject for {drive_letter}:\\ ({err}). "
-                "Please eject it manually before removing."
-            )
-            return False
-
-        for _ in range(10):
-            time.sleep(0.5)
-            if not _is_windows_drive_present(drive_letter, sd_root):
-                print(f"[+] Safely ejected {drive_letter}:\\ — you can now remove the SD card.")
-                return True
+        if res.returncode == 0:
+            for _ in range(10):
+                time.sleep(0.5)
+                if not _is_windows_drive_present(drive_letter, sd_root):
+                    print(f"[+] Safely ejected {drive_letter}:\\ — you can now remove the SD card.")
+                    return True
 
         print(
             f"[!] WARNING: Eject request was sent to {drive_letter}:\\, but Windows still reports "
@@ -279,6 +394,58 @@ def eject_sd_card(sd_root: Path) -> bool:
         os.sync()
     print(f"[i] Filesystem synced. Please unmount/eject {sd_root} safely before removing.")
     return False
+
+
+def ensure_bifrost_twlbg_cxi(cxi_path: Path, out_path: Optional[Path] = None) -> Path:
+    """
+    Ensures `cxi_path` has the Bifrost RTCom RWX patch (plugin @ 0x0012F000).
+    If `cxi_path` still uses stock TWPatch 0x00201000 (XN on stock TWL_FIRM),
+    generates the patched CXI at `out_path` (or in-place with a `.stock_rtcom.bak` backup).
+    """
+    data = cxi_path.read_bytes()
+    meta = parse_ncch_and_exheader(data)
+    raw_code = data[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+    decomp, _ = (
+        blz_decompress(raw_code, verify_inplace=True)
+        if meta["is_compressed"]
+        else (raw_code, 0)
+    )
+    rt_off = decomp.find(RTCOM_SIGNATURE)
+    if rt_off == -1:
+        return cxi_path
+
+    pbase = inspect_rtcom_plugin_base(decomp, rt_off)
+    if pbase == BIFROST_RTCOM_PLUGIN_BASE:
+        return cxi_path
+
+    target = out_path if out_path is not None else cxi_path
+    if target == cxi_path:
+        bak = cxi_path.with_name(cxi_path.name + ".stock_rtcom.bak")
+        if not bak.is_file():
+            shutil.copy2(cxi_path, bak)
+            print(f"[*] Backed up stock-RTCom TwlBg.cxi -> {bak}")
+
+    print(
+        f"[*] Applying Bifrost RTCom RWX patch (0x{STOCK_RTCOM_PLUGIN_BASE:08X} -> "
+        f"0x{BIFROST_RTCOM_PLUGIN_BASE:08X}) to {cxi_path.name} ..."
+    )
+    src_sha = sha256_file(cxi_path)
+    for raw_cand, prebuilt_cand in (
+        (REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi", REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"),
+        (REPO_ROOT / "dumps" / "TwlBg.cxi", REPO_ROOT / "dumps" / "TwlBg_bifrost.cxi"),
+    ):
+        if raw_cand.is_file() and prebuilt_cand.is_file() and sha256_file(raw_cand) == src_sha:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(prebuilt_cand, target)
+            print(f"[+] Installed prebuilt Bifrost RWX TwlBg ({prebuilt_cand.name}) -> {target}")
+            return target
+
+    patched_decomp, _ = patch_rtcom_rwx(decomp, text_va=meta["text"][0])
+    final_cxi, _ = repack_cxi_bytes(data, patched_decomp)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(final_cxi)
+    print(f"[+] Wrote Bifrost RWX TwlBg -> {target} ({len(final_cxi):,} B)")
+    return target
 
 
 def check_twlbg(twlbg_path: Path) -> None:
@@ -303,10 +470,19 @@ def check_twlbg(twlbg_path: Path) -> None:
         rt_off = decomp.find(RTCOM_SIGNATURE)
         if rt_off != -1:
             rt_va = meta["text"][0] + rt_off
-            print(
-                f"\n[+] TwlBg check: {twlbg_path} OK "
-                f"(decompressed 0x{len(decomp):X} B, RTCom active @ 0x{rt_va:08X})"
-            )
+            pbase = inspect_rtcom_plugin_base(decomp, rt_off)
+            if pbase == BIFROST_RTCOM_PLUGIN_BASE:
+                print(
+                    f"\n[+] TwlBg check: {twlbg_path} OK "
+                    f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
+                    f"Plugin RWX @ 0x{pbase:08X})"
+                )
+            else:
+                pbase_str = f"0x{pbase:08X}" if pbase is not None else "unknown"
+                print(
+                    f"\n[!] WARNING: {twlbg_path} has RTCom @ 0x{rt_va:08X}, "
+                    f"but plugin base is {pbase_str} (non-executable on stock TWL_FIRM)!"
+                )
         else:
             print(
                 f"\n[!] WARNING: {twlbg_path} is present but RTCom signature was NOT detected! "
@@ -388,9 +564,13 @@ def main() -> int:
     # Optionally install TwlBg.cxi (backing up any different existing file)
     twlbg_src: Optional[Path] = None
     if args.twlbg_n3ds:
-        twlbg_src = REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi"
+        raw_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi"
+        bifrost_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"
+        twlbg_src = bifrost_n3ds if bifrost_n3ds.is_file() else ensure_bifrost_twlbg_cxi(raw_n3ds, bifrost_n3ds)
     elif args.twlbg_o3ds:
-        twlbg_src = REPO_ROOT / "dumps" / "TwlBg.cxi"
+        raw_o3ds = REPO_ROOT / "dumps" / "TwlBg.cxi"
+        bifrost_o3ds = REPO_ROOT / "dumps" / "TwlBg_bifrost.cxi"
+        twlbg_src = bifrost_o3ds if bifrost_o3ds.is_file() else ensure_bifrost_twlbg_cxi(raw_o3ds, bifrost_o3ds)
     elif args.twlbg:
         twlbg_src = args.twlbg.resolve()
 
@@ -418,6 +598,9 @@ def main() -> int:
                 f"\n[!] WARNING: Found multiple TwlBg variants in {sysmod_dir} ({names}); "
                 "not renaming automatically. Pass --twlbg-n3ds or --twlbg-o3ds."
             )
+
+    if twlbg_dst.is_file() and args.twlbg is None:
+        ensure_bifrost_twlbg_cxi(twlbg_dst)
 
     check_twlbg(twlbg_dst)
 

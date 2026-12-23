@@ -4,7 +4,7 @@ ENTRY(_plugin_start)
 
 SECTIONS
 {
-    . = 0x00201000;
+    . = 0x0012F000;
     .text : {
         KEEP(*(.text.entry))
         *(.text*)

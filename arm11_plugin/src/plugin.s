@@ -2,18 +2,18 @@
  * arm11_plugin/src/plugin.s
  *
  * Freestanding ARMv6K plugin uploaded dynamically at runtime from the NDS ROM
- * into TwlBg's code page (0x00201000) via TWPatch RTCom (LGY_RTC 0x1EC47100).
+ * into TwlBg's boot-mapped RWX code page (0x0012F000) via Bifrost-patched
+ * TWPatch RTCom (LGY_RTC 0x1EC47100).
  *
- * ABI with TWPatch RTCom (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
- *   - CMD 0x41 writes bytes starting at 0x00200FFC (4-byte pre-pad + plugin).
- *   - CMD 0x42 executes `svc 0x7A(0x00201000, *(u32*)0x0020107C)`
- *     (AddCodeSegment, page-aligned 0x00001000 bytes).
- *   - CMD 0x44 invokes 0x00201000 via `blx r2` (bit 0 = 0 -> 32-bit ARM mode)
+ * ABI with Bifrost-patched TWPatch RTCom (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
+ *   - CMD 0x41 writes bytes starting at 0x0012EFFC (4-byte pre-pad + plugin).
+ *   - CMD 0x42 runs a user-mode L1 D-cache eviction sweep (returns 0x42).
+ *   - CMD 0x44 invokes 0x0012F000 via `blx r2` (bit 0 = 0 -> 32-bit ARM mode)
  *     with r0 = uint8_t sub_cmd, r1 = uint32_t step_index.
  *   - Must preserve r4..r11 (RTCom holds loop counter in r4 and LGY_RTC in r5).
  *
- * Memory layout (strict W^X separation):
- *   - 0x00201000 .. 0x00201FFF : RX code page (NEVER written after CMD 0x42!)
+ * Memory layout:
+ *   - 0x0012F000 .. 0x0012FFFF : Boot-mapped RWX code page (never written by plugin)
  *   - 0x00202000 .. 0x00202FFF : RW data page (zeroed by TwlBg boot at 0x300142)
  *       +0x00 : g_call_count
  *       +0x04 : g_hook_frames

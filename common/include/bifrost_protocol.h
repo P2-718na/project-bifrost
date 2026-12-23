@@ -79,11 +79,11 @@ typedef enum {
 /* =========================================================================
  * 2. RTCom (LGY_RTC 0x1EC47100 <-> NDS ARM7 REG_RTC) Control & RPC Channel
  * =========================================================================
- * Matches TWPatch's RTCom handler (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
- *   - 0x41: Upload byte to (0x00200FFC + step_index)
- *   - 0x42: AddCodeSegment(0x00201000, *(uint32_t*)0x0020107C) via svc 0x7A
+ * Matches Bifrost-patched TWPatch RTCom handler (VAddr 0x0031F328 O3DS / 0x0031F580 N3DS):
+ *   - 0x41: Upload byte to (0x0012EFFC + step_index) inside boot-mapped RWX segment
+ *   - 0x42: User-mode L1 D-cache eviction sweep (returns 0x42 in +0x12)
  *   - 0x44: Execute ARM function uint8_t fn(uint8_t param, uint32_t step_idx)
- *           at 0x00201000 and return 8-bit status via RTC_REG_CLKADJ (+0x12).
+ *           at 0x0012F000 and return 8-bit status via RTC_REG_CLKADJ (+0x12).
  *   - 0x83: Keepalive (replies 0x82 and stays in RTCom loop)
  *   - 0xFE: End transaction (clears LGY_RTC +0x13 to 0x00 and exits RTCom)
  */
@@ -99,8 +99,8 @@ typedef enum {
 #define BIFROST_RTCOM_CMD_END          0xFEu
 #define BIFROST_RTCOM_CONT_END         BIFROST_RTCOM_CMD_END
 
-#define BIFROST_ARM11_PLUGIN_BASE      0x00201000u
-#define BIFROST_ARM11_UPLOAD_BASE      0x00200FFCu /* CMD 0x41 starts at base - 4 */
+#define BIFROST_ARM11_PLUGIN_BASE      0x0012F000u /* Boot-mapped RWX code page   */
+#define BIFROST_ARM11_UPLOAD_BASE      0x0012EFFCu /* CMD 0x41 starts at base - 4 */
 #define BIFROST_ARM11_CODE_PAGE_SIZE   0x00001000u /* 4KB page-aligned for svc 0x7A */
 #define BIFROST_ARM11_DATA_BASE        0x00202000u /* Dedicated RW data page      */
 #define BIFROST_ARM11_SIZE_FIELD_OFF   0x7Cu       /* *(u32*)(0x0020107C)         */

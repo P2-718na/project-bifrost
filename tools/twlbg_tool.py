@@ -1,25 +1,41 @@
 #!/usr/bin/env python3
 """
-twlbg_tool.py — BLZ-Aware TwlBg.cxi Inspector, Decompressor, Compressor & Repacker
+twlbg_tool.py — BLZ-Aware TwlBg.cxi Inspector, Decompressor, Compressor & Patcher
 
 Prevents the BLZ stream corruption bug by transparently handling Nintendo 3DS
 Backward-LZ77 (BLZ) .code compression, verifying in-place decompression safety
 (dst >= src invariant), and updating ExeFS + NCCH SHA-256 hashes.
 
+Also provides `patch-rtcom` to relocate TWPatch RTCom's dynamic plugin page
+from XN AXI WRAM (0x00201000, which Prefetch-Aborts on stock/Luma TWL_FIRM
+without a custom /luma/twl.firm) into TwlBg's boot-mapped RWX code segment
+(0x0012F000), replacing CMD 0x42's broken runtime `svc 0x7A` with a user-mode
+L1 D-cache eviction sweep.
+
 Usage:
-  python3 tools/twlbg_tool.py info       <TwlBg.cxi>
-  python3 tools/twlbg_tool.py extract    <TwlBg.cxi> <out_decomp.bin>
-  python3 tools/twlbg_tool.py decompress <in_comp.bin> <out_decomp.bin>
-  python3 tools/twlbg_tool.py compress   <in_decomp.bin> <out_comp.bin>
-  python3 tools/twlbg_tool.py repack     <orig.cxi> <patched_decomp.bin> <out.cxi>
+  python3 tools/twlbg_tool.py info        <TwlBg.cxi>
+  python3 tools/twlbg_tool.py extract     <TwlBg.cxi> <out_decomp.bin>
+  python3 tools/twlbg_tool.py decompress  <in_comp.bin> <out_decomp.bin>
+  python3 tools/twlbg_tool.py compress    <in_decomp.bin> <out_comp.bin>
+  python3 tools/twlbg_tool.py repack      <orig.cxi> <patched_decomp.bin> <out.cxi>
+  python3 tools/twlbg_tool.py patch-rtcom <orig.cxi> <out.cxi>
 """
 
 import argparse
 import hashlib
 import struct
-from typing import Tuple
+from typing import Optional, Tuple
 
 RTCOM_SIGNATURE = bytes.fromhex("ffb44646774610e007b50321")
+STOCK_RTCOM_PLUGIN_BASE = 0x00201000
+BIFROST_RTCOM_PLUGIN_BASE = 0x0012F000
+BIFROST_INNER_END_VA = 0x00130000
+BIFROST_INNER_SVC7A_SIZE = 0x00030000
+# Thumb-1 user-mode L1 D-cache eviction sweep for RTCom CMD 0x42 (6 bytes, keeping trailing b.n):
+#   3b20 : subs r3, #32          (r3 enters as 0x4200 = 528 * 32 when param_byte == 0x00)
+#   58c1 : ldr  r1, [r0, r3]     (reads 16,896 B at [0x0010060C + r3], does not alter Z flag)
+#   d1fc : bne.n -8              (loops 528 times until r3 == 0, then branches to reply handler)
+BIFROST_CMD42_SWEEP_BYTES = bytes.fromhex("203bc158fcd1")
 
 
 def parse_ncch_and_exheader(cxi: bytes) -> dict:
@@ -142,12 +158,7 @@ def blz_decompress(data: bytes, verify_inplace: bool = True) -> Tuple[bytes, int
     return bytes(out), src_end
 
 
-def blz_compress(raw: bytes, prefix_keep: int = 0xB0C) -> bytes:
-    """
-    Compresses a decompressed 3DS .code binary using Nintendo Backward-LZ77 (BLZ),
-    preserving an uncompressed prefix (default 0xB0C bytes) and guaranteeing the
-    Kernel11 in-place decompression safety invariant (dst >= src at every step).
-    """
+def _blz_compress_once(raw: bytes, prefix_keep: int) -> Tuple[Optional[bytes], int]:
     n = len(raw)
     prefix_keep = max(4, min(prefix_keep, n))
 
@@ -234,9 +245,7 @@ def blz_compress(raw: bytes, prefix_keep: int = 0xB0C) -> bytes:
             max_violation = max(max_violation, src_pos - dst_pos)
 
     if max_violation > 0:
-        raise RuntimeError(
-            f"BLZ in-place overlap of {max_violation} bytes; increase prefix_keep."
-        )
+        return None, max_violation
 
     unaligned_len = prefix_keep + body_len
     pad_len = (4 - (unaligned_len % 4)) % 4
@@ -256,7 +265,162 @@ def blz_compress(raw: bytes, prefix_keep: int = 0xB0C) -> bytes:
     if verify_raw != raw or verify_prefix != prefix_keep:
         raise AssertionError("BLZ round-trip self-verification failed!")
 
-    return result
+    return result, 0
+
+
+def blz_compress(raw: bytes, prefix_keep: int = 0xB0C) -> bytes:
+    """
+    Compresses a decompressed 3DS .code binary using Nintendo Backward-LZ77 (BLZ),
+    preserving an uncompressed prefix (default 0xB0C bytes) and guaranteeing the
+    Kernel11 in-place decompression safety invariant (dst >= src at every step).
+    """
+    cur_prefix = prefix_keep
+    for _ in range(5):
+        result, max_violation = _blz_compress_once(raw, cur_prefix)
+        if result is not None:
+            return result
+        cur_prefix += max_violation + 64
+    raise RuntimeError(
+        f"BLZ in-place overlap ({max_violation} B) persisted up to prefix 0x{cur_prefix:X}."
+    )
+
+
+def inspect_rtcom_plugin_base(decomp: bytes, rtcom_off: int) -> Optional[int]:
+    if rtcom_off < 0:
+        return None
+    end = min(len(decomp) - 3, rtcom_off + 0x100)
+    for off in range(rtcom_off, end, 2):
+        val = struct.unpack_from("<I", decomp, off)[0]
+        if val in (BIFROST_RTCOM_PLUGIN_BASE, STOCK_RTCOM_PLUGIN_BASE):
+            return val
+    return None
+
+
+def patch_rtcom_rwx(decomp: bytes, text_va: int = 0x00300000) -> Tuple[bytes, dict]:
+    """
+    Relocates TWPatch RTCom's dynamic plugin page inside a decompressed TwlBg
+    .code image from XN AXI WRAM (0x00201000) to TwlBg's boot-mapped RWX code
+    segment (0x0012F000), and replaces CMD 0x42's broken runtime `svc 0x7A`
+    with a user-mode L1 D-cache eviction sweep.
+    """
+    buf = bytearray(decomp)
+
+    # 1. Locate startup_7a boot literal table in 0x300160..0x3001C8
+    boot_found = None
+    for off in range(0x160, min(len(buf) - 16, 0x1C8), 4):
+        inner_src, svc7a_sz, bss_start, bss_sz = struct.unpack_from("<IIII", buf, off)
+        if (
+            0x0031E000 <= inner_src < 0x00320000
+            and 0x00020000 <= svc7a_sz <= BIFROST_INNER_SVC7A_SIZE
+            and 0x00120000 <= bss_start < 0x0012F000
+            and 0 < bss_sz <= 0x00010000
+        ):
+            expected_end = bss_start + bss_sz
+            bss_end_off = None
+            for eoff in range(0x160, off, 4):
+                if struct.unpack_from("<I", buf, eoff)[0] == expected_end:
+                    bss_end_off = eoff
+                    break
+            if bss_end_off is not None:
+                boot_found = (bss_end_off, off, inner_src, svc7a_sz, bss_start, bss_sz)
+                break
+
+    if boot_found is None:
+        raise ValueError("Could not locate TwlBg boot svc 0x7A / inner .bss literal pool.")
+
+    bss_end_off, lit_off, inner_src, old_svc7a_sz, bss_start, old_bss_sz = boot_found
+    new_bss_sz = BIFROST_INNER_END_VA - bss_start
+
+    struct.pack_into("<I", buf, bss_end_off, BIFROST_INNER_END_VA)
+    struct.pack_into("<I", buf, lit_off + 4, BIFROST_INNER_SVC7A_SIZE)
+    struct.pack_into("<I", buf, lit_off + 12, new_bss_sz)
+
+    # 2. Locate RTCom handler
+    rtcom_off = buf.find(RTCOM_SIGNATURE)
+    if rtcom_off == -1:
+        raise ValueError("TWPatch RTCom signature not found in TwlBg .code.")
+
+    rt_end = min(len(buf) - 8, rtcom_off + 0x100)
+
+    # 2a. Patch plugin base literal (0x00201000 -> 0x0012F000)
+    pbase_off = None
+    old_pbase = None
+    for off in range(rtcom_off, rt_end + 4, 2):
+        val = struct.unpack_from("<I", buf, off)[0]
+        if val in (STOCK_RTCOM_PLUGIN_BASE, BIFROST_RTCOM_PLUGIN_BASE):
+            pbase_off = off
+            old_pbase = val
+            break
+    if pbase_off is None:
+        raise ValueError("Could not locate RTCom plugin base literal (0x00201000).")
+
+    struct.pack_into("<I", buf, pbase_off, BIFROST_RTCOM_PLUGIN_BASE)
+
+    # 2b. Patch CMD 0x42 (replace `ldr r0,[pc,#imm]; ldr r1,[r0,#0x7c]; svc 0x7a` with D-cache sweep)
+    cmd42_off = None
+    for off in range(rtcom_off, rt_end, 2):
+        chunk6 = bytes(buf[off : off + 6])
+        branch_hi = buf[off + 7]
+        is_stock_cmd42 = (
+            chunk6[1] == 0x48
+            and chunk6[2:6] == bytes.fromhex("c16f7adf")
+            and branch_hi == 0xE7
+        )
+        is_patched_cmd42 = (chunk6 == BIFROST_CMD42_SWEEP_BYTES and branch_hi == 0xE7)
+        if is_stock_cmd42 or is_patched_cmd42:
+            cmd42_off = off
+            break
+
+    if cmd42_off is None:
+        raise ValueError("Could not locate RTCom CMD 0x42 (`svc 0x7A`) instruction sequence.")
+
+    buf[cmd42_off : cmd42_off + 6] = BIFROST_CMD42_SWEEP_BYTES
+
+    info = {
+        "rtcom_va": text_va + rtcom_off,
+        "cmd42_va": text_va + cmd42_off,
+        "pbase_lit_va": text_va + pbase_off,
+        "old_plugin_base": old_pbase,
+        "new_plugin_base": BIFROST_RTCOM_PLUGIN_BASE,
+        "old_svc7a_size": old_svc7a_sz,
+        "new_svc7a_size": BIFROST_INNER_SVC7A_SIZE,
+        "bss_start": bss_start,
+        "old_bss_end": bss_start + old_bss_sz,
+        "new_bss_end": BIFROST_INNER_END_VA,
+    }
+    return bytes(buf), info
+
+
+def repack_cxi_bytes(orig_cxi: bytes, new_code: bytes) -> Tuple[bytes, int]:
+    cxi = bytearray(orig_cxi)
+    meta = parse_ncch_and_exheader(cxi)
+
+    if meta["is_compressed"]:
+        if len(new_code) != meta["expected_decomp_size"]:
+            raise ValueError(
+                f"Input decompressed code size 0x{len(new_code):X} must match ExHeader total 0x{meta['expected_decomp_size']:X}"
+            )
+        orig_comp = orig_cxi[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+        _, orig_prefix = blz_decompress(orig_comp, verify_inplace=True)
+        payload = blz_compress(new_code, prefix_keep=max(0xB0C, orig_prefix))
+    else:
+        payload = new_code
+
+    code_len = len(payload)
+    aligned_len = (code_len + 0x1FF) & ~0x1FF
+    padded_code = payload.ljust(aligned_len, b"\x00")
+
+    exefs_off = meta["exefs_off"]
+    struct.pack_into("<I", cxi, exefs_off + 12, code_len)
+    cxi[exefs_off + 0x1E0 : exefs_off + 0x200] = hashlib.sha256(payload).digest()
+    cxi[0x160:0x180] = hashlib.sha256(cxi[exefs_off : exefs_off + 0x200]).digest()
+
+    code_start = exefs_off + 0x200
+    final_cxi = cxi[:code_start] + padded_code
+
+    struct.pack_into("<I", final_cxi, 0x104, len(final_cxi) // 512)
+    struct.pack_into("<I", final_cxi, 0x1A4, (0x200 + aligned_len) // 512)
+    return bytes(final_cxi), code_len
 
 
 def cmd_info(args):
@@ -291,7 +455,14 @@ def cmd_info(args):
     rtcom_off = decomp.find(RTCOM_SIGNATURE)
     if rtcom_off != -1:
         rtcom_va = t_a + rtcom_off
-        print(f"  TWPatch RTCom     : DETECTED at VAddr 0x{rtcom_va:08X} (Plugin RWX @ 0x00201000)")
+        pbase = inspect_rtcom_plugin_base(decomp, rtcom_off)
+        if pbase == BIFROST_RTCOM_PLUGIN_BASE:
+            tag = f"Plugin RWX @ 0x{pbase:08X} [Bifrost RWX ready]"
+        elif pbase is not None:
+            tag = f"Plugin @ 0x{pbase:08X} [Stock XN — needs patch-rtcom]"
+        else:
+            tag = "Plugin base unknown"
+        print(f"  TWPatch RTCom     : DETECTED at VAddr 0x{rtcom_va:08X} ({tag})")
     else:
         print("  TWPatch RTCom     : Not detected (Stock TwlBg)")
 
@@ -338,41 +509,44 @@ def cmd_compress(args):
 
 def cmd_repack(args):
     with open(args.orig_cxi, "rb") as f:
-        cxi = bytearray(f.read())
-    meta = parse_ncch_and_exheader(cxi)
-
+        orig_cxi = f.read()
     with open(args.new_code, "rb") as f:
         new_code = f.read()
 
-    if meta["is_compressed"]:
-        if len(new_code) != meta["expected_decomp_size"]:
-            raise ValueError(
-                f"Input decompressed code size 0x{len(new_code):X} must match ExHeader total 0x{meta['expected_decomp_size']:X}"
-            )
-        print(f"[*] Compressing 0x{len(new_code):X} bytes with BLZ and verifying in-place safety...")
-        payload = blz_compress(new_code)
-    else:
-        payload = new_code
-
-    code_len = len(payload)
-    aligned_len = (code_len + 0x1FF) & ~0x1FF
-    padded_code = payload.ljust(aligned_len, b"\x00")
-
-    exefs_off = meta["exefs_off"]
-    struct.pack_into("<I", cxi, exefs_off + 12, code_len)
-    cxi[exefs_off + 0x1E0 : exefs_off + 0x200] = hashlib.sha256(payload).digest()
-    cxi[0x160:0x180] = hashlib.sha256(cxi[exefs_off : exefs_off + 0x200]).digest()
-
-    code_start = exefs_off + 0x200
-    final_cxi = cxi[:code_start] + padded_code
-
-    struct.pack_into("<I", final_cxi, 0x104, len(final_cxi) // 512)
-    struct.pack_into("<I", final_cxi, 0x1A4, (0x200 + aligned_len) // 512)
+    print(f"[*] Compressing 0x{len(new_code):X} bytes with BLZ and verifying in-place safety...")
+    final_cxi, code_len = repack_cxi_bytes(orig_cxi, new_code)
 
     with open(args.out_cxi, "wb") as f:
         f.write(final_cxi)
 
     print(f"[+] Repacked valid CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, compressed .code = 0x{code_len:X})")
+
+
+def cmd_patch_rtcom(args):
+    with open(args.orig_cxi, "rb") as f:
+        orig_cxi = f.read()
+    meta = parse_ncch_and_exheader(orig_cxi)
+    code_raw = orig_cxi[meta["code_start"] : meta["code_start"] + meta["code_size"]]
+    decomp, prefix = (
+        blz_decompress(code_raw, verify_inplace=True)
+        if meta["is_compressed"]
+        else (code_raw, 0)
+    )
+
+    patched_decomp, info = patch_rtcom_rwx(decomp, text_va=meta["text"][0])
+    print(
+        f"[*] Patched RTCom @ 0x{info['rtcom_va']:08X}: "
+        f"plugin 0x{info['old_plugin_base']:08X} -> 0x{info['new_plugin_base']:08X}, "
+        f"boot svc 0x7A size 0x{info['old_svc7a_size']:X} -> 0x{info['new_svc7a_size']:X}, "
+        f"CMD 0x42 @ 0x{info['cmd42_va']:08X} -> L1 D-cache sweep"
+    )
+    print(f"[*] Recompressing 0x{len(patched_decomp):X} bytes (prefix 0x{prefix:X}) & verifying BLZ safety...")
+    final_cxi, code_len = repack_cxi_bytes(orig_cxi, patched_decomp)
+
+    with open(args.out_cxi, "wb") as f:
+        f.write(final_cxi)
+
+    print(f"[+] Wrote Bifrost RWX TwlBg CXI -> '{args.out_cxi}' ({len(final_cxi)} bytes, .code = 0x{code_len:X})")
 
 
 def main():
@@ -403,6 +577,11 @@ def main():
     p_rep.add_argument("new_code")
     p_rep.add_argument("out_cxi")
     p_rep.set_defaults(func=cmd_repack)
+
+    p_prt = sub.add_parser("patch-rtcom")
+    p_prt.add_argument("orig_cxi")
+    p_prt.add_argument("out_cxi")
+    p_prt.set_defaults(func=cmd_patch_rtcom)
 
     args = p.parse_args()
     args.func(args)

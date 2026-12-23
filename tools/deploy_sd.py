@@ -186,6 +186,23 @@ def main() -> int:
             shutil.copy2(twlbg_dst, bak)
             print(f"[*] Backed up existing TwlBg.cxi -> {bak}")
         copy_verified(twlbg_src, twlbg_dst)
+    elif not twlbg_dst.is_file():
+        sysmod_dir = twlbg_dst.parent
+        alt_matches = [
+            sysmod_dir / name
+            for name in ("TwlBg_n3ds.cxi", "TwlBg_o3ds.cxi")
+            if (sysmod_dir / name).is_file()
+        ]
+        if len(alt_matches) == 1:
+            alt = alt_matches[0]
+            alt.rename(twlbg_dst)
+            print(f"[+] Renamed {alt} -> {twlbg_dst} (required filename for Luma3DS)")
+        elif len(alt_matches) > 1:
+            names = ", ".join(p.name for p in alt_matches)
+            print(
+                f"\n[!] WARNING: Found multiple TwlBg variants in {sysmod_dir} ({names}); "
+                "not renaming automatically. Pass --twlbg-n3ds or --twlbg-o3ds."
+            )
 
     check_twlbg(twlbg_dst)
     print("\n[+] Deployment complete. Safely eject the SD card before inserting it into your 3DS.")

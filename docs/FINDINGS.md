@@ -159,3 +159,50 @@ Because NDS RAM and ARM11 RAM are isolated in `TWL_FIRM`, we combine the two har
    * Set `LGYFB1` (`0x1EC11200`) to unfiltered 1:1 capture, transmit serialized vertex/matrix buffers via `VRAM_A` (`MODE_FB0`) with a magic header + CRC, and render dynamic geometry sent from NDS ARM9 at 60 FPS.
 4. **Milestone 4 — Universal `GXFIFO` + Per-Scene Texture Cache & *Mario Kart DS* Test**:
    * Implement the `GXFIFO` opcode interpreter and 3DS VRAM per-scene texture/VBO cache on ARM11, then hook `NitroSDK` `GX` / `DMA3` functions on a *Mario Kart DS* test build using DSi Extended RAM (`0x0C400000`).
+
+---
+
+## 8. Real New 3DS Hardware Bring-Up Findings (2026-12-23)
+
+Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS hardware** (`dumps/TwlBg_n3ds.cxi` → `dumps/TwlBg_n3ds_bifrost.cxi`). Several pre-hardware assumptions in Sections 4–7 above were corrected directly by live hardware telemetry:
+
+### 8.1. `RTCom` Wire Protocol & Multi-Step ABI
+* **Bit Polarity (`M1`)**: `calico` shifts RTC bytes LSB-first while 3DS `LGY_RTC +0x12` (`RtcReg_ClockAdj`) and `+0x13` (`RtcReg_User`) are both bitswapped. Symmetric `bit_reverse8` on **both** registers is verified working on hardware.
+* **Transaction Termination**: End `RTCom` transactions with **`CMD 0xFE`** (clears `LGY_RTC +0x13` to `0x00` and exits the polling loop), **not** `CMD 0x83` (keepalive).
+* **Multi-Step `CMD 0x44`**: Continuing with `CONT_NEXT = 0x81` passes `r0 = param_byte` and `r1 = step_idx (0, 1, 2, ...)` into the handler, which powers our live 9-step `PEEK32` (`0x40`) hardware memory reader (`step 0`: subcmd, `steps 1..4`: LE address, `steps 5..8`: `*(uint32_t*)(addr & ~3)` LE).
+
+### 8.2. Why Dynamic Runtime Upload & Outer `0x00300000` Failed
+1. **`0x00201000` is `XN` (non-executable)** on stock/Luma `TWL_FIRM` without a custom `/luma/twl.firm`, and runtime `svc 0x7A` has a broken MMU mapper (`TWPatch.3dsx` patches it separately).
+2. **Dynamic runtime upload to `0x0012F000` fails** due to ARM11 Harvard L1 D-cache / I-cache coherency: user-mode ARM11 cannot execute `mcr p15` cache clean/invalidate, so I-cache fetches stale zeroes.
+3. **`svc 0x7C` in `TwlBg` is `KernelSetState`**, *not* `svcBackdoor` (`0x7B`).
+4. **`0x00300000` is unmapped at runtime** once `TwlBg` enters DS execution! Confirmed directly via live `PEEK32` on New 3DS:
+   * `0x00100540 = 0x4646B4FF` — **live & executable** (RTCom entry inside copied inner segment)
+   * `0x00202000 = 0x00000000` — **mapped, zeroed RW AXI WRAM** (safe for mutable state)
+   * `0x003008B0` — **silent freeze / unmapped** (jumping to `0x00302728` crashed for the same reason)
+   * The active runtime code is **`0x00100000 .. 0x001281CC`**, copied from file `0x0031F040 .. 0x0034720C` at boot (`0x00300150`) and mapped executable via `svc 0x7A(0x00100000, 0x281CC)`.
+
+### 8.3. Working Build-Time Embedding & Live `PEEK32` Debugger
+* `arm11_plugin/src/plugin.s` (**240 / 252 bytes**, Thumb-1, position-independent) is embedded at build time via `tools/twlbg_tool.py embed-inner` into the zero-inner-caller cave **`0x00100620 .. 0x0010071B`** (file `0x0031F660`).
+* N3DS `RTCom` `[0x0031F63C]` is repointed to **`0x00100621`** (Thumb-1 bit set); `startup_7a`, `.bss`, and `CMD 0x42` stay stock.
+* Mutable state lives in **`0x00202000`** (`+0x00` `g_call_count`, `+0x0C` `g_vram_hit_addr`, `+0x14` `g_active_cmd`, `+0x18` `g_peek_addr`, `+0x1C` `g_peek_val`, `+0x20..+0x2C` diagnostic hit/magic words).
+* Verified live on New 3DS: `ARM11 RPC: ON 0xB1 M1`, `g_call_count = 0x00000833` (incrementing cleanly), `0x00100540 = 0x4646B4FF`, `0x00100620 = 0x4C30B5F0`.
+* *Note*: Old 3DS (`dumps/TwlBg.cxi`) `RTCom` at `0x0031F328` has slightly different relative offsets (`LGY_RTC` literal `0x1EC47100` sits at `+0xB8`), so `embed-inner` is currently N3DS-only until O3DS is inspected & matched.
+
+### 8.4. Verified `LGYFB1` Capture Address & Format (New 3DS)
+* **3DS VRAM Address**: **`0x1F3A8180`** (inside `TwlBg`'s Bank B allocation `0x1F300000 .. 0x1F4FD800`, configured at `0x00102998`).
+* **Pixel Format**: **32-bit `RGBA8` (`0xRRGGBBAA` little-endian)**.
+  * Exact DS 5-bit → 6-bit LCD → 8-bit `LGYFB` expansion: `31 -> 62 -> (62 << 2) | (62 >> 4) = 0xFB`, with `A = 0xFF` → White reads **`0xFBFBFBFF`**.
+  * Lossless 5-bit recovery: `(byte >> 3) & 0x1F` (`0xFB >> 3 == 31`).
+* **Memory Tiling**: **8×8 Morton Z-order** (256 bytes / `0x100` per tile):
+  * `(0, 0)` White at `+0` (`0x1F3A8180`)
+  * `(1, 0)` Red at `+4` (`0x1F3A8184`)
+  * `(2, 0)` Green at `+16` (`0x1F3A8190`)
+  * Tile 1 (`x = 8..15, y = 0`, packet pixels `P8..`) at **`+0x100`** (`+0x100`, `+0x104`, `+0x110`, ...)
+* **Hardware Proof**: Live `[X]` stream on New 3DS returned **`LGYFB1: S=1 T=1 B=1`** (sync bar + Morton tiling + exact **`0x31524642` `'BFR1'`** magic decoded from Tile 1).
+
+### 8.5. Stage 4 Starting Points (Inside Live `0x00100000 .. 0x001281CC`)
+* **`LGYFB1` (`0x1EC11000`)**: referenced at `0x00105820`, `0x001083A0`.
+* **`PDC0` / `PDC1` (`0x1EF00440` / `0x1EF00540`, Top/Bottom LCD framebuffer regs) & `PICA200` (`0x1EF00000`)**: referenced around `0x001021B0 .. 0x001056AC`, `0x0010B258`, `0x0010C850`.
+* **Code Space for C Renderer (~8–16 KB)**: Do **not** try to squeeze `bifrost_gxfifo.c` into the 252-byte `0x00100620` cave. Copy the compiled renderer payload alongside `inner` during boot (`0x00300150`) before `svc 0x7A` (extending the `svc 0x7A` length cleanly at boot so Kernel11 maps it `R-X` and flushes all caches).
+* **Full SD Backup**: Complete 1,386-file (2.64 GB) SD card backup is saved in gitignored `dumps/sd_backup/` (`.backup_complete` sentinel present). `tools/deploy_sd.py` handles SHA-256 verified deployment and locale-independent Win32 safe ejection.
+

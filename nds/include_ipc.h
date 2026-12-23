@@ -17,10 +17,10 @@
 
 /* Preset ARM11 PEEK32 targets (low byte of BIFROST_IPC_PEEK32, all 4B aligned) */
 #define BIFROST_PEEK_VRAM_HIT_ADDR  0u /* 0x0020200C (g_vram_hit_addr)               */
-#define BIFROST_PEEK_HIT_W0         1u /* 0x00202020 (*(u32*)(hit + 0))              */
-#define BIFROST_PEEK_HIT_W1         2u /* 0x00202024 (*(u32*)(hit + 4))              */
-#define BIFROST_PEEK_HIT_W2         3u /* 0x00202028 (*(u32*)(hit + 8))              */
-#define BIFROST_PEEK_PREV_HIT       4u /* 0x1F3A8180 (direct read of previous hit)   */
+#define BIFROST_PEEK_DECODED_MAGIC  1u /* 0x0020202C (g_decoded_magic = 'BFR1')      */
+#define BIFROST_PEEK_HIT_RED        2u /* 0x00202020 (*(u32*)(hit + 4))              */
+#define BIFROST_PEEK_HIT_GREEN      3u /* 0x00202024 (*(u32*)(hit + 16))             */
+#define BIFROST_PEEK_HIT_P8_RAW     4u /* 0x00202028 (*(u32*)(hit + 0x100))          */
 #define BIFROST_PEEK_PRESET_COUNT   5u
 
 /* ARM7 -> ARM9 reply packet packed into 24 bits (fits in PXI imm26):

@@ -36,10 +36,10 @@ static uint8_t s_last_rtc_user = 0x00u;
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x0020200Cu, /* 0: g_vram_hit_addr            */
-    0x00202020u, /* 1: hit_word0 (*(hit + 0))     */
-    0x00202024u, /* 2: hit_word1 (*(hit + 4))     */
-    0x00202028u, /* 3: hit_word2 (*(hit + 8))     */
-    0x1F3A8180u  /* 4: direct read of prev hit    */
+    0x0020202Cu, /* 1: g_decoded_magic ('BFR1')   */
+    0x00202020u, /* 2: Red pixel (*(hit + 4))     */
+    0x00202024u, /* 3: Green pixel (*(hit + 16))  */
+    0x00202028u  /* 4: raw P8 (*(hit + 0x100))    */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {

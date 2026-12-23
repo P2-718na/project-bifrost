@@ -7,14 +7,14 @@
  *
  * RW data page (0x00202000, verified mapped & zeroed at boot on real N3DS):
  *   +0x00 : g_call_count
- *   +0x0C : g_vram_hit_addr   (3DS VRAM address where 3-color sync bar hit)
- *   +0x10 : g_last_probe_mask
+ *   +0x0C : g_vram_hit_addr   (3DS VRAM address where RGBA8 Morton sync hit)
  *   +0x14 : g_active_cmd
  *   +0x18 : g_peek_addr
  *   +0x1C : g_peek_val
- *   +0x20 : g_hit_word0       (*(u32*)(g_vram_hit_addr + 0))
- *   +0x24 : g_hit_word1       (*(u32*)(g_vram_hit_addr + 4))
- *   +0x28 : g_hit_word2       (*(u32*)(g_vram_hit_addr + 8))
+ *   +0x20 : g_hit_red         (*(u32*)(hit + 4)  — expect 0xFB0000FF)
+ *   +0x24 : g_hit_green       (*(u32*)(hit + 16) — expect 0x00FB00FF)
+ *   +0x28 : g_hit_p8_raw      (*(u32*)(hit + 0x100))
+ *   +0x2C : g_decoded_magic   (expect 0x31524642 = 'BFR1')
  */
 
 .syntax unified
@@ -24,13 +24,13 @@
 .equ DATA_BASE,         0x00202000
 .equ OFF_CALL_COUNT,    0x00
 .equ OFF_VRAM_HIT_ADDR, 0x0C
-.equ OFF_PROBE_MASK,    0x10
 .equ OFF_ACTIVE_CMD,    0x14
 .equ OFF_PEEK_ADDR,     0x18
 .equ OFF_PEEK_VAL,      0x1C
-.equ OFF_HIT_W0,        0x20
-.equ OFF_HIT_W1,        0x24
-.equ OFF_HIT_W2,        0x28
+.equ OFF_HIT_RED,       0x20
+.equ OFF_HIT_GREEN,     0x24
+.equ OFF_HIT_P8_RAW,    0x28
+.equ OFF_DECODED_MAGIC, 0x2C
 
 .section .text.entry, "ax", %progbits
 .align 2
@@ -89,94 +89,33 @@ _plugin_start:
     ldrb    r0, [r4, r2]
     pop     {r4-r7, pc}
 
-/* 3-color (White + Red + Green) LGYFB1 sync-bar probe across 0x1F300000..0x1F5FF000 */
+/* 32-bit RGBA8 8x8 Morton sync-bar probe (+0 White, +4 Red, +16 Green) + BFR1 decode */
 .L_probe:
-    movs    r6, #0                  /* mask = 0; mvns r1, r6 -> 0xFFFFFFFF */
+    movs    r6, #0
     ldr     r4, =0x1F300000
     ldr     r5, =0x1F5FF000
     ldr     r7, =0x070707FF
+    ldr     r3, =0xF0F0F000
+    mvns    r1, r6                  /* r1 = 0xFFFFFFFF */
 
 .L_scan:
-    mvns    r1, r6                  /* r1 = 0xFFFFFFFF (r6 is always 0 here) */
-    ldr     r0, [r4]
+    ldr     r0, [r4]                /* White at +0 */
     orrs    r0, r7
     cmp     r0, r1
-    bne     .L_try16
+    bne     .L_next
 
-    /* 1. 32-bit RGBA8 White + Red + Green */
-    ldr     r3, =0xF0F0F000
-    movs    r1, #0xF0
-    lsls    r1, r1, #24             /* r1 = 0xF0000000 (Red) */
-    lsrs    r2, r1, #8              /* r2 = 0x00F00000 (Green) */
-
-    ldr     r0, [r4, #4]            /* linear X+1 Red? */
+    movs    r2, #0xF0
+    lsls    r2, r2, #24             /* r2 = 0xF0000000 (Red mask) */
+    ldr     r0, [r4, #4]            /* Red at Morton X+1 (+4) */
     ands    r0, r3
-    cmp     r0, r1
-    bne     .L_chk32_rot
-    ldr     r0, [r4, #8]            /* linear X+2 Green? */
+    cmp     r0, r2
+    bne     .L_next
+
+    lsrs    r2, r2, #8              /* r2 = 0x00F00000 (Green mask) */
+    ldr     r0, [r4, #16]           /* Green at Morton X+2 (+16) */
     ands    r0, r2
     cmp     r0, r2
-    bne     .L_try16
-    movs    r6, #0x01               /* FOUND_SYNC (linear RGBA8) */
-    b       .L_hit
-
-.L_chk32_rot:
-    ldr     r0, [r4, #8]            /* rotated Morton Red at +8? */
-    ands    r0, r3
-    cmp     r0, r1
-    bne     .L_try16
-    ldr     r0, [r4, #32]           /* rotated Morton Green at +32? */
-    ands    r0, r2
-    cmp     r0, r2
-    bne     .L_try16
-    movs    r6, #0x03               /* FOUND_SYNC | MORTON */
-    b       .L_hit
-
-.L_try16:
-    /* 2. 16-bit RGB555/RGBA5551 White(0x7FFF) + Red(0x001F) + Green(0x03E0) */
-    ldr     r3, =0x7FFF
-    movs    r2, #0x1F               /* Red */
-    lsls    r1, r2, #5              /* Green = 0x03E0 */
-
-    ldrh    r0, [r4]
-    ands    r0, r3
-    cmp     r0, r3
-    bne     .L_next
-
-    ldrh    r0, [r4, #2]            /* linear X+1 Red? */
-    ands    r0, r3
-    cmp     r0, r2
-    bne     .L_chk16_rot
-    ldrh    r0, [r4, #4]            /* linear X+2 Green? */
-    ands    r0, r3
-    cmp     r0, r1
-    bne     .L_next
-    movs    r6, #0x0D               /* FOUND_SYNC | 15-bit linear */
-    b       .L_hit
-
-.L_chk16_rot:
-    ldrh    r0, [r4, #4]            /* Morton Red at +4? */
-    ands    r0, r3
-    cmp     r0, r2
-    bne     .L_next
-    ldrh    r0, [r4, #8]            /* Morton Green at +8? */
-    ands    r0, r3
-    cmp     r0, r1
-    bne     .L_next
-    movs    r6, #0x0F               /* FOUND_SYNC | MORTON | 15-bit */
-    /* fall through to .L_hit */
-
-.L_hit:
-    ldr     r0, =DATA_BASE
-    str     r4, [r0, #OFF_VRAM_HIT_ADDR]
-    ldr     r1, [r4, #0]
-    str     r1, [r0, #OFF_HIT_W0]
-    ldr     r1, [r4, #4]
-    str     r1, [r0, #OFF_HIT_W1]
-    ldr     r1, [r4, #8]
-    str     r1, [r0, #OFF_HIT_W2]
-    movs    r0, r6
-    pop     {r4-r7, pc}
+    beq     .L_hit
 
 .L_next:
     adds    r4, r4, #64
@@ -184,6 +123,53 @@ _plugin_start:
     blo     .L_scan
     movs    r0, #0
     pop     {r4-r7, pc}
+
+.L_hit:
+    movs    r6, #0x03               /* FOUND_SYNC | MORTON_TILED */
+    ldr     r5, =DATA_BASE
+    str     r4, [r5, #OFF_VRAM_HIT_ADDR]
+    ldr     r0, [r4, #4]
+    str     r0, [r5, #OFF_HIT_RED]
+    ldr     r0, [r4, #16]
+    str     r0, [r5, #OFF_HIT_GREEN]
+
+    /* Tile 1 (x = 8..15, y = 0) at +0x100: unpack P8, P9, P10 -> 'BFR1' magic */
+    adds    r4, r4, #255
+    adds    r4, r4, #1
+    ldr     r0, [r4, #0]
+    str     r0, [r5, #OFF_HIT_P8_RAW]
+    bl      rgba8_to_555
+    movs    r7, r1                  /* P8 */
+    ldr     r0, [r4, #4]
+    bl      rgba8_to_555
+    lsls    r1, r1, #15
+    orrs    r7, r1                  /* P8 | (P9 << 15) */
+    ldr     r0, [r4, #16]
+    bl      rgba8_to_555
+    lsls    r1, r1, #30
+    orrs    r7, r1                  /* magic = P8 | (P9 << 15) | (P10 << 30) */
+    str     r7, [r5, #OFF_DECODED_MAGIC]
+
+    ldr     r1, =0x31524642         /* 'BFR1' */
+    cmp     r7, r1
+    bne     .L_done
+    movs    r6, #0x07               /* FOUND_SYNC | MORTON_TILED | FOUND_MAGIC */
+.L_done:
+    movs    r0, r6
+    pop     {r4-r7, pc}
+
+.thumb_func
+rgba8_to_555:
+    lsrs    r1, r0, #27             /* R5 = bits 31:27 */
+    lsls    r2, r0, #8
+    lsrs    r2, r2, #27             /* G5 = bits 23:19 */
+    lsls    r2, r2, #5
+    orrs    r1, r2
+    lsls    r2, r0, #16
+    lsrs    r2, r2, #27             /* B5 = bits 15:11 */
+    lsls    r2, r2, #10
+    orrs    r1, r2
+    bx      lr
 
 .balign 4
 .ltorg

@@ -2,31 +2,48 @@
 """
 deploy_sd.py — Cross-platform (Windows & WSL) 3DS SD card deployment helper.
 
-Copies built Project Bifröst binaries to a Nintendo 3DS SD card with SHA-256
-verification, and checks whether `<SD>/luma/sysmodules/TwlBg.cxi` has RTCom
-enabled.
+Creates a one-time full backup of the Nintendo 3DS SD card (into gitignored
+`dumps/sd_backup/` by default) before making changes, copies built Project
+Bifröst binaries with SHA-256 verification, checks whether
+`<SD>/luma/sysmodules/TwlBg.cxi` has RTCom enabled, and safely ejects the card
+when finished.
 
 Usage:
-  python3 tools/deploy_sd.py                    # Auto-detect SD card & copy .nds + .3dsx
+  python3 tools/deploy_sd.py                    # Backup (if needed), deploy, & eject
   python3 tools/deploy_sd.py --sd I:/           # Specify SD card root explicitly
   python3 tools/deploy_sd.py --build            # Run `make all` before deploying
+  python3 tools/deploy_sd.py --backup-dir DIR   # Custom backup destination
+  python3 tools/deploy_sd.py --skip-backup      # Skip initial SD card backup
+  python3 tools/deploy_sd.py --force-backup     # Re-create backup even if present
+  python3 tools/deploy_sd.py --no-eject         # Keep SD card mounted after deploy
   python3 tools/deploy_sd.py --twlbg-n3ds       # Also install dumps/TwlBg_n3ds.cxi
   python3 tools/deploy_sd.py --twlbg-o3ds       # Also install dumps/TwlBg.cxi
   python3 tools/deploy_sd.py --twlbg path.cxi   # Also install a custom TwlBg.cxi
 """
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import os
 import shutil
 import string
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
+DEFAULT_BACKUP_DIR = REPO_ROOT / "dumps" / "sd_backup"
+BACKUP_SENTINEL = ".backup_complete"
+SKIP_ROOT_DIRS = {
+    "system volume information",
+    "$recycle.bin",
+    ".spotlight-v100",
+    ".trashes",
+    ".fseventsd",
+}
 
 sys.path.insert(0, str(SCRIPT_DIR))
 from twlbg_tool import RTCOM_SIGNATURE, blz_decompress, parse_ncch_and_exheader  # noqa: E402
@@ -91,6 +108,179 @@ def copy_verified(src: Path, dst: Path) -> None:
     print(f"[+] Copied {src.relative_to(REPO_ROOT)} -> {dst} ({src.stat().st_size:,} B, SHA-256 {src_hash[:12]}... OK)")
 
 
+def backup_sd_card(sd_root: Path, backup_dir: Path, force: bool = False) -> None:
+    sentinel = backup_dir / BACKUP_SENTINEL
+    if sentinel.is_file() and not force:
+        print(
+            f"[*] SD card backup already present at {backup_dir} "
+            "(skipping; use --force-backup to refresh)."
+        )
+        return
+
+    backup_dir.parent.mkdir(parents=True, exist_ok=True)
+    is_volume_root = (
+        sd_root == Path(sd_root.anchor) if os.name == "nt" else os.path.ismount(sd_root)
+    )
+    if is_volume_root:
+        need_bytes = shutil.disk_usage(sd_root).used
+    else:
+        need_bytes = 0
+        for dp, dns, fns in os.walk(sd_root):
+            if Path(dp) == sd_root:
+                dns[:] = [d for d in dns if d.lower() not in SKIP_ROOT_DIRS]
+            for fn in fns:
+                try:
+                    need_bytes += (Path(dp) / fn).stat().st_size
+                except OSError:
+                    pass
+    dst_usage = shutil.disk_usage(backup_dir.parent)
+    if dst_usage.free < need_bytes:
+        need_gb = need_bytes / (1024 ** 3)
+        free_gb = dst_usage.free / (1024 ** 3)
+        raise RuntimeError(
+            f"Not enough free disk space for SD backup: need ~{need_gb:.2f} GB, "
+            f"only {free_gb:.2f} GB free at {backup_dir.parent}. "
+            "Free up space, pass --backup-dir, or use --skip-backup."
+        )
+
+    if force and backup_dir.exists():
+        print(f"[*] Removing previous backup at {backup_dir} (--force-backup)...")
+        shutil.rmtree(backup_dir)
+    elif sentinel.is_file():
+        sentinel.unlink()
+
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[*] Backing up full SD card {sd_root} -> {backup_dir} ...")
+
+    file_count = 0
+    total_bytes = 0
+    last_reported_bytes = 0
+    progress_byte_step = 50 * 1024 * 1024  # 50 MB
+
+    for dirpath, dirnames, filenames in os.walk(sd_root):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(sd_root)
+
+        if rel_dir == Path("."):
+            dirnames[:] = [
+                d for d in dirnames if d.lower() not in SKIP_ROOT_DIRS
+            ]
+
+        dst_dir = backup_dir / rel_dir
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+        for fname in filenames:
+            src_file = cur_dir / fname
+            dst_file = dst_dir / fname
+            try:
+                size = src_file.stat().st_size
+                shutil.copy2(src_file, dst_file)
+            except PermissionError as exc:
+                # Only warn for root OS metadata files; fail for user/3DS files.
+                if rel_dir == Path(".") or any(
+                    part.lower() in SKIP_ROOT_DIRS for part in rel_dir.parts
+                ):
+                    print(f"[!] Skipping protected OS file {src_file}: {exc}")
+                    continue
+                raise
+
+            file_count += 1
+            total_bytes += size
+            if (file_count % 100 == 0) or (total_bytes - last_reported_bytes >= progress_byte_step):
+                last_reported_bytes = total_bytes
+                mb = total_bytes / (1024 ** 2)
+                print(f"    ... {file_count} files copied ({mb:.1f} MB)")
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    sentinel.write_text(
+        f"timestamp={timestamp}\n"
+        f"source={sd_root}\n"
+        f"files={file_count}\n"
+        f"bytes={total_bytes}\n",
+        encoding="utf-8",
+    )
+    mb = total_bytes / (1024 ** 2)
+    print(f"[+] Full SD card backup complete: {backup_dir} ({file_count} files, {mb:.1f} MB)")
+
+
+def extract_windows_drive_letter(sd_root: Path) -> Optional[str]:
+    if os.name == "nt":
+        drv = sd_root.drive
+        if len(drv) == 2 and drv[1] == ":" and drv[0].isalpha():
+            return drv[0].upper()
+        return None
+
+    parts = sd_root.parts
+    if (
+        len(parts) >= 3
+        and parts[0] == "/"
+        and parts[1] == "mnt"
+        and len(parts[2]) == 1
+        and parts[2].isalpha()
+    ):
+        return parts[2].upper()
+    return None
+
+
+def _is_windows_drive_present(drive_letter: str, sd_root: Path) -> bool:
+    if os.name == "nt":
+        return Path(f"{drive_letter}:\\").exists()
+    check = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", f"Test-Path '{drive_letter}:\\'"],
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode == 0:
+        return check.stdout.strip().lower() == "true"
+    try:
+        return sd_root.exists() and any(sd_root.iterdir())
+    except OSError:
+        return False
+
+
+def eject_sd_card(sd_root: Path) -> bool:
+    sys.stdout.flush()
+    drive_letter = extract_windows_drive_letter(sd_root)
+    ps_exe = shutil.which("powershell.exe") if os.name != "nt" else "powershell.exe"
+
+    if drive_letter and ps_exe:
+        ps_cmd = (
+            "$shell = New-Object -ComObject Shell.Application; "
+            f"$item = $shell.Namespace(17).ParseName('{drive_letter}:'); "
+            "if ($null -eq $item) { exit 2 }; "
+            "$item.InvokeVerb('Eject')"
+        )
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = res.stderr.strip() or f"exit code {res.returncode}"
+            print(
+                f"[!] WARNING: Failed to request eject for {drive_letter}:\\ ({err}). "
+                "Please eject it manually before removing."
+            )
+            return False
+
+        for _ in range(10):
+            time.sleep(0.5)
+            if not _is_windows_drive_present(drive_letter, sd_root):
+                print(f"[+] Safely ejected {drive_letter}:\\ — you can now remove the SD card.")
+                return True
+
+        print(
+            f"[!] WARNING: Eject request was sent to {drive_letter}:\\, but Windows still reports "
+            "it mounted (a window or process may have a file open). Please eject it manually before removing."
+        )
+        return False
+
+    if hasattr(os, "sync"):
+        os.sync()
+    print(f"[i] Filesystem synced. Please unmount/eject {sd_root} safely before removing.")
+    return False
+
+
 def check_twlbg(twlbg_path: Path) -> None:
     if not twlbg_path.is_file():
         print(f"\n[!] WARNING: {twlbg_path} does NOT exist on the SD card!")
@@ -132,6 +322,27 @@ def main() -> int:
     )
     parser.add_argument("--sd", type=Path, help="Explicit path to the 3DS SD card root.")
     parser.add_argument("--build", action="store_true", help="Run `make all` before copying.")
+    parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=DEFAULT_BACKUP_DIR,
+        help=f"Destination for one-time full SD card backup (default: {DEFAULT_BACKUP_DIR}).",
+    )
+    parser.add_argument(
+        "--skip-backup",
+        action="store_true",
+        help="Skip the automatic initial SD card backup.",
+    )
+    parser.add_argument(
+        "--force-backup",
+        action="store_true",
+        help="Re-create the SD card backup even if one is already present.",
+    )
+    parser.add_argument(
+        "--no-eject",
+        action="store_true",
+        help="Do not safely eject the SD card after deployment.",
+    )
 
     twl_group = parser.add_mutually_exclusive_group()
     twl_group.add_argument(
@@ -159,6 +370,10 @@ def main() -> int:
     if not sd_root.is_dir():
         raise FileNotFoundError(f"SD card path does not exist: {sd_root}")
     print(f"[*] Target 3DS SD card: {sd_root}")
+
+    if not args.skip_backup:
+        backup_dir = args.backup_dir.resolve()
+        backup_sd_card(sd_root, backup_dir, force=args.force_backup)
 
     # Copy main built artifacts
     copy_verified(
@@ -205,7 +420,12 @@ def main() -> int:
             )
 
     check_twlbg(twlbg_dst)
-    print("\n[+] Deployment complete. Safely eject the SD card before inserting it into your 3DS.")
+
+    if args.no_eject:
+        print("\n[+] Deployment complete. Safely eject the SD card before inserting it into your 3DS.")
+    else:
+        print("\n[+] Deployment complete. Ejecting SD card...")
+        eject_sd_card(sd_root)
     return 0
 
 

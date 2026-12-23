@@ -15,7 +15,7 @@ ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
     export DEVKITARM ?= $(DEVKITPRO)/devkitARM
 endif
 
-.PHONY: all test arm11 nds ctr clean
+.PHONY: all test arm11 nds ctr deploy clean
 
 all: test arm11
 ifneq ($(strip $(DEVKITARM)),)
@@ -53,6 +53,9 @@ nds: arm11
 
 ctr:
 	$(MAKE) -C ctr_harness
+
+deploy:
+	python3 tools/deploy_sd.py $(if $(SD),--sd "$(SD)")
 
 clean:
 	rm -f tests/test_runner tests/test_runner.exe

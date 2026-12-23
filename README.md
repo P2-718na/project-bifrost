@@ -92,6 +92,15 @@ Outputs:
 * `nds/project-bifrost.nds` — Dual-CPU NDS benchmark & 4-stage hardware debugger ROM
 * `ctr_harness/ctr_harness.3dsx` — Standalone 3DS 400×240 Citro3D `GXFIFO` + `VRAM_A` replay app
 
+### Deploying to a 3DS SD Card
+Auto-detect your mounted 3DS SD card (Windows or WSL) and copy `project-bifrost.nds` + `ctr_harness.3dsx` with SHA-256 verification:
+
+```bash
+python tools/deploy_sd.py                # or: make deploy (optional SD=I:/)
+python tools/deploy_sd.py --twlbg-n3ds   # also install dumps/TwlBg_n3ds.cxi (backs up existing)
+python tools/deploy_sd.py --twlbg-o3ds   # also install dumps/TwlBg.cxi (Old 3DS)
+```
+
 ### 3. Inspecting or Repacking `TwlBg.cxi` Safely (BLZ-Aware)
 Never patch `TwlBg.code.bin` while still BLZ-compressed. Use `tools/twlbg_tool.py`:
 

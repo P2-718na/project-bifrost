@@ -3,10 +3,14 @@ CC      := $(CROSS)gcc
 OBJCOPY := $(CROSS)objcopy
 OBJDUMP := $(CROSS)objdump
 NM      := $(CROSS)nm
+PICASSO := /opt/devkitpro/tools/bin/picasso
 
 BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/arm11_renderer.bin
 ELF       := $(BUILD_DIR)/arm11_renderer.elf
+VSH_SRC   := ../ctr_harness/source/vshader.v.pica
+VSH_BIN   := $(BUILD_DIR)/vshader.shbin
+VSH_HDR   := $(BUILD_DIR)/vshader_pica.h
 OBJS      := $(BUILD_DIR)/stage4_renderer.o $(BUILD_DIR)/bifrost_protocol.o $(BUILD_DIR)/bifrost_gxfifo.o
 MAX_BYTES := 32768
 
@@ -15,7 +19,7 @@ CFLAGS := -mcpu=mpcore -mthumb -mfloat-abi=soft -Os -ffreestanding -nostdlib -fn
           -I../common/include
 CFLAGS_FAST := -mcpu=mpcore -mthumb -mfloat-abi=soft -O2 -ffreestanding -nostdlib -fno-builtin \
                -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
-               -I../common/include
+               -I../common/include -I$(BUILD_DIR)
 
 .PHONY: all clean disasm
 
@@ -24,7 +28,13 @@ all: $(TARGET)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/stage4_renderer.o: src/stage4_renderer.c ../common/include/bifrost_protocol.h ../common/include/bifrost_gxfifo.h | $(BUILD_DIR)
+$(VSH_BIN): $(VSH_SRC) | $(BUILD_DIR)
+	$(PICASSO) -o $@ $<
+
+$(VSH_HDR): $(VSH_BIN) tools/gen_vshader_h.py
+	python3 tools/gen_vshader_h.py $(VSH_BIN) $@
+
+$(BUILD_DIR)/stage4_renderer.o: src/stage4_renderer.c $(VSH_HDR) ../common/include/bifrost_protocol.h ../common/include/bifrost_gxfifo.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS_FAST) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_protocol.o: ../common/src/bifrost_protocol.c ../common/include/bifrost_protocol.h | $(BUILD_DIR)

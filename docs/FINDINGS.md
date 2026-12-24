@@ -221,3 +221,26 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
     2. Software rasterizer framerate is lower than native 60 Hz DS — next major step is migrating from CPU rasterization to hardware **PICA200 (`DMPGL` / `GX_ProcessCommandList` at `0x0010C338`)**.
 * **Full SD Backup**: Complete 1,386-file (2.64 GB) SD card backup is saved in gitignored `dumps/sd_backup/` (`.backup_complete` sentinel present). `tools/deploy_sd.py` handles SHA-256 verified deployment and locale-independent Win32 safe ejection.
 
+### 8.6. Stage 4c Hardware DMP PICA200 Bring-Up (`TwlBg_n3ds.cxi`)
+* **Dedicated VRAM Bank A Buffers** (`PA = VA - 0x07000000`):
+  * `0x1F200000` (`PA 0x18200000`): Color renderbuffer (`240 × 400 × 4 = 0x5DC00` B, tiled `RGBA8`, 384 KB slot).
+  * `0x1F260000` (`PA 0x18260000`): Depth renderbuffer (`240 × 400 × 4 = 0x5DC00` B, tiled `D24S8`, 384 KB slot).
+  * `0x1F2C0000` (`PA 0x182C0000`): Vertex buffer (`PicaPosColorVert`, 28 B/vert, 128 KB slot).
+  * `0x1F2E0000` (`PA 0x182E0000`): PICA200 command list (16 KB slot).
+* **Verified `TwlBg_n3ds` Inner GX Wrappers (Thumb, bit 0 set) & Busy Bitmask**:
+  * `0x001093DD`: `GSPGPU_FlushDataCache(addr, size)`
+  * `0x0010C2FD`: `GX_MemoryFill(buf0, end0, fill0, ctrl0, buf1, end1, fill1, ctrl1)` (`ctrl = 0x0201` for 32-bit fill + start; sets `gx_ctx+0x58 = 3` only when `buf1 != 0`)
+  * `0x0010C339`: `GX_ProcessCommandList(cmd_va, cmd_size, flush_cache, flags)`
+  * `0x0010C391`: `GX_DisplayTransfer(src_va, src_w, src_h, dst_va, dst_w, dst_h, flags)`
+  * **`*(volatile uint32_t *)0x0012BF8C`** (`gx_ctx 0x0012BF38 + 0x54`): IRQ-cleared GX busy bitmask (bit 0 = `PSC`, bit 4 = `PPF`, bit 5 = `P3D`). Replaces `REG_P3D_CNT` (`0x1EF018F0`), whose bit 0 does not clear on completion.
+* **Key PICA200 Register Findings (Matched Against `libcitro3d.a`)**:
+  * `GPUREG_VIEWPORT_INVW` (`0x0042`) / `INVH` (`0x0044`) require `f32tof31(2.0f / dim) << 1`.
+  * With `DEPTHMAP_SCALE = -1.0f`, `DEPTHMAP_OFFSET = 0.0f`, `depth_clear = 0.0`, and `DEPTH_COLOR_MASK = 0x00001F71` (`GPU_GEQUAL`), tilted projection row 2 must be `z_pica = 0.5f * rz - 0.5f * rw` so Near (`-rw`) maps to `depth = 1.0` and Far (`0`) maps to `depth = 0.0`.
+  * In 4:3 pillarbox mode (`[L/R]`), clearing full `0x5DC00` B to black followed by a second single-buffer `GX_MemoryFill` on `PICA_COLOR_VA + 0x9600 .. + 0x54600` (exact 8-row tile boundaries `y = 40..359`) paints the inner 320×240 viewport navy with black sidebars.
+  * Must zero stale `TwlBg` attribute buffers `0x0206..0x0226`, disable `TwlBg` texunit `0x0080` (`0x00011000`), disable GSH (`0x0229`/`0x0252`/`0x0254`/`0x0289`), and emit `VERTEX_OFFSET (0x022A) = 0`, `GEOSTAGE_CONFIG2 (0x0253)`, and `VTX_FUNC (0x0231) = 1`.
+* **Real New 3DS Hardware Verification**:
+  * `arm11_renderer.bin` (`10,124 / 32,768 B`, `.text` only, `0` data/bss/undef).
+  * Vertical ARM11 L1 D-cache dark slits are **100% eliminated** via hardware `DisplayTransfer`.
+  * Shapes, Gouraud shading, Z-sorting, and 4:3 pillarbox aspect ratio all **display properly** on real New 3DS hardware.
+  * Open polish items deferred to telemetry dashboard diagnosis: returning `LGYFB1` data-page flicker and framerate optimization.
+

@@ -36,19 +36,25 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Boot-time 32 KB ARM11 C renderer space at **`0x0012F000`** (stored in unused `.rodata` `0x00394000`, copied + flushed via 48 B Thumb-1 helper at `0x00302728` calling `svc 0x7A`, hooked at `0x00300166`), keeping the `0x00100620` `RTCom` + `PEEK32` debugger active.
   - Hooked `TwlBg_n3ds` `nngxSwapBuffers` at **`0x00106090`** (post-`nngxWaitCmdlistDone`, pre-`PDC0`/`PDC1` flip), leaving Bottom Screen (`screen != 0`) untouched.
   - Full 8×8 Morton Z-order `RGBA8` `BFR1` + CRC-16 decoder (`bifrost_decode_morton_rgba8_frame`) reading active `LGYFB1` double-buffer VA `*(u32*)0x0012A5FC` (fallback `0x1F3A8180`), with 6-frame hold hysteresis and VBlank-timed `VRAM_A` encoding.
-  - Linked `common/src/bifrost_gxfifo.c` into freestanding `arm11_renderer.bin` (**10,348 / 32,768 B**, `.text` only, zero `.data`/`.bss`/undefined symbols) rendering the live spinning cube + orbiting pyramid at sharp native **400×240** (15:9) / **320×240** (4:3) with back-face culling, delta-form Gouraud RGB + 12-bit fractional Z-buffer, zero screen-switch flicker, and seamless `[B]` fallback.
+  - Linked `common/src/bifrost_gxfifo.c` into freestanding `arm11_renderer.bin` (initially CPU rasterizer 10,348 B, upgraded to hardware PICA200 below), rendering the live spinning cube + orbiting pyramid at sharp native **400×240** (15:9) / **320×240** (4:3).
   - Fixed `nds/arm9/source/main.c` `PEEK32` UX annoyance (`!s_peek_started` guard) and added Stage 4 telemetry presets (`0x00202040..0x00202054`).
+- [x] **Stage 4c (`[X]` + `[L/R]` — Hardware DMP PICA200 GPU Rendering Inside `TwlBg_n3ds`)**: **WORKING** on real New 3DS:
+  - Replaced Stage 4b CPU rasterizer with a raw DMP PICA200 pipeline (`10,124 / 32,768 B`, `.text` only, zero `.data`/`.bss`/undefined symbols) using `TwlBg_n3ds`'s inner GX wrappers (`0x001093DD`, `0x0010C2FD`, `0x0010C339`, `0x0010C391`) and dedicated VRAM Bank A buffers (`0x1F200000` Color, `0x1F260000` Depth, `0x1F2C0000` VBO, `0x1F2E0000` CmdList).
+  - Replaced stuck MMIO polling (`REG_P3D_CNT`) with `TwlBg`'s IRQ-cleared GX busy bitmask (`0x0012BF8C`: bit 0 `PSC`, bit 4 `PPF`, bit 5 `P3D`).
+  - Hardware-verified fixes: eliminated all vertical L1 D-cache slits, fixed Z-buffer sign (`0.5f * rz - 0.5f * rw` for `GPU_GEQUAL`), fixed `VIEWPORT_INVW`/`INVH` (`<< 1u`), and added tile-row-aligned 4:3 pillarbox navy `GX_MemoryFill` (`+0x9600..+0x54600`). Shapes, smooth Gouraud shading, Z-sorting, and 4:3 aspect ratio all display properly on real New 3DS.
 
 ---
 
-## Immediate Next Steps — Stage 4 Polish & Hardware GPU Migration
+## Immediate Next Steps — Telemetry Tooling & Stage 4c Diagnostics
 
-1. **Eliminate Remaining ~10–11 px Vertical Dark Slits on Cube/Pyramid Faces**:
-   - Flush `left_fb` from ARM11 L1 D-cache (32 B cache line = ~10.67 vertical `BGR8` pixels) right before `PDC0` flips (via `TwlBg`'s built-in cache flush / `GSPGPU` helper or write-through check). Confirm pixel height of slits with hardware count/photo if needed.
-2. **Upgrade Stage 4b Software Rasterizer to Hardware `PICA200` (`DMPGL` / Raw Command List)**:
-   - Replace the CPU column-major rasterizer with `PICA200` hardware drawing (using `TwlBg`'s existing `DMPGL` / `GX_ProcessCommandList` at `0x0010C338` / `0x0010BDD0`) for locked 60 FPS and headroom for textured Phase 3 scenes.
+1. **Build Live Debug & Iteration Tools in the NDS ROM**:
+   - Auto-polled Bottom-Screen ARM11 telemetry dashboard (`A11 FPS`, `CRC %`, `tri_count`, `bfr1_status`, and per-stage `psc`/`p3d`/`ppf` GPU wait spin counts).
+   - Interactive D-Pad test scene switcher (`[LEFT/RIGHT]`) and custom ROM banner icon from `docs/assets/bifrost.gif`.
+2. **Diagnose & Fix Remaining Stage 4c Polish Items (Using Live Telemetry)**:
+   - Identify & eliminate the returning `LGYFB1` data-page flicker (check `CRC %` and `bfr1_status` live).
+   - Measure & optimize framerate (check `psc`/`p3d`/`ppf` spin counts live) to hit locked 60 FPS before Phase 3.
 3. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
-   - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS once N3DS Stage 4 polish is complete.
+   - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS (deferred until after MKDS bring-up).
 
 ---
 

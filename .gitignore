@@ -1,6 +1,7 @@
 # Proprietary firmware / external binary dumps (NEVER commit)
 dumps/
 sd_backup/
+external/
 *.cxi
 *.cia
 *.3ds

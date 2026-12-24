@@ -16,7 +16,7 @@ ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
     export DEVKITARM ?= $(DEVKITPRO)/devkitARM
 endif
 
-.PHONY: all test arm11 arm11_renderer twlbg pc_previewer nds ctr deploy clean
+.PHONY: all test arm11 arm11_renderer twlbg pc_previewer nds ctr melonds melonds-unpatch deploy clean
 
 all: test arm11 arm11_renderer twlbg
 ifneq ($(strip $(DEVKITARM)),)
@@ -69,6 +69,14 @@ ctr:
 
 pc_previewer:
 	$(MAKE) -C pc_previewer
+
+melonds:
+	bash tools/build_melonds.sh
+
+melonds-unpatch:
+	@if [ -d external/melonDS/.git ]; then \
+		git -C external/melonDS checkout -- src/CMakeLists.txt src/GPU.cpp; \
+	fi
 
 deploy:
 	python3 tools/deploy_sd.py $(if $(SD),--sd "$(SD)")

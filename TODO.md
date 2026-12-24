@@ -76,8 +76,10 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Mirror Engine A's 1 KB `OAM`, 1 KB 2D palettes, 2D BG scroll/control registers, and dirty HUD tile deltas (~2–4 KB/frame) across `LGYFB1` so `TwlBg` composites crisp 2D UI over the 400×240 3D scene.
 
 ### Phase 4 — First Commercial Game Target: *Mario Kart DS*
-- [ ] **melonDS `VRAM_A` Bridge for PC Bring-Up**:
-  - Hook melonDS's Top-Screen display callback (~50-line bridge) to pipe `VRAM_A` (`MODE_FB0` 256×192 RGB555) frames from a hooked *Mario Kart DS* ROM (in DSi/TWL 134 MHz + 16 MB RAM mode) directly into `common/` + the 400×240 PC previewer—enabling rapid debugging of `NitroSDK` hooks, `DMA3` display lists, and `NSBMD` VBO caching before flashing `TwlBg_n3ds_bifrost.cxi` to real hardware.
+- [x] **melonDS `VRAM_A` Bridge for PC Bring-Up**:
+  - Pinned upstream `melonDS 1.1` (`b86390e`) auto-cloned into gitignored `external/melonDS` via `tools/build_melonds.sh` (`make melonds`; gitignored because `project-bifrost` uses SHA-256 object format while upstream melonDS uses SHA-1).
+  - Readable bridge source in `tools/melonds_bridge/bifrost_bridge.{h,cpp}` + minimal hook patch `tools/melonds_bifrost_bridge.patch` calling `bifrost_bridge_on_frame(GPU2D_A.DispCnt, VRAM_A)` from `GPU::FinishFrame()`.
+  - Upgraded `nds/arm9/source/main.c` to stream `BIFROST_PKT_BUNDLE` (`TEX_DELTA` + `GXFIFO`) for Scenes 4 & 5 (`Textured Gallery`, `Lit Showcase`), keeping Scenes `0..2` on `BIFROST_PKT_GXFIFO` (`0x01`).
 - [ ] **TWL 134 MHz & DSi Extended RAM (`0x0C400000`) Capture Runtime**:
   - Run ARM9 at 134 MHz and store capture buffers + `VRAM_A` texture shadows inside upper 12 MB DSi Extended RAM, freeing `VRAM_A` for `MODE_FB0` → `LGYFB1` DMA transmission.
 - [ ] **Automated `NitroSDK` Signature Patcher**:

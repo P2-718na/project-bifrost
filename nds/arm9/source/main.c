@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include "bifrost_protocol.h"
 #include "bifrost_gxfifo.h"
+#include "bifrost_texture.h"
 #include "bifrost_demo_scene.h"
 #include "../../include_ipc.h"
 
@@ -102,7 +103,9 @@ static volatile uint32_t s_arm11_fps_x10   = 0;
 static volatile uint32_t s_arm11_crc_pct   = 0;
 
 static uint32_t s_gxfifo_buf[1024];
-static uint16_t s_vram_stage[2560] __attribute__((aligned(4)));
+static uint8_t  s_tex_delta[4096];
+static uint8_t  s_bundle_buf[6144];
+static uint16_t s_vram_stage[4096] __attribute__((aligned(4)));
 
 static void arm9_pxi_cb(void *user, u32 val) {
     (void)user;
@@ -330,17 +333,46 @@ int main(void) {
 
             /* Encode into RAM staging buffer + flush cache BEFORE VBlank,
              * then DMA atomically into VRAM_A right at the start of VBlank. */
-            uint32_t total_px   = BIFROST_SYNC_PIXELS + (((16u + (uint32_t)gx_bytes) * 8u + 14u) / 15u);
+            uint8_t  pkt_type   = BIFROST_PKT_GXFIFO;
+            const void *payload = s_gxfifo_buf;
+            uint16_t pay_bytes  = gx_bytes;
+
+            if (scene_id == BIFROST_SCENE_TEXTURED_GALLERY ||
+                scene_id == BIFROST_SCENE_LIT_SHOWCASE) {
+                size_t delta_len = bifrost_build_demo_tex_delta(s_tex_delta, sizeof(s_tex_delta));
+                size_t boff = 0u;
+                if (delta_len > 0u) {
+                    boff = bifrost_bundle_append(
+                        s_bundle_buf, sizeof(s_bundle_buf), boff,
+                        BIFROST_PKT_TEX_DELTA, 0u,
+                        s_tex_delta, (uint16_t)delta_len
+                    );
+                }
+                if (boff > 0u || delta_len == 0u) {
+                    boff = bifrost_bundle_append(
+                        s_bundle_buf, sizeof(s_bundle_buf), boff,
+                        BIFROST_PKT_GXFIFO, 0u,
+                        s_gxfifo_buf, gx_bytes
+                    );
+                }
+                if (boff > 0u) {
+                    pkt_type  = BIFROST_PKT_BUNDLE;
+                    payload   = s_bundle_buf;
+                    pay_bytes = (uint16_t)boff;
+                }
+            }
+
+            uint32_t total_px   = BIFROST_SYNC_PIXELS + (((16u + (uint32_t)pay_bytes) * 8u + 14u) / 15u);
             uint32_t copy_bytes = ((total_px * sizeof(uint16_t)) + 3u) & ~3u;
             if (copy_bytes > sizeof(s_vram_stage)) copy_bytes = sizeof(s_vram_stage);
 
             bifrost_encode_vram_frame(
                 s_vram_stage,
-                BIFROST_PKT_GXFIFO,
+                pkt_type,
                 flags,
                 frame,
-                s_gxfifo_buf,
-                gx_bytes
+                payload,
+                pay_bytes
             );
             DC_FlushRange(s_vram_stage, copy_bytes);
 

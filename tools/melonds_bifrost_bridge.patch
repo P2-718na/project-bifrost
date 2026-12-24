@@ -1,0 +1,40 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 0000000..1111111 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -65,6 +65,13 @@ add_library(core STATIC
+ 
+     blip-buf/blip_buf.c)
+ 
++set(BIFROST_BRIDGE_DIR "" CACHE PATH "Path to Project Bifrost melonDS VRAM_A TCP bridge")
++if (BIFROST_BRIDGE_DIR)
++    message(NOTICE "Enabling Project Bifrost VRAM_A TCP bridge from ${BIFROST_BRIDGE_DIR}")
++    target_sources(core PRIVATE "${BIFROST_BRIDGE_DIR}/bifrost_bridge.cpp")
++    target_include_directories(core PRIVATE "${BIFROST_BRIDGE_DIR}")
++endif()
++
+ if (ENABLE_GDBSTUB)
+     message(NOTICE "Enabling GDB stub")
+     target_sources(core PRIVATE
+diff --git a/src/GPU.cpp b/src/GPU.cpp
+index 0000000..1111111 100644
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -24,6 +24,8 @@
+ #include "GPU2D_Soft.h"
+ #include "GPU3D.h"
+ 
++#include "bifrost_bridge.h"
++
+ namespace melonDS
+ {
+ using Platform::Log;
+@@ -920,6 +922,8 @@ void GPU::StartHBlank(u32 line) noexcept
+ 
+ void GPU::FinishFrame(u32 lines) noexcept
+ {
++    bifrost_bridge_on_frame(GPU2D_A.DispCnt, VRAM_A);
++
+     FrontBuffer = FrontBuffer ? 0 : 1;
+     AssignFramebuffers();
+ 

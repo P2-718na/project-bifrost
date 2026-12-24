@@ -305,3 +305,16 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Builds: `pc_previewer` (WSL Linux + Windows MinGW), `arm11_renderer` (**`13,420 / 32,768 B`**, `19,348 B` spare, `.text`-only, zero `.data`/`.bss`/undef), `nds/project-bifrost.nds`, and `ctr_harness/ctr_harness.3dsx` all clean with zero warnings.
   * Visual inspection at 400×240 (`--scene 4` at `25°` 15:9, `115°` 15:9, and `25°` 4:3 pillarbox): warm key + cool cyan rim shading, specular face response, textured lit cube, translucent glass cube, and gold wireframe pyramid all render properly (`pkt=0x05 payload=4116B tris=36 batches=4 tex_cache=1`).
 
+### 8.10. Phase 4 Prep — melonDS 1.1 `VRAM_A` → TCP Bridge
+* **Why Auto-Clone Instead of Git Submodule**: `project-bifrost` uses **SHA-256** git object format while upstream `melonDS` uses **SHA-1**, so Git forbids adding it as a submodule (`fatal: cannot add a submodule of a different hash algorithm`). Instead, `external/` is gitignored and `tools/build_melonds.sh` (`make melonds`) clones upstream tag `1.1` (`b86390e4428bf38ce4c1ce0e9ca446d6d25955e8`) and applies `tools/melonds_bifrost_bridge.patch` idempotently.
+* **Readable Bridge Architecture**:
+  * `tools/melonds_bridge/bifrost_bridge.{h,cpp}`: non-blocking-friendly TCP sender (`MSG_NOSIGNAL`, `TCP_NODELAY`, reconnect throttled to every 30 frames). Fast-path skips whenever Engine A is not in `MODE_FB0` (`((dispcnt_a >> 16) & 0xF) != 2`) or when the first 8 RGB555 pixels of `VRAM_A` do not match the `BFR1` sync bar. Sends `[uint32_t LE 98304][98,304 B VRAM_A]` matching `pc_previewer/src/vram_source.c`.
+  * Configurable via `BIFROST_TCP_HOST` (default `127.0.0.1`) and `BIFROST_TCP_PORT` (default `19400`; `0` disables).
+  * `tools/melonds_bifrost_bridge.patch`: minimal patch adding `BIFROST_BRIDGE_DIR` to `src/CMakeLists.txt` and calling `bifrost_bridge_on_frame(GPU2D_A.DispCnt, VRAM_A);` at the start of `GPU::FinishFrame()`.
+* **WSL Build Deps Note**: On Ubuntu 24.04 WSL, `melonDS 1.1` required `cmake ninja-build extra-cmake-modules qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev libsdl2-dev libslirp-dev libarchive-dev libenet-dev libzstd-dev libepoxy-dev libfaad-dev`.
+* **`nds/project-bifrost.nds` `BUNDLE` Support**: Updated `nds/arm9/source/main.c` (`s_vram_stage[4096]`, `s_tex_delta[4096]`, `s_bundle_buf[6144]`) so `[X]` streams `BIFROST_PKT_BUNDLE` (`TEX_DELTA` + `GXFIFO`) for Scenes 4 & 5 (`Textured Gallery`, `Lit Showcase`), while Scenes `0..2` stay on `BIFROST_PKT_GXFIFO` (`0x01`).
+* **Live Usage (WSL)**:
+  * Terminal 1: `./pc_previewer/bifrost_preview --tcp 19400` (or on Windows: `.\pc_previewer\bifrost_preview.exe --tcp 19400`)
+  * Terminal 2: `./external/melonDS/build/melonDS nds/project-bifrost.nds` (press `[X]` to stream, `[←/→]` to switch scenes, `[L/R]` to toggle 15:9/4:3).
+* **Verification**: Built `external/melonDS/build/melonDS` (`4.3 MB`, `--help` OK), rebuilt `nds/project-bifrost.nds` cleanly, passed standalone C++ bridge TCP test (`len=98304 magic=BFR1 ver=1 type=0x05 flags=0x03 fid=123 payload=4116B crc=0xF8C6`, non-`MODE_FB0` and missing sync-bar frames skipped).
+

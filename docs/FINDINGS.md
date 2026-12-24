@@ -255,3 +255,18 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * **Root cause of raw-data flicker & lag**: CPU-encoding directly into `VRAM_A` inside VBlank tore across scanline 0, especially on the larger `3x3 Stress Grid` scene.
   * **Fixes applied**: (1) `rtcom_peek32()` echo verification on address steps `0..2` before ARM11 dereferences `OFF_PEEK_ADDR`; (2) unified `s_ipc_in_flight` lock in ARM9, periodic `PROBE_LGYFB1` removed, `TELEM_POLL` throttled to every 20 frames, FPS baseline seeded on first sample; (3) pre-VBlank encode + `DC_FlushRange` into aligned `s_vram_stage[2560]` followed by atomic `dmaCopyWords(3, ...)` at VBlank start; (4) HUD refresh reduced to every 15 frames.
 
+### 8.7. Fast-Iteration 400×240 PC Previewer (`pc_previewer/`)
+* **Zero-Dependency Toolchain Selection**: Neither SDL2 dev headers nor Pygame/PyOpenGL/GLFW were installed in the dev environment, whereas Windows has MinGW.org GCC 6.3.0 (`opengl32`, `gdi32`, `user32`, `winmm`, `ws2_32`) and WSL Ubuntu 24.04 has `gcc` + `libgl-dev` + `libx11-dev` (`DISPLAY=:0`). `pc_previewer/` is therefore written in pure C99 + OpenGL 1.1 with a compact `#ifdef _WIN32` (`Win32/WGL`) / POSIX (`X11/GLX`) shim, linking directly against `common/src/bifrost_protocol.c`, `common/src/bifrost_gxfifo.c`, and `common/src/bifrost_demo_scene.c`.
+* **Build Commands**:
+  * Windows native (MinGW): `mingw32-make -C pc_previewer` → `pc_previewer/bifrost_preview.exe`
+  * WSL / Linux: `make pc_previewer` → `pc_previewer/bifrost_preview`
+  * Both compile cleanly with `-std=c99 -O2 -Wall -Wextra -Werror`.
+* **Pipeline Parity**:
+  * Executes the full `BFR1` `VRAM_A` (256×192 15-bit) encode → optional hardware-exact 3DS `LGYFB1` 8×8 Morton Z-order `RGBA8` (`0xRRGGBBFF`, `r5 -> r6 -> r8`) simulation → `bifrost_decode_morton_rgba8_frame()` (or direct `bifrost_decode_vram_frame()`) → `bifrost_gx_execute()` → 400×240 (15:9) / 320×240 (4:3 pillarbox with pure black sidebars and `0x0C1224FF` navy clear) OpenGL render, with 6-frame hold hysteresis and 60 FPS pacing.
+  * Note: OpenGL 1.1 backbuffer rendering stays anchored at `(0, 0, 400, 240)` (enforced min client size), so `--dump-ppm <path>` / `[S]` always captures exact native 400×240 pixels via `glReadPixels`, and scaling (`1`/`2`/`3` or resize) copies via `glCopyTexSubImage2D` to a 512×256 `GL_NEAREST` texture.
+* **Keyboard Controls**: `[A]`/`[Tab]` aspect (`15:9` / `4:3` / `stretch`), `[←]`/`[→]` (or `[P]`/`[N]`) scene switch, `[Space]` pause, `[R]` reset angle, `[M]` Morton vs. direct RGB555, `[W]` wireframe, `[V]` raw 256×192 `VRAM_A` tunnel view, `[1]`/`[2]`/`[3]` window scale, `[S]` save `bifrost_frame_<n>.ppm`, `[Esc]`/`[Q]` quit.
+* **Phase 4 melonDS `VRAM_A` TCP Protocol (`--tcp <port>`)**:
+  * Listens non-blocking on `127.0.0.1:<port>`. Each frame is framed as **`[uint32_t LE byte_len (1..98304)][byte_len bytes of raw VRAM_A RGB555]`** (zero-padded to 98,304 B if shorter). Supports split reads, drains queued frames to show the latest frame, reconnects cleanly, and honors `BIFROST_FLAG_PILLARBOX_4_3` / `BIFROST_FLAG_WIDESCREEN_15_9` unless overridden by `[A]`/`[Tab]` or `--aspect`.
+  * Static raw dumps can also be loaded via `--vram-file <path>`.
+* **Verification**: Verified all 5 captured 400×240 screenshots (`Cube+Pyramid` 15:9, `3x3 Stress Grid`, `Aspect Framing` 4:3 pillarbox & 15:9, and raw `VRAM_A` sync bar), verified Morton `RGBA8` vs. direct `RGB555` CRC parity (`0x2DCF`), verified `--vram-file` honoring embedded 4:3 flags (`crc=0xEE24`), and verified `--tcp 19400` receiving full and split-chunk frames cleanly.
+

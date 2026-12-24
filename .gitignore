@@ -23,9 +23,12 @@ build/
 *.shbin.h
 *_shbin.h
 
-# Host test binaries
+# Host test & previewer binaries
 tests/test_runner
 tests/test_runner.exe
+pc_previewer/bifrost_preview
+pc_previewer/bifrost_preview.exe
+*.ppm
 
 # Editor / OS clutter
 .vscode/

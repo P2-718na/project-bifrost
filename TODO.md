@@ -62,6 +62,9 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 ## Broader Project Roadmap
 
 ### Phase 3 — Textures, Hardware Lighting & Top-Screen 2D HUD
+- [ ] **Fast-Iteration PC Previewer & PICA200 Emulator Loop**:
+  - [x] Added zero-dependency C99 + OpenGL 1.1 400×240 PC previewer (`pc_previewer/`) linked directly against portable `common/` (`bifrost_protocol`, `bifrost_gxfifo`, `bifrost_demo_scene`), building cleanly on both Windows MinGW (`Win32/WGL`) and WSL/Linux (`X11/GLX`), with live Morton `RGBA8` / direct `RGB555` decoding, 15:9/4:3/stretch toggle, 3-scene switcher, raw `VRAM_A` viewer, `--vram-file`, `--tcp <port>` Phase 4 melonDS framing, and `--dump-ppm` capture.
+  - [ ] Use `ctr_harness/ctr_harness.3dsx` in a 3DS emulator (Azahar/Citra) to validate PICA200 shaders, texture swizzling, and `TexEnv` configs before porting raw register writes into `arm11_renderer/src/stage4_renderer.c` and verifying on real New 3DS hardware.
 - [ ] **Texture & Palette Streaming (`BIFROST_PKT_TEX_DELTA` `0x02`)**:
   - Track dirty 4 KB blocks of DS Texture VRAM (≤ 512 KB) and Texture Palette VRAM (≤ 96 KB) on ARM9.
   - Decode DS texture formats (`A3I5`, `4bpp`, `8bpp`, `A5I3`, `4x4` texel-compressed format 5, `direct 16bpp`) on ARM11 into cached PICA200 `RGBA5551` / `RGBA4` / `ETC1A4` textures inside free 3DS VRAM (~2.5–3.0 MB).
@@ -71,6 +74,8 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Mirror Engine A's 1 KB `OAM`, 1 KB 2D palettes, 2D BG scroll/control registers, and dirty HUD tile deltas (~2–4 KB/frame) across `LGYFB1` so `TwlBg` composites crisp 2D UI over the 400×240 3D scene.
 
 ### Phase 4 — First Commercial Game Target: *Mario Kart DS*
+- [ ] **melonDS `VRAM_A` Bridge for PC Bring-Up**:
+  - Hook melonDS's Top-Screen display callback (~50-line bridge) to pipe `VRAM_A` (`MODE_FB0` 256×192 RGB555) frames from a hooked *Mario Kart DS* ROM (in DSi/TWL 134 MHz + 16 MB RAM mode) directly into `common/` + the 400×240 PC previewer—enabling rapid debugging of `NitroSDK` hooks, `DMA3` display lists, and `NSBMD` VBO caching before flashing `TwlBg_n3ds_bifrost.cxi` to real hardware.
 - [ ] **TWL 134 MHz & DSi Extended RAM (`0x0C400000`) Capture Runtime**:
   - Run ARM9 at 134 MHz and store capture buffers + `VRAM_A` texture shadows inside upper 12 MB DSi Extended RAM, freeing `VRAM_A` for `MODE_FB0` → `LGYFB1` DMA transmission.
 - [ ] **Automated `NitroSDK` Signature Patcher**:

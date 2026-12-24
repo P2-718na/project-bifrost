@@ -16,7 +16,7 @@ ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
     export DEVKITARM ?= $(DEVKITPRO)/devkitARM
 endif
 
-.PHONY: all test arm11 arm11_renderer twlbg nds ctr deploy clean
+.PHONY: all test arm11 arm11_renderer twlbg pc_previewer nds ctr deploy clean
 
 all: test arm11 arm11_renderer twlbg
 ifneq ($(strip $(DEVKITARM)),)
@@ -66,6 +66,9 @@ nds:
 ctr:
 	$(MAKE) -C ctr_harness
 
+pc_previewer:
+	$(MAKE) -C pc_previewer
+
 deploy:
 	python3 tools/deploy_sd.py $(if $(SD),--sd "$(SD)")
 
@@ -73,6 +76,7 @@ clean:
 	rm -f tests/test_runner tests/test_runner.exe
 	$(MAKE) -C arm11_plugin clean
 	$(MAKE) -C arm11_renderer clean
+	$(MAKE) -C pc_previewer clean
 	@if [ -n "$(DEVKITARM)" ]; then \
 		$(MAKE) -C nds clean; \
 		$(MAKE) -C ctr_harness clean; \

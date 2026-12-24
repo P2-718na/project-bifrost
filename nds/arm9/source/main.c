@@ -76,23 +76,25 @@ static volatile uint8_t  s_last_aux        = 0;
 static volatile uint8_t  s_last_res        = 0;
 static volatile uint32_t s_pxi_rx_cnt      = 0;
 
+/* Unified RTCom IPC in-flight lock (prevents colliding ARM7 single-slot commands) */
+static volatile bool     s_ipc_in_flight   = false;
+static volatile uint32_t s_ipc_sent_frm    = 0;
+
 /* Manual [SELECT] PEEK32 state */
 static volatile uint8_t  s_peek_idx        = 0;
 static volatile bool     s_peek_started    = false;
 static volatile bool     s_peek_auto_vram  = false;
 static volatile bool     s_peek_ok         = false;
 static volatile bool     s_peek_has_val    = false;
-static volatile bool     s_peek_in_flight  = false;
 static volatile uint32_t s_peek_val_lo     = 0;
 static volatile uint32_t s_peek_val        = 0;
 
 /* Background auto-polled ARM11 telemetry state */
-static volatile bool     s_telem_in_flight = false;
 static volatile uint8_t  s_telem_slot      = 0;
 static volatile uint32_t s_telem_val_lo    = 0;
-static volatile uint32_t s_telem_sent_frm  = 0;
 static volatile uint32_t s_telem_vals[TELEM_POLL_COUNT];
 static volatile bool     s_telem_has_data  = false;
+static volatile bool     s_fps_seeded      = false;
 static volatile uint32_t s_prev_swap       = 0;
 static volatile uint32_t s_prev_crc        = 0;
 static volatile uint32_t s_prev_fps_frm    = 0;
@@ -100,6 +102,7 @@ static volatile uint32_t s_arm11_fps_x10   = 0;
 static volatile uint32_t s_arm11_crc_pct   = 0;
 
 static uint32_t s_gxfifo_buf[1024];
+static uint16_t s_vram_stage[2560] __attribute__((aligned(4)));
 
 static void arm9_pxi_cb(void *user, u32 val) {
     (void)user;
@@ -121,16 +124,19 @@ static void arm9_pxi_cb(void *user, u32 val) {
             s_step_info       = res;
             break;
         case BIFROST_IPC_EVT_UPLOAD:
+            s_ipc_in_flight   = false;
             s_rtc_mode        = (uint8_t)((aux >> 7) & 1u);
             s_connect_step    = 0;
             s_arm11_connected = (ok != 0u) && (res == BIFROST_RPC_ACK_MAGIC);
             s_last_ping_ack   = res;
             break;
         case BIFROST_IPC_EVT_PING:
+            s_ipc_in_flight   = false;
             s_last_ping_ack   = res;
             s_arm11_calls     = aux;
             break;
         case BIFROST_IPC_EVT_PROBE:
+            s_ipc_in_flight   = false;
             s_probe_mask      = res;
             s_hook_frames_lo  = aux;
             if ((ok != 0u) && (res & BIFROST_PROBE_FOUND_SYNC) && !s_peek_started) {
@@ -138,6 +144,7 @@ static void arm9_pxi_cb(void *user, u32 val) {
             }
             break;
         case BIFROST_IPC_EVT_HOOK:
+            s_ipc_in_flight   = false;
             s_dmpgl_hook_on   = (ok != 0u) && (aux != 0u) && (res == 0x3Au || res == 0x3Bu);
             s_last_hook_rc    = res;
             break;
@@ -145,7 +152,7 @@ static void arm9_pxi_cb(void *user, u32 val) {
             s_peek_val_lo     = (((uint32_t)aux) << 8) | (uint32_t)res;
             break;
         case BIFROST_IPC_EVT_PEEK_HI:
-            s_peek_in_flight  = false;
+            s_ipc_in_flight   = false;
             s_peek_has_val    = true;
             s_peek_ok         = (ok != 0u);
             if (ok != 0u) {
@@ -158,7 +165,7 @@ static void arm9_pxi_cb(void *user, u32 val) {
             s_telem_val_lo    = (((uint32_t)aux) << 8) | (uint32_t)res;
             break;
         case BIFROST_IPC_EVT_TELEM_HI:
-            s_telem_in_flight = false;
+            s_ipc_in_flight   = false;
             if (ok != 0u) {
                 uint32_t full = ((((uint32_t)aux) << 24) | (((uint32_t)res) << 16)) | s_telem_val_lo;
                 s_telem_vals[s_telem_slot] = full;
@@ -235,11 +242,20 @@ int main(void) {
             last_keys = kDown;
         }
 
+        /* Safety timeout so a missed reply never permanently locks RTCom IPC */
+        if (s_ipc_in_flight && (frame - s_ipc_sent_frm) > 90u) {
+            s_ipc_in_flight = false;
+        }
+
         if (kDown & KEY_A) {
-            if (!s_arm11_connected) {
-                pxiSend(PxiChannel_User0, BIFROST_IPC_UPLOAD_PLUGIN);
-            } else {
-                pxiSend(PxiChannel_User0, BIFROST_IPC_PING_ARM11);
+            if (!s_ipc_in_flight) {
+                s_ipc_in_flight = true;
+                s_ipc_sent_frm = frame;
+                if (!s_arm11_connected) {
+                    pxiSend(PxiChannel_User0, BIFROST_IPC_UPLOAD_PLUGIN);
+                } else {
+                    pxiSend(PxiChannel_User0, BIFROST_IPC_PING_ARM11);
+                }
             }
         }
         if (kDown & KEY_B) {
@@ -260,18 +276,21 @@ int main(void) {
         if (kDown & KEY_Y) {
             if (!s_arm11_connected) {
                 s_last_hook_rc = 0xAAu;
-            } else {
+            } else if (!s_ipc_in_flight) {
                 uint32_t next_state = s_dmpgl_hook_on ? 0u : 1u;
+                s_ipc_in_flight = true;
+                s_ipc_sent_frm = frame;
                 pxiSend(PxiChannel_User0, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
             }
         }
         if (kDown & KEY_SELECT) {
-            if (s_arm11_connected && !s_peek_in_flight && !s_telem_in_flight) {
+            if (s_arm11_connected && !s_ipc_in_flight) {
                 uint8_t next_idx = s_peek_started
                     ? (uint8_t)((s_peek_idx + 1u) % BIFROST_PEEK_PRESET_COUNT)
                     : 0u;
                 s_peek_started = true;
-                s_peek_in_flight = true;
+                s_ipc_in_flight = true;
+                s_ipc_sent_frm = frame;
                 s_peek_idx = next_idx;
                 pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | next_idx);
             }
@@ -286,10 +305,11 @@ int main(void) {
             scene_id = (BifrostDemoSceneId)(((int)scene_id + (int)BIFROST_SCENE_COUNT - 1) % (int)BIFROST_SCENE_COUNT);
         }
 
-        if (s_peek_auto_vram && s_arm11_connected && !s_peek_in_flight && !s_telem_in_flight) {
+        if (s_peek_auto_vram && s_arm11_connected && !s_ipc_in_flight) {
             s_peek_auto_vram = false;
             s_peek_started = true;
-            s_peek_in_flight = true;
+            s_ipc_in_flight = true;
+            s_ipc_sent_frm = frame;
             s_peek_idx = BIFROST_PEEK_VRAM_HIT_ADDR;
             pxiSend(PxiChannel_User0, BIFROST_IPC_PEEK32 | BIFROST_PEEK_VRAM_HIT_ADDR);
         }
@@ -308,37 +328,42 @@ int main(void) {
             uint16_t flags = BIFROST_FLAG_FRAME_END |
                 (widescreen_15_9 ? BIFROST_FLAG_WIDESCREEN_15_9 : BIFROST_FLAG_PILLARBOX_4_3);
 
-            /* Wait for VBlank first so VRAM_A is updated & flushed before scanline 0 */
-            swiWaitForVBlank();
+            /* Encode into RAM staging buffer + flush cache BEFORE VBlank,
+             * then DMA atomically into VRAM_A right at the start of VBlank. */
+            uint32_t total_px   = BIFROST_SYNC_PIXELS + (((16u + (uint32_t)gx_bytes) * 8u + 14u) / 15u);
+            uint32_t copy_bytes = ((total_px * sizeof(uint16_t)) + 3u) & ~3u;
+            if (copy_bytes > sizeof(s_vram_stage)) copy_bytes = sizeof(s_vram_stage);
+
             bifrost_encode_vram_frame(
-                VRAM_A,
+                s_vram_stage,
                 BIFROST_PKT_GXFIFO,
                 flags,
                 frame,
                 s_gxfifo_buf,
                 gx_bytes
             );
-            DC_FlushRange(VRAM_A, 4096u);
+            DC_FlushRange(s_vram_stage, copy_bytes);
 
-            if (s_arm11_connected && !s_telem_in_flight && !s_peek_in_flight && (frame % 60u == 5u)) {
-                pxiSend(PxiChannel_User0, BIFROST_IPC_PROBE_LGYFB1);
-            }
+            swiWaitForVBlank();
+            dmaCopyWords(3, s_vram_stage, VRAM_A, copy_bytes);
         }
 
-        /* Auto-poll ARM11 telemetry round-robin every ~12 frames with timeout guard */
-        if (s_telem_in_flight && (frame - s_telem_sent_frm) > 90u) {
-            s_telem_in_flight = false;
-        }
-        if (s_arm11_connected && !s_telem_in_flight && !s_peek_in_flight && (frame % 12u == 2u)) {
-            s_telem_in_flight = true;
-            s_telem_sent_frm = frame;
+        /* Auto-poll ARM11 telemetry round-robin every ~20 frames (3 words/sec) */
+        if (s_arm11_connected && !s_ipc_in_flight && (frame % 20u == 2u)) {
+            s_ipc_in_flight = true;
+            s_ipc_sent_frm = frame;
             pxiSend(PxiChannel_User0, BIFROST_IPC_TELEM_POLL | k_telem_presets[s_telem_slot]);
         }
 
         frame++;
 
-        /* Recompute ARM11 FPS & CRC OK % over ~60 DS frames */
-        if (s_telem_has_data && (frame - s_prev_fps_frm) >= 60u) {
+        /* Seed FPS/CRC baseline on first real swap_frames sample to avoid startup spike */
+        if (s_telem_has_data && !s_fps_seeded && s_telem_vals[0] > 0u) {
+            s_prev_swap    = s_telem_vals[0];
+            s_prev_crc     = s_telem_vals[1];
+            s_prev_fps_frm = frame;
+            s_fps_seeded   = true;
+        } else if (s_fps_seeded && (frame - s_prev_fps_frm) >= 60u) {
             uint32_t cur_swap = s_telem_vals[0];
             uint32_t cur_crc  = s_telem_vals[1];
             uint32_t dfrm     = frame - s_prev_fps_frm;
@@ -358,7 +383,7 @@ int main(void) {
             s_prev_fps_frm = frame;
         }
 
-        if ((frame & 3u) == 0u || s_connect_step > 0u) {
+        if ((frame % 15u) == 0u || kDown != 0u || s_connect_step > 0u) {
             iprintf("\x1b[6;1HMode : %-24s",
                 (top_mode == TOP_MODE_LOCAL_3D) ? "LOCAL DS 3D (256p)" : "LGYFB1 VRAM_A 15-bit");
             iprintf("\x1b[7;1HRatio: %-24s",

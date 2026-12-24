@@ -249,4 +249,9 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Bottom-Screen dashboard shows live `A11 FPS`, `CRC %`, `tri_count`, signed `bfr1_status`, `PSC`/`P3D`/`PPF` spins, and `swap_frames`.
   * `[LEFT/RIGHT]` cycles 3 test scenes in `common/src/bifrost_demo_scene.c` (`Cube+Pyramid`, `3x3 Stress Grid`, `Aspect Framing`), all verified `<= 1024` GXFIFO words in `tests/test_runner.c`.
   * `tools/gen_nds_icon.py` extracts frame 0 of `docs/assets/bifrost.gif` into a 630-byte 32×32 4bpp transparent BMP (`nds/icon.bmp`) embedded by `ndstool`.
+* **First Hardware Telemetry Capture & Root-Cause Fixes**:
+  * Captured live telemetry on real New 3DS: **`PSC = 3539`, `P3D = 2233`, `PPF = 2091`** (all < 1% of the 500,000 spin guard — proving PICA200 runs well within a single 60 Hz frame budget with zero wait timeouts!), `Swp` is a monotonic cumulative frame counter (`14700+`, not a memory leak).
+  * **Root cause of `[A]+[X]` crash / missing cube**: ARM7 has a single command slot (`s_pending_cmd`), so periodic `PROBE_LGYFB1` (3 MB VRAM scan) collided with `TELEM_POLL`, starving `TwlBg`'s loop and risking `rtcom_peek32()` address desync into `ldr r2, [r2]`.
+  * **Root cause of raw-data flicker & lag**: CPU-encoding directly into `VRAM_A` inside VBlank tore across scanline 0, especially on the larger `3x3 Stress Grid` scene.
+  * **Fixes applied**: (1) `rtcom_peek32()` echo verification on address steps `0..2` before ARM11 dereferences `OFF_PEEK_ADDR`; (2) unified `s_ipc_in_flight` lock in ARM9, periodic `PROBE_LGYFB1` removed, `TELEM_POLL` throttled to every 20 frames, FPS baseline seeded on first sample; (3) pre-VBlank encode + `DC_FlushRange` into aligned `s_vram_stage[2560]` followed by atomic `dmaCopyWords(3, ...)` at VBlank start; (4) HUD refresh reduced to every 15 frames.
 

@@ -140,6 +140,11 @@ static bool rtcom_peek32(uint32_t addr, uint32_t *out_val) {
             rtcom_end_transaction();
             return false;
         }
+        /* Steps 0..2 echo the address byte before step 3 dereferences it on ARM11 */
+        if (i < 3 && rep != b) {
+            rtcom_end_transaction();
+            return false;
+        }
     }
     uint32_t val = 0;
     for (int i = 0; i < 4; i++) {

@@ -128,7 +128,7 @@ static void build_scene_cube_pyramid(BifrostGxWriter *w, float angle_deg) {
 
     /* Object A: Central Rotating Cube */
     bifrost_gxw_mtx_push(w);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg * 0.75f, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg, 0.0f);
 
     bifrost_gxw_begin(w, GX_PRIM_QUADS);
     for (int i = 0; i < 24; i++) {
@@ -140,10 +140,10 @@ static void build_scene_cube_pyramid(BifrostGxWriter *w, float angle_deg) {
 
     /* Object B: Orbiting Satellite Pyramid */
     bifrost_gxw_mtx_push(w);
-    bifrost_gxw_mtx_rot_xyz_deg(w, 0.0f, -angle_deg * 1.4f, 15.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, 0.0f, -angle_deg, 15.0f);
     bifrost_gxw_mtx_trans(w, 1.95f, 0.0f, 0.0f);
     bifrost_gxw_mtx_scale(w, 0.35f, 0.35f, 0.35f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 2.0f, angle_deg * 1.5f, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 2.0f, angle_deg, 0.0f);
 
     bifrost_gxw_begin(w, GX_PRIM_TRIANGLES);
     for (int i = 0; i < 12; i++) {
@@ -161,11 +161,11 @@ static void build_scene_stress_grid(BifrostGxWriter *w, float angle_deg) {
             float x = (float)(col - 1) * 1.45f;
             float y = (float)(row - 1) * 1.05f;
             float z = -4.2f - (float)((row + col) & 1) * 0.9f;
-            float spin = angle_deg * 1.3f + (float)(row * 3 + col) * 40.0f;
+            float phase = (float)(row * 3 + col) * 40.0f;
 
             bifrost_gxw_mtx_push(w);
             bifrost_gxw_mtx_trans(w, x, y, z);
-            bifrost_gxw_mtx_rot_xyz_deg(w, spin * 0.6f, spin, 0.0f);
+            bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg + phase, angle_deg * 2.0f + phase, 0.0f);
 
             bifrost_gxw_begin(w, GX_PRIM_TRIANGLES);
             for (int i = 0; i < 12; i++) {
@@ -215,7 +215,7 @@ static void build_scene_textured_gallery(BifrostGxWriter *w, float angle_deg) {
 
     bifrost_gxw_mtx_push(w);
     bifrost_gxw_mtx_trans(w, 0.0f, 0.0f, -3.9f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg * 0.75f, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg, 0.0f);
     bifrost_gxw_teximage_param(w, p_4bpp);
     bifrost_gxw_pltt_base(w, DEMO_TEX_4BPP_PLTT >> 4u);
 
@@ -540,7 +540,7 @@ static void build_scene_lit_showcase(BifrostGxWriter *w, float angle_deg) {
     );
     bifrost_gxw_mtx_push(w);
     bifrost_gxw_mtx_trans(w, 0.0f, 0.0f, -3.9f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 0.7f, angle_deg, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg, 0.0f);
     bifrost_gxw_teximage_param(w, p_4bpp);
     bifrost_gxw_pltt_base(w, DEMO_TEX_4BPP_PLTT >> 4u);
     bifrost_gxw_polygon_attr(w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | 0x03u);
@@ -571,7 +571,7 @@ static void build_scene_lit_showcase(BifrostGxWriter *w, float angle_deg) {
 
     bifrost_gxw_mtx_push(w);
     bifrost_gxw_mtx_trans(w, -2.05f, 0.0f, -4.1f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 0.45f, -angle_deg * 1.1f, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, -angle_deg, 0.0f);
     bifrost_gxw_teximage_param(w, 0u);
     bifrost_gxw_polygon_attr(w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | 0x03u);
     bifrost_gxw_dif_amb(w, pack_bgr555(235, 195, 185), pack_bgr555(28, 22, 44), false);
@@ -590,7 +590,7 @@ static void build_scene_lit_showcase(BifrostGxWriter *w, float angle_deg) {
     /* 4. Right-bottom: Translucent glass cube (alpha=14/31, depth-write OFF, FRONT|BACK) */
     bifrost_gxw_mtx_push(w);
     bifrost_gxw_mtx_trans(w, 2.05f, -0.50f, -4.1f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 0.55f, angle_deg * 0.9f, 15.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg, 15.0f);
     bifrost_gxw_teximage_param(w, 0u);
     bifrost_gxw_polygon_attr(w, (14u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK | 0x01u);
     bifrost_gxw_dif_amb(w, pack_bgr555(90, 235, 255), pack_bgr555(20, 60, 90), false);
@@ -601,7 +601,7 @@ static void build_scene_lit_showcase(BifrostGxWriter *w, float angle_deg) {
     /* 5. Right-top: DS hardware wireframe pyramid (alpha=0, FRONT|BACK) */
     bifrost_gxw_mtx_push(w);
     bifrost_gxw_mtx_trans(w, 2.05f, 0.85f, -4.1f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, 15.0f, -angle_deg * 1.3f, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, 15.0f, -angle_deg * 2.0f, 0.0f);
     bifrost_gxw_teximage_param(w, 0u);
     bifrost_gxw_polygon_attr(w, (0u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK);
     bifrost_gxw_begin(w, GX_PRIM_TRIANGLES);
@@ -647,7 +647,7 @@ static void build_scene_aspect_framing(BifrostGxWriter *w, float angle_deg) {
     /* Center spinning reference cube */
     bifrost_gxw_mtx_push(w);
     bifrost_gxw_mtx_trans(w, 0.0f, 0.0f, -4.0f);
-    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg * 0.75f, 0.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg, 0.0f);
 
     bifrost_gxw_begin(w, GX_PRIM_QUADS);
     for (int i = 0; i < 24; i++) {

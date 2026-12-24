@@ -583,6 +583,25 @@ static int test_lighting_and_polygon_attr(void) {
     size_t lit_words = bifrost_build_demo_scene(words, 1024, BIFROST_SCENE_LIT_SHOWCASE, 25.0f);
     ASSERT_TRUE(lit_words > 80u && lit_words <= 1024u, "Lit Showcase GXFIFO must fit in 1024 words");
 
+    /* Verify all demo scenes loop seamlessly across 0 deg == 360 deg */
+    static uint32_t words_360[1024];
+    static BifrostTriVertex v0[256], v360[256];
+    for (int s = 0; s < (int)BIFROST_SCENE_COUNT; s++) {
+        BifrostDemoSceneId id = (BifrostDemoSceneId)s;
+        size_t w0 = bifrost_build_demo_scene(words, 1024, id, 0.0f);
+        size_t w360 = bifrost_build_demo_scene(words_360, 1024, id, 360.0f);
+        bifrost_gx_init(&gx);
+        size_t n0 = bifrost_gx_execute(&gx, words, w0, v0, 256);
+        bifrost_gx_init(&gx);
+        size_t n360 = bifrost_gx_execute(&gx, words_360, w360, v360, 256);
+        ASSERT_TRUE(n0 == n360 && n0 >= 3u, "Scene vertex count must match at 0 and 360 deg");
+        for (size_t i = 0; i < n0; i++) {
+            ASSERT_NEAR(v0[i].x, v360[i].x, 0.005f, "Loop continuity X mismatch at 360 deg");
+            ASSERT_NEAR(v0[i].y, v360[i].y, 0.005f, "Loop continuity Y mismatch at 360 deg");
+            ASSERT_NEAR(v0[i].z, v360[i].z, 0.005f, "Loop continuity Z mismatch at 360 deg");
+        }
+    }
+
     printf("  [PASS] DS hardware lighting, VECTOR stack, UV modes 2/3, POLYGON_ATTR & Lit Showcase (%u w, state=%u B)\n",
            (unsigned)lit_words, (unsigned)sizeof(BifrostGxState));
     return 0;

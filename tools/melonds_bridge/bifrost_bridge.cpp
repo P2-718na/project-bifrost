@@ -200,3 +200,17 @@ void bifrost_bridge_on_frame(uint32_t dispcnt_a, const uint8_t *vram_a) {
         bridge_disconnect();
     }
 }
+
+bool bifrost_bridge_ext_ram_enabled(void) {
+    static bool checked = false;
+    static bool enabled = false;
+    if (!checked) {
+        checked = true;
+        const char *env = std::getenv("BIFROST_EXT_RAM");
+        if (env && env[0] == '1' && env[1] == '\0') {
+            enabled = true;
+            std::fprintf(stderr, "[bifrost] Extended RAM enabled (16 MB Main RAM, 134 MHz ARM9)\n");
+        }
+    }
+    return enabled;
+}

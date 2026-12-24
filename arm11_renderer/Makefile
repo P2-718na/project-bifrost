@@ -11,7 +11,7 @@ ELF       := $(BUILD_DIR)/arm11_renderer.elf
 VSH_SRC   := ../ctr_harness/source/vshader.v.pica
 VSH_BIN   := $(BUILD_DIR)/vshader.shbin
 VSH_HDR   := $(BUILD_DIR)/vshader_pica.h
-OBJS      := $(BUILD_DIR)/stage4_renderer.o $(BUILD_DIR)/bifrost_protocol.o $(BUILD_DIR)/bifrost_gxfifo.o
+OBJS      := $(BUILD_DIR)/stage4_renderer.o $(BUILD_DIR)/bifrost_protocol.o $(BUILD_DIR)/bifrost_gxfifo.o $(BUILD_DIR)/bifrost_texture.o $(BUILD_DIR)/bifrost_dl_cache.o
 MAX_BYTES := 32768
 
 CFLAGS := -mcpu=mpcore -mthumb -mfloat-abi=soft -Os -ffreestanding -nostdlib -fno-builtin \
@@ -34,13 +34,19 @@ $(VSH_BIN): $(VSH_SRC) | $(BUILD_DIR)
 $(VSH_HDR): $(VSH_BIN) tools/gen_vshader_h.py
 	python3 tools/gen_vshader_h.py $(VSH_BIN) $@
 
-$(BUILD_DIR)/stage4_renderer.o: src/stage4_renderer.c $(VSH_HDR) ../common/include/bifrost_protocol.h ../common/include/bifrost_gxfifo.h | $(BUILD_DIR)
+$(BUILD_DIR)/stage4_renderer.o: src/stage4_renderer.c $(VSH_HDR) ../common/include/bifrost_protocol.h ../common/include/bifrost_gxfifo.h ../common/include/bifrost_texture.h ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS_FAST) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_protocol.o: ../common/src/bifrost_protocol.c ../common/include/bifrost_protocol.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/bifrost_gxfifo.o: ../common/src/bifrost_gxfifo.c ../common/include/bifrost_gxfifo.h | $(BUILD_DIR)
+$(BUILD_DIR)/bifrost_gxfifo.o: ../common/src/bifrost_gxfifo.c ../common/include/bifrost_gxfifo.h ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/bifrost_texture.o: ../common/src/bifrost_texture.c ../common/include/bifrost_texture.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/bifrost_dl_cache.o: ../common/src/bifrost_dl_cache.c ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(ELF): $(OBJS) linker.ld

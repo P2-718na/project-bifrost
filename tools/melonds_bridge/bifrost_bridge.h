@@ -2,6 +2,7 @@
 #define BIFROST_MELONDS_BRIDGE_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 /*
  * Project Bifrost — melonDS VRAM_A (MODE_FB0) -> TCP Bridge
@@ -16,7 +17,9 @@
  * Environment variables (read once at startup):
  *   BIFROST_TCP_HOST  Target host (default: 127.0.0.1)
  *   BIFROST_TCP_PORT  Target port (default: 19400; 0 disables bridge)
+ *   BIFROST_EXT_RAM   Set to "1" to enable 16 MB Main RAM + 134 MHz ARM9 in DS mode
  */
 void bifrost_bridge_on_frame(uint32_t dispcnt_a, const uint8_t *vram_a);
+bool bifrost_bridge_ext_ram_enabled(void);
 
 #endif /* BIFROST_MELONDS_BRIDGE_H */

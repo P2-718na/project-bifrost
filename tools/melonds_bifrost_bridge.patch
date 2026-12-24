@@ -38,3 +38,35 @@ index 0000000..1111111 100644
      FrontBuffer = FrontBuffer ? 0 : 1;
      AssignFramebuffers();
  
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index 0000000..1111111 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -44,6 +44,8 @@
+ #include "ARMJIT.h"
+ #include "ARMJIT_Memory.h"
+ 
++#include "bifrost_bridge.h"
++
+ namespace melonDS
+ {
+ using namespace Platform;
+@@ -452,8 +454,16 @@ void NDS::Reset()
+     }
+     else
+     {
+-        ARM9ClockShift = 1;
+-        MainRAMMask = 0x3FFFFF;
++        if (bifrost_bridge_ext_ram_enabled())
++        {
++            ARM9ClockShift = 2;
++            MainRAMMask = 0xFFFFFF;
++        }
++        else
++        {
++            ARM9ClockShift = 1;
++            MainRAMMask = 0x3FFFFF;
++        }
+     }
+     // has to be called before InitTimings
+     // otherwise some PU settings are completely

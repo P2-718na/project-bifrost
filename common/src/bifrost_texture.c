@@ -495,3 +495,46 @@ bool bifrost_tex_decode_rgba8(
             return false;
     }
 }
+
+bool bifrost_tex_swizzle_pica16(
+    const uint8_t *rgba8,
+    uint32_t width,
+    uint32_t height,
+    bool use_rgba4,
+    uint16_t *out_tiled_16
+) {
+    static const uint8_t morton_x[8] = { 0u, 1u, 4u, 5u, 16u, 17u, 20u, 21u };
+
+    if (!rgba8 || !out_tiled_16) {
+        return false;
+    }
+    if (width < 8u || height < 8u || ((width & 7u) != 0u) || ((height & 7u) != 0u)) {
+        return false;
+    }
+
+    const uint32_t tiles_x = width >> 3u;
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint32_t ty = y >> 3u;
+        const uint32_t my = (uint32_t)morton_x[y & 7u] << 1u;
+        const uint8_t *row = rgba8 + (size_t)y * (size_t)width * 4u;
+        for (uint32_t x = 0u; x < width; x++) {
+            const uint8_t *px = row + (size_t)x * 4u;
+            uint16_t packed;
+            if (use_rgba4) {
+                packed = (uint16_t)(((uint16_t)(px[0] >> 4u) << 12u) |
+                                    ((uint16_t)(px[1] >> 4u) << 8u)  |
+                                    ((uint16_t)(px[2] >> 4u) << 4u)  |
+                                    ((uint16_t)(px[3] >> 4u)));
+            } else {
+                packed = (uint16_t)(((uint16_t)(px[0] >> 3u) << 11u) |
+                                    ((uint16_t)(px[1] >> 3u) << 6u)  |
+                                    ((uint16_t)(px[2] >> 3u) << 1u)  |
+                                    ((px[3] >= 128u) ? 1u : 0u));
+            }
+            uint32_t tile_idx = ty * tiles_x + (x >> 3u);
+            uint32_t morton = (uint32_t)morton_x[x & 7u] | my;
+            out_tiled_16[(tile_idx << 6u) | morton] = packed;
+        }
+    }
+    return true;
+}

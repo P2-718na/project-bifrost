@@ -131,6 +131,17 @@ bool bifrost_tex_decode_rgba8(
     size_t max_bytes
 );
 
+/* Converts linear RGBA8 pixels into PICA200 8x8 Morton Z-order 16-bit texels
+ * (GPU_RGBA5551 when use_rgba4=false, GPU_RGBA4 when use_rgba4=true).
+ * Width and height must be >= 8 and multiples of 8. */
+bool bifrost_tex_swizzle_pica16(
+    const uint8_t *rgba8,
+    uint32_t width,
+    uint32_t height,
+    bool use_rgba4,
+    uint16_t *out_tiled_16
+);
+
 #ifdef __cplusplus
 }
 #endif

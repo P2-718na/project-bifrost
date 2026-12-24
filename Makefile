@@ -16,7 +16,7 @@ ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
     export DEVKITARM ?= $(DEVKITPRO)/devkitARM
 endif
 
-.PHONY: all test arm11 arm11_renderer twlbg pc_previewer nds ctr melonds melonds-unpatch deploy clean
+.PHONY: all test arm11 arm11_renderer nds_capture twlbg pc_previewer nds ctr melonds melonds-unpatch deploy clean
 
 all: test arm11 arm11_renderer twlbg
 ifneq ($(strip $(DEVKITARM)),)
@@ -36,6 +36,7 @@ test:
 		common/src/bifrost_protocol.c \
 		common/src/bifrost_gxfifo.c \
 		common/src/bifrost_texture.c \
+		common/src/bifrost_dl_cache.c \
 		common/src/bifrost_demo_scene.c \
 		tests/test_runner.c \
 		-lm -o tests/test_runner
@@ -52,6 +53,9 @@ arm11:
 
 arm11_renderer:
 	$(MAKE) -C arm11_renderer
+
+nds_capture:
+	$(MAKE) -C nds_capture
 
 twlbg: arm11 arm11_renderer
 	@if [ -f dumps/TwlBg_n3ds.cxi ]; then \
@@ -75,16 +79,17 @@ melonds:
 
 melonds-unpatch:
 	@if [ -d external/melonDS/.git ]; then \
-		git -C external/melonDS checkout -- src/CMakeLists.txt src/GPU.cpp; \
+		git -C external/melonDS checkout -- src/CMakeLists.txt src/GPU.cpp src/NDS.cpp; \
 	fi
 
 deploy:
-	python3 tools/deploy_sd.py $(if $(SD),--sd "$(SD)")
+	python3 tools/deploy_sd.py $(if $(SD),--sd "$(SD)") $(if $(TWLBG),--twlbg "$(TWLBG)",$(if $(or $(wildcard dumps/TwlBg_n3ds_bifrost.cxi),$(wildcard dumps/TwlBg_n3ds.cxi)),--twlbg-n3ds))
 
 clean:
 	rm -f tests/test_runner tests/test_runner.exe
 	$(MAKE) -C arm11_plugin clean
 	$(MAKE) -C arm11_renderer clean
+	$(MAKE) -C nds_capture clean
 	$(MAKE) -C pc_previewer clean
 	@if [ -n "$(DEVKITARM)" ]; then \
 		$(MAKE) -C nds clean; \

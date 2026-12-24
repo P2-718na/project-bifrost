@@ -250,6 +250,7 @@ static bool tcp_poll(BifrostVramSource *src) {
                     src->expected_len = 0u;
                     src->payload_got = 0u;
                     updated = true;
+                    break;
                 }
             } else if (n == 0) {
                 tcp_drop_client(src);

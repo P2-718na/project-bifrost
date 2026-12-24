@@ -10,6 +10,7 @@ SRCS := \
 	../common/src/bifrost_protocol.c \
 	../common/src/bifrost_gxfifo.c \
 	../common/src/bifrost_texture.c \
+	../common/src/bifrost_dl_cache.c \
 	../common/src/bifrost_demo_scene.c
 
 ifeq ($(OS),Windows_NT)

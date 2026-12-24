@@ -30,12 +30,7 @@
 
 #define MAX_VBO_VERTS 4096
 
-typedef struct {
-    float x, y, z;
-    float r, g, b, a;
-} PicaPosColorVert;
-
-static PicaPosColorVert *s_vbo = NULL;
+static BifrostTriVertex *s_vbo = NULL;
 static DVLB_s           *s_vsh_dvlb = NULL;
 static shaderProgram_s   s_program;
 static int               s_uLoc_proj = -1;
@@ -86,12 +81,13 @@ static void init_pica_pipeline(void) {
     AttrInfo_Init(attrInfo);
     AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3);
     AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 2);
 
-    s_vbo = (PicaPosColorVert *)linearAlloc(MAX_VBO_VERTS * sizeof(PicaPosColorVert));
+    s_vbo = (BifrostTriVertex *)linearAlloc(MAX_VBO_VERTS * sizeof(BifrostTriVertex));
 
     C3D_BufInfo *bufInfo = C3D_GetBufInfo();
     BufInfo_Init(bufInfo);
-    BufInfo_Add(bufInfo, s_vbo, sizeof(PicaPosColorVert), 2, 0x10);
+    BufInfo_Add(bufInfo, s_vbo, sizeof(BifrostTriVertex), 3, 0x210);
 
     C3D_TexEnv *env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
@@ -165,16 +161,10 @@ int main(void) {
                 MAX_VBO_VERTS
             );
             for (size_t i = 0; i < tri_verts; i++) {
-                s_vbo[i].x = s_decoded_tris[i].x;
-                s_vbo[i].y = s_decoded_tris[i].y;
-                s_vbo[i].z = s_decoded_tris[i].z;
-                s_vbo[i].r = s_decoded_tris[i].r;
-                s_vbo[i].g = s_decoded_tris[i].g;
-                s_vbo[i].b = s_decoded_tris[i].b;
-                s_vbo[i].a = s_decoded_tris[i].a;
+                s_vbo[i] = s_decoded_tris[i];
             }
         }
-        GSPGPU_FlushDataCache(s_vbo, tri_verts * sizeof(PicaPosColorVert));
+        GSPGPU_FlushDataCache(s_vbo, tri_verts * sizeof(BifrostTriVertex));
 
         /* 3. Render on PICA200 at 400x240 widescreen or 320x240 4:3 pillarboxed */
         float proj_rows[4][4];

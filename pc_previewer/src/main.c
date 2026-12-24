@@ -38,6 +38,7 @@
 #include "bifrost_protocol.h"
 #include "bifrost_gxfifo.h"
 #include "bifrost_texture.h"
+#include "bifrost_dl_cache.h"
 #include "bifrost_demo_scene.h"
 #include "bifrost_gl_renderer.h"
 #include "vram_source.h"
@@ -73,6 +74,7 @@ typedef struct {
     BifrostGlRenderer gl;
     BifrostGxState    gx;
     BifrostTexMemory  tex_mem;
+    BifrostDlCache    dl_cache;
     uint16_t          vram_a[BIFROST_VRAM_PIXELS];
     uint32_t          morton_rgba8[BIFROST_VRAM_PIXELS];
     uint8_t           rx_scratch[BIFROST_MAX_RX_BYTES];
@@ -620,13 +622,14 @@ static void update_title(void) {
 
     snprintf(
         title, sizeof(title),
-        "Bifrost PC | %s | %s | %.1f FPS | %lu tris/%lu b | %u tex | %u B | %s CRC:%04X | %s%s | %dx%s",
+        "Bifrost PC | %s | %s | %.1f FPS | %lu tris/%lu b | %u tex %u dl | %u B | %s CRC:%04X | %s%s | %dx%s",
         aspect_label(s_cfg.aspect),
         src_name,
         s_app.measured_fps,
         (unsigned long)(s_app.nverts / 3u),
         (unsigned long)s_app.nbatches,
         (unsigned)s_app.gl.cache_active_count,
+        (unsigned)s_app.dl_cache.active_count,
         (unsigned)s_app.last_hdr.payload_len,
         status_label(s_app.last_status),
         (unsigned)s_app.last_hdr.payload_crc16,
@@ -638,25 +641,21 @@ static void update_title(void) {
     platform_set_title(title);
 }
 
-static bool process_packet(uint8_t pkt_type, const uint8_t *payload, size_t len) {
+static bool process_packet(uint8_t pkt_type, const uint8_t *payload, size_t len, bool *gx_pending) {
     if (pkt_type == BIFROST_PKT_TEX_DELTA) {
         return bifrost_tex_apply_delta(&s_app.tex_mem, payload, len) >= 0;
+    }
+
+    if (pkt_type == BIFROST_PKT_DL_DEF) {
+        return bifrost_dl_cache_apply_packet(&s_app.dl_cache, payload, len) >= 0;
     }
 
     if (pkt_type == BIFROST_PKT_GXFIFO && len >= 4u) {
         memcpy(s_app.rx_last_good, payload, len);
         s_app.last_good_len = (uint32_t)len;
-        bifrost_gx_init(&s_app.gx);
-        s_app.nverts = bifrost_gx_execute_batched(
-            &s_app.gx,
-            (const uint32_t *)s_app.rx_last_good,
-            len >> 2u,
-            s_app.tris,
-            BIFROST_PC_MAX_VERTS,
-            s_app.batches,
-            BIFROST_PC_MAX_BATCHES,
-            &s_app.nbatches
-        );
+        if (gx_pending) {
+            *gx_pending = true;
+        }
         return true;
     }
 
@@ -667,7 +666,7 @@ static bool process_packet(uint8_t pkt_type, const uint8_t *payload, size_t len)
         bool ok_any = false;
         while (bifrost_bundle_next(payload, len, &cursor, &sub, &sub_data)) {
             if (sub.pkt_type != BIFROST_PKT_BUNDLE) {
-                if (process_packet(sub.pkt_type, sub_data, sub.len)) {
+                if (process_packet(sub.pkt_type, sub_data, sub.len, gx_pending)) {
                     ok_any = true;
                 }
             }
@@ -678,68 +677,150 @@ static bool process_packet(uint8_t pkt_type, const uint8_t *payload, size_t len)
     return false;
 }
 
-static void run_frame(const char *dump_ppm_path) {
-    bool updated = false;
-    bool have_vram = bifrost_src_get_frame(
-        &s_app.src,
-        s_cfg.scene_id,
-        s_cfg.angle_deg,
-        s_cfg.aspect,
-        s_app.frame_count,
-        s_app.vram_a,
-        &updated
+static void execute_staged_gxfifo(void) {
+    if (s_app.last_good_len < 4u) {
+        return;
+    }
+    if (s_app.src.kind == BIFROST_SRC_DEMO) {
+        bifrost_gx_init(&s_app.gx);
+    } else {
+        bifrost_gx_reset_frame(&s_app.gx);
+    }
+    s_app.nverts = bifrost_gx_execute_batched_cached(
+        &s_app.gx,
+        (const uint32_t *)s_app.rx_last_good,
+        s_app.last_good_len >> 2u,
+        &s_app.dl_cache,
+        s_app.tris,
+        BIFROST_PC_MAX_VERTS,
+        s_app.batches,
+        BIFROST_PC_MAX_BATCHES,
+        &s_app.nbatches
     );
+}
 
-    if (have_vram) {
-        BifrostPacketHeader hdr;
-        memset(&hdr, 0, sizeof(hdr));
-        BifrostStatus st;
+static void run_frame(const char *dump_ppm_path) {
+    bool gx_pending = false;
+    bool got_valid_pkt = false;
 
-        if (s_cfg.use_morton) {
-            bifrost_sim_vram_to_morton_rgba8(s_app.vram_a, s_app.morton_rgba8);
-            st = bifrost_decode_morton_rgba8_frame(
-                s_app.morton_rgba8, &hdr, s_app.rx_scratch, sizeof(s_app.rx_scratch)
+    if (s_app.src.kind == BIFROST_SRC_TCP) {
+        for (int iter = 0; iter < 16; iter++) {
+            bool updated = false;
+            bool have_vram = bifrost_src_get_frame(
+                &s_app.src,
+                s_cfg.scene_id,
+                s_cfg.angle_deg,
+                s_cfg.aspect,
+                s_app.frame_count,
+                s_app.vram_a,
+                &updated
             );
-        } else {
-            st = bifrost_decode_vram_frame(
-                s_app.vram_a, &hdr, s_app.rx_scratch, sizeof(s_app.rx_scratch)
-            );
-        }
-
-        s_app.last_status = st;
-
-        if (st == BIFROST_OK &&
-            (hdr.pkt_type == BIFROST_PKT_GXFIFO ||
-             hdr.pkt_type == BIFROST_PKT_TEX_DELTA ||
-             hdr.pkt_type == BIFROST_PKT_BUNDLE)) {
-            s_app.last_good_flags = hdr.flags;
-            s_app.last_hdr = hdr;
-            s_app.hold_frames = BIFROST_HOLD_FRAMES;
-
-            if (s_app.src.kind != BIFROST_SRC_DEMO && !s_cfg.aspect_user_override) {
-                if (hdr.flags & BIFROST_FLAG_PILLARBOX_4_3) {
-                    s_cfg.aspect = BIFROST_ASPECT_PILLARBOX_320x240;
-                } else if (hdr.flags & BIFROST_FLAG_WIDESCREEN_15_9) {
-                    s_cfg.aspect = BIFROST_ASPECT_WIDESCREEN_400x240;
-                }
+            if (!have_vram || !updated) {
+                break;
             }
 
-            process_packet(hdr.pkt_type, s_app.rx_scratch, hdr.payload_len);
-        } else if (s_app.hold_frames > 0u && s_app.last_good_len >= 4u) {
-            s_app.hold_frames--;
-            bifrost_gx_init(&s_app.gx);
-            s_app.nverts = bifrost_gx_execute_batched(
-                &s_app.gx,
-                (const uint32_t *)s_app.rx_last_good,
-                s_app.last_good_len >> 2u,
-                s_app.tris,
-                BIFROST_PC_MAX_VERTS,
-                s_app.batches,
-                BIFROST_PC_MAX_BATCHES,
-                &s_app.nbatches
-            );
+            BifrostPacketHeader hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            BifrostStatus st;
+
+            if (s_cfg.use_morton) {
+                bifrost_sim_vram_to_morton_rgba8(s_app.vram_a, s_app.morton_rgba8);
+                st = bifrost_decode_morton_rgba8_frame(
+                    s_app.morton_rgba8, &hdr, s_app.rx_scratch, sizeof(s_app.rx_scratch)
+                );
+            } else {
+                st = bifrost_decode_vram_frame(
+                    s_app.vram_a, &hdr, s_app.rx_scratch, sizeof(s_app.rx_scratch)
+                );
+            }
+
+            s_app.last_status = st;
+
+            if (st == BIFROST_OK &&
+                (hdr.pkt_type == BIFROST_PKT_GXFIFO ||
+                 hdr.pkt_type == BIFROST_PKT_TEX_DELTA ||
+                 hdr.pkt_type == BIFROST_PKT_DL_DEF ||
+                 hdr.pkt_type == BIFROST_PKT_BUNDLE)) {
+                s_app.last_good_flags = hdr.flags;
+                s_app.last_hdr = hdr;
+                s_app.hold_frames = BIFROST_HOLD_FRAMES;
+                got_valid_pkt = true;
+
+                if (!s_cfg.aspect_user_override) {
+                    if (hdr.flags & BIFROST_FLAG_PILLARBOX_4_3) {
+                        s_cfg.aspect = BIFROST_ASPECT_PILLARBOX_320x240;
+                    } else if (hdr.flags & BIFROST_FLAG_WIDESCREEN_15_9) {
+                        s_cfg.aspect = BIFROST_ASPECT_WIDESCREEN_400x240;
+                    }
+                }
+
+                process_packet(hdr.pkt_type, s_app.rx_scratch, hdr.payload_len, &gx_pending);
+            }
         }
-        (void)updated;
+
+        if (gx_pending) {
+            execute_staged_gxfifo();
+        } else if (!got_valid_pkt && s_app.hold_frames > 0u && s_app.last_good_len >= 4u) {
+            s_app.hold_frames--;
+        }
+    } else {
+        bool updated = false;
+        bool have_vram = bifrost_src_get_frame(
+            &s_app.src,
+            s_cfg.scene_id,
+            s_cfg.angle_deg,
+            s_cfg.aspect,
+            s_app.frame_count,
+            s_app.vram_a,
+            &updated
+        );
+
+        if (have_vram && (updated || s_app.src.kind == BIFROST_SRC_DEMO || s_app.frame_count == 0u)) {
+            BifrostPacketHeader hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            BifrostStatus st;
+
+            if (s_cfg.use_morton) {
+                bifrost_sim_vram_to_morton_rgba8(s_app.vram_a, s_app.morton_rgba8);
+                st = bifrost_decode_morton_rgba8_frame(
+                    s_app.morton_rgba8, &hdr, s_app.rx_scratch, sizeof(s_app.rx_scratch)
+                );
+            } else {
+                st = bifrost_decode_vram_frame(
+                    s_app.vram_a, &hdr, s_app.rx_scratch, sizeof(s_app.rx_scratch)
+                );
+            }
+
+            s_app.last_status = st;
+
+            if (st == BIFROST_OK &&
+                (hdr.pkt_type == BIFROST_PKT_GXFIFO ||
+                 hdr.pkt_type == BIFROST_PKT_TEX_DELTA ||
+                 hdr.pkt_type == BIFROST_PKT_DL_DEF ||
+                 hdr.pkt_type == BIFROST_PKT_BUNDLE)) {
+                s_app.last_good_flags = hdr.flags;
+                s_app.last_hdr = hdr;
+                s_app.hold_frames = BIFROST_HOLD_FRAMES;
+
+                if (s_app.src.kind != BIFROST_SRC_DEMO && !s_cfg.aspect_user_override) {
+                    if (hdr.flags & BIFROST_FLAG_PILLARBOX_4_3) {
+                        s_cfg.aspect = BIFROST_ASPECT_PILLARBOX_320x240;
+                    } else if (hdr.flags & BIFROST_FLAG_WIDESCREEN_15_9) {
+                        s_cfg.aspect = BIFROST_ASPECT_WIDESCREEN_400x240;
+                    }
+                }
+
+                process_packet(hdr.pkt_type, s_app.rx_scratch, hdr.payload_len, &gx_pending);
+                if (gx_pending) {
+                    execute_staged_gxfifo();
+                }
+            } else if (s_app.hold_frames > 0u && s_app.last_good_len >= 4u) {
+                s_app.hold_frames--;
+                if (s_app.src.kind == BIFROST_SRC_DEMO) {
+                    execute_staged_gxfifo();
+                }
+            }
+        }
     }
 
     if (s_cfg.show_raw_vram) {
@@ -772,6 +853,7 @@ int main(int argc, char **argv) {
     memset(&s_app, 0, sizeof(s_app));
     bifrost_gx_init(&s_app.gx);
     bifrost_tex_mem_init(&s_app.tex_mem);
+    bifrost_dl_cache_init(&s_app.dl_cache);
 
     if (s_cfg.vram_file) {
         if (!bifrost_src_init_file(&s_app.src, s_cfg.vram_file)) {
@@ -803,7 +885,8 @@ int main(int argc, char **argv) {
 
         char shot_name[128];
         const char *ppm_path = NULL;
-        if (s_cfg.dump_ppm && s_app.frame_count == 0u) {
+        uint32_t dump_target_frame = (s_cfg.max_frames > 0) ? (uint32_t)(s_cfg.max_frames - 1) : 0u;
+        if (s_cfg.dump_ppm && s_app.frame_count == dump_target_frame) {
             ppm_path = s_cfg.dump_ppm;
         } else if (s_cfg.save_shot_req) {
             s_cfg.save_shot_req = false;
@@ -817,7 +900,7 @@ int main(int argc, char **argv) {
         if (ppm_path && s_cfg.dump_ppm) {
             printf(
                 "Bifrost PC Capture: file=%s scene=%s aspect=%s decode=%s mode=%s "
-                "pkt=0x%02X payload=%uB crc=0x%04X tris=%lu batches=%lu tex_cache=%u\n",
+                "pkt=0x%02X payload=%uB crc=0x%04X tris=%lu batches=%lu tex_cache=%u dl=%u\n",
                 ppm_path,
                 (s_app.src.kind == BIFROST_SRC_DEMO)
                     ? bifrost_demo_scene_name(s_cfg.scene_id)
@@ -830,7 +913,8 @@ int main(int argc, char **argv) {
                 (unsigned)s_app.last_hdr.payload_crc16,
                 (unsigned long)(s_app.nverts / 3u),
                 (unsigned long)s_app.nbatches,
-                (unsigned)s_app.gl.cache_active_count
+                (unsigned)s_app.gl.cache_active_count,
+                (unsigned)s_app.dl_cache.active_count
             );
             fflush(stdout);
         }

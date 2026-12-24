@@ -678,9 +678,11 @@ size_t bifrost_build_demo_scene(
 
     switch (scene_id) {
         case BIFROST_SCENE_STRESS_GRID:
+            bifrost_gxw_teximage_param(&w, 0u);
             build_scene_stress_grid(&w, angle_deg);
             break;
         case BIFROST_SCENE_ASPECT_FRAMING:
+            bifrost_gxw_teximage_param(&w, 0u);
             build_scene_aspect_framing(&w, angle_deg);
             break;
         case BIFROST_SCENE_TEXTURED_GALLERY:
@@ -691,6 +693,7 @@ size_t bifrost_build_demo_scene(
             break;
         case BIFROST_SCENE_CUBE_PYRAMID:
         default:
+            bifrost_gxw_teximage_param(&w, 0u);
             build_scene_cube_pyramid(&w, angle_deg);
             break;
     }

@@ -23,9 +23,9 @@ extern "C" {
 
 #define BIFROST_PC_WIDTH         400
 #define BIFROST_PC_HEIGHT        240
-#define BIFROST_PC_MAX_VERTS     16384u
-#define BIFROST_PC_MAX_BATCHES   1024u
-#define BIFROST_PC_TEX_CACHE_LEN 64u
+#define BIFROST_PC_MAX_VERTS     32768u
+#define BIFROST_PC_MAX_BATCHES   2048u
+#define BIFROST_PC_TEX_CACHE_LEN 256u
 
 typedef struct {
     bool     used;

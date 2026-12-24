@@ -11,9 +11,11 @@
 
 .out outpos position
 .out outclr color
+.out outtc0 texcoord0
 
 .alias inpos v0
 .alias inclr v1
+.alias intc0 v2
 
 .proc main
     mov r0.xyz, inpos
@@ -26,5 +28,6 @@
     dp4 outpos.w, proj[3], r0
 
     mov outclr, inclr
+    mov outtc0, intc0
     end
 .end

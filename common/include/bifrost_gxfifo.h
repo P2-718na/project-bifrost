@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#include "bifrost_dl_cache.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +53,10 @@ extern "C" {
 #define GX_CMD_END_VTXS        0x41u
 #define GX_CMD_SWAP_BUFFERS    0x50u
 #define GX_CMD_VIEWPORT        0x60u
+#define GX_CMD_BOX_TEST        0x70u
+#define GX_CMD_POS_TEST        0x71u
+#define GX_CMD_VEC_TEST        0x72u
+#define GX_CMD_BIFROST_CALL_DL 0xFEu /* Virtual 1-param opcode: execute cached DL slot */
 
 /* Matrix modes (MTX_MODE parameter & 3) */
 #define GX_MTX_MODE_PROJECTION 0u
@@ -108,11 +114,12 @@ typedef struct {
 
 /* Draw batch produced by bifrost_gx_execute_batched() for texture/attr state changes */
 typedef struct {
-    uint32_t first_vert;
-    uint32_t vert_count;
-    uint32_t teximage_param;
-    uint32_t pltt_base;
-    uint32_t polygon_attr;
+    uint32_t      first_vert;
+    uint32_t      vert_count;
+    uint32_t      teximage_param;
+    uint32_t      pltt_base;
+    uint32_t      polygon_attr;
+    BifrostMtx4x4 proj;
 } BifrostDrawBatch;
 
 #define BIFROST_MV_STACK_DEPTH 32u
@@ -130,6 +137,7 @@ typedef struct {
     uint32_t      pos_sp;
 
     BifrostMtx4x4 tex_curr;
+    BifrostMtx4x4 tex_store;
 
     /* Active vertex attributes */
     float cur_x, cur_y, cur_z; /* Untransformed local position (for VTX_XY/XZ/YZ/DIFF) */
@@ -201,11 +209,29 @@ size_t bifrost_gx_execute_batched(
     size_t *out_batch_count
 );
 
+size_t bifrost_gx_execute_batched_cached(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    const BifrostDlCache *dl_cache,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts,
+    BifrostDrawBatch *out_batches,
+    size_t max_batches,
+    size_t *out_batch_count
+);
+
 /*
  * Exports the active Projection matrix adjusted for the 3DS screen in
  * column-vector row-major order (`out_rows[row][col]`, matching PICA200 `dp4`
  * vertex shader rows: outpos.x = dot(row0, v_view), etc.).
  */
+void bifrost_gx_build_pica_projection(
+    const BifrostMtx4x4 *proj,
+    BifrostAspectMode aspect,
+    float out_rows[4][4]
+);
+
 void bifrost_gx_get_pica_projection(
     const BifrostGxState *st,
     BifrostAspectMode aspect,

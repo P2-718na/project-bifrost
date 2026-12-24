@@ -318,3 +318,74 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Terminal 2: `./external/melonDS/build/melonDS nds/project-bifrost.nds` (press `[X]` to stream, `[←/→]` to switch scenes, `[L/R]` to toggle 15:9/4:3).
 * **Verification**: Built `external/melonDS/build/melonDS` (`4.3 MB`, `--help` OK), rebuilt `nds/project-bifrost.nds` cleanly, passed standalone C++ bridge TCP test (`len=98304 magic=BFR1 ver=1 type=0x05 flags=0x03 fid=123 payload=4116B crc=0xF8C6`, non-`MODE_FB0` and missing sync-bar frames skipped).
 
+### 8.11. Phase 4a — *Mario Kart DS* Automated NitroSDK Patcher, ARM9 Capture Runtime & Live 400×240 Textured Bring-Up
+* **MKDS Binary Analysis (`dumps/Mario Kart DS (USA) (En,Fr,De,Es,It).nds`, 32 MB `AMCE`)**:
+  * All 4 ARM9 overlays (`OV9[0..3]`) contain **zero** GX register references; all 3D submission lives in static ARM9 + AutoLoad ITCM (`NNS_G3dGeBufferOP_N` at `0x01FF9048`, `NNS_G3dGeSendDL` at `0x01FF9144`).
+  * No-Intro Secure Area (`0x4000..0x47FF`) is already decrypted (`0xE7FFDEFF`), making it safe to relocate the expanded uncompressed ARM9 + boot stub + capture runtime + trampolines into MKDS's unused `0xFF` tail at **`0x1860E00`**, preserving the exact 32 MB (**`33,554,432` B**) ROM size and valid header CRC-16 (`0x1A86`).
+  * **Dual CP15 MPU Region 1 Gotcha**: NitroSDK `_start` sets Region 1 to `0x0200002D` (8 MB, literal at `0x02000B1C`), and then `OS_Init()` shrinks it back to **`0x0200002B` (4 MB, literal at `0x0200F208`)**. Both literals must be patched to **`0x0200002F` (16 MB)** for code execution at `0x02800000`.
+* **`melonDS 1.1` `BIFROST_EXT_RAM=1` Toggle**:
+  * Added `bifrost_bridge_ext_ram_enabled()` in `tools/melonds_bridge/bifrost_bridge.{h,cpp}` and hooked `src/NDS.cpp` `NDS::Reset()` via `tools/melonds_bifrost_bridge.patch` to set `ARM9ClockShift = 2; MainRAMMask = 0xFFFFFF;` in DS mode when `BIFROST_EXT_RAM=1`, enabling 16 MB Extended RAM with FreeBIOS before dumping DSi BIOS/NAND.
+* **Extended RAM Layout & Freestanding Capture Runtime (`nds_capture/`)**:
+  * Linked at **`0x02800000`** (`0x02800040` config block magic `'BFRC'`, `0x02804000` patcher trampolines, `0x02810000` `BifrostCapState`) — completely clear of 4 MB DS Main RAM, DTCM (`0x027E0000`), and DS BIOS/IPC (`0x027FF000`), while remaining within single-instruction ARM `BL` ±32 MB range from both Main RAM and ITCM (`0x01FF8000`).
+  * `nds_capture/build/bifrost_capture.bin`: **`6,788 / 16,384 B`** (`.text`-only, zero `.data`/`.bss`/undef).
+  * `tools/patch_nds_bifrost.py` auto-discovers and hooks `NNS_G3dGeSendDL`, `NNS_G3dGeBufferOP_N`, `MI_CpuSend32` (`0x0214D044`), `G3_MultMtx33/43` & `G3_LoadMtx43/44` (`0x0214A4DC..0x0214A530`), `GX_LoadTex` (`0x0214C544`), `GX_LoadTexPltt` (`0x0214C418`), `GX_EndLoadTex` (`0x0214C4D4`), and **304 inline ARM GX `STR` sites** (`0x04000400..0x04000580`, including conditional `ldrne`/`strne` in `G3i_*` and all 4 `SWAP_BUFFERS` writes) via CPSR-preserving, register-aliasing-safe trampolines (`15,868 / 49,152 B`).
+* **Commercial GX Upgrades (`common/` + `pc_previewer/`)**:
+  * Added `GX_CMD_BOX_TEST` (`0x70`), `GX_CMD_POS_TEST` (`0x71`), `GX_CMD_VEC_TEST` (`0x72`) to avoid stream desync on `.nsbmd` frustum culling.
+  * Added 1-deep `tex_store` for `GX_MTX_MODE_TEXTURE` `PUSH`/`POP`/`STORE`/`RESTORE`, and per-batch `BifrostMtx4x4 proj` with orthographic auto-bypass (`p[11] == 0 && p[15] != 0`) so HUD/skybox geometry is not squished in 15:9 widescreen.
+  * `sizeof(BifrostGxState) = 4,112 B <= 8,192 B`; `arm11_renderer/build/arm11_renderer.bin = 14,204 / 32,768 B` (`.text`-only, zero `.data`/`.bss`/undef); **7/7** host tests passing.
+  * Raised `pc_previewer` limits (`BIFROST_PC_MAX_VERTS = 32768`, `BIFROST_PC_MAX_BATCHES = 2048`, `BIFROST_PC_TEX_CACHE_LEN = 256`).
+* **Performance & Reliability Engineering**:
+  * **CRC-16 & Packing**: Replaced bit-by-bit CRC-16 with a 4-byte-unrolled 256-entry `.rodata` LUT (`s_crc16_ccitt_lut[256]`) and unrolled 15-byte → 8-pixel packing + 4-word-unrolled ARM9 `memcpy`.
+  * **Palette-First Burst Texture Sync**: O(dirty) 4 KB block bitmasks emit `pltt_dirty_mask` (`<= 96 KB`) before `tex_dirty_mask` (`<= 512 KB`); when `dirty_blocks >= 4` (course load), burst mode sends full ~61 KB `TEX_DELTA`-only bundles so 100% of palettes and textures sync in ~4 frames.
+  * **Zero-Copy & Tear-Free Direct-to-`VRAM_A`**: When no `TEX_DELTA` is pending, `bifrost_cap_on_swap_buffers()` encodes `BIFROST_PKT_GXFIFO` (`0x01`) directly from `st->gx_words` into `VRAM_A` (`0x06800000`), skipping both `bundle_buf` and `vram_stage` copies. `bifrost_encode_vram_frame()` clears `vram_256x192[0] = 0` before encoding and writes the 8-pixel `BFR1` sync bar **last**, publishing frames atomically against VBlank.
+  * **`pc_previewer` TCP Burst Drain Fix**: `tcp_poll()` now `break;`s after completing each frame (preventing overwrite of queued `TEX_DELTA` burst frames), `main.c` drains up to 16 queued TCP frames per display tick while executing `GXFIFO` once on the latest staged frame, and `bifrost_gl_present()` calls `glReadBuffer(GL_BACK); glFinish();` before `glReadPixels()` for deterministic `--dump-ppm` capture.
+* **Verification Summary**:
+  * Live `melonDS 1.1` (`BIFROST_EXT_RAM=1`) → TCP capture (v3, `JIT=true` & `JIT=false`): `Boot-to-3D = 21.3s`, **`65/65` unique frames CRC-16 OK** (0 mismatches), `packet_types = {0x05: 4, 0x01: 322}`, locked **`~29.6–30.0 GAME FPS`** on full 64,000 B frames (atomic sync bar hides mid-encode VBlanks so zero duplicate/torn frames are transmitted; `<= 25 KB` frames already complete inside 1 VBlank = 60 FPS).
+  * Stress-tested rapid back-to-back TCP burst replay of `mkds_frames_v3` into `pc_previewer`: both `--aspect 15:9` (`400×240`, `sampled_uniq=1186`, `nonblack=95863/96000`, `tris=1946`, `batches=40`, `tex_cache=35`) and `--aspect 4:3` (`320×240` pillarbox, `sampled_uniq=1045`, `nonblack=76663/96000`, `tex_cache=41`) render crisp, full-color, textured *Mario Kart DS* (Waluigi, grass, red/white curb) with zero dropped palettes.
+  * **Next Bottleneck**: Heavy race frames hit the `uint16_t` `64,000 B` single-frame `GXFIFO` payload cap (partially clipping distant karts/geometry) — directly addressed by Phase 4b static `NSBMD` display-list VBO caching.
+
+### 8.12. Phase 4b — Static `NSBMD` Display-List Caching (`BIFROST_PKT_DL_DEF` & `GX_CMD_BIFROST_CALL_DL`)
+* **Root Cause Probed via GDB**: On live *Mario Kart DS* attract-mode race frames, `NNS_G3dGeSendDL` was invoked ~75×/frame (`dl_calls = 11,315` over 150 swaps) submitting **~115–120 KB/frame** of mostly static display lists (54 unique `(src_addr, size)` pairs in a 64-call snapshot, max single DL `7,456 B`), causing `32,584` cumulative overflows against the `64,000 B` single-frame cap and capping throughput at ~30 FPS.
+* **Protocol & Freestanding Cache (`common/include/bifrost_dl_cache.h`, `common/src/bifrost_dl_cache.c`)**:
+  * Added **`BIFROST_PKT_DL_DEF` (`0x06`)** with 16-byte `BifrostDlDefHeader { dl_id, flags, total_bytes, chunk_offset, chunk_bytes, reserved }` supporting back-to-back 4-byte-aligned records, multi-chunk assembly, in-place reuse, pool compaction via sorted-offset `memmove`, and `BIFROST_DL_DEF_FLAG_CLEAR_ALL`.
+  * `BifrostDlCache`: 256 slots, 512 KB flat arena, `32,768 B` max single DL, zero `malloc`/`stdio`/writable globals.
+  * Added virtual 1-param opcode **`GX_CMD_BIFROST_CALL_DL` (`0xFE`)** and `bifrost_gx_execute_batched_cached()` in `common/src/bifrost_gxfifo.c` (direct slot lookup with recursion depth guard `< 2`, zero link dependency on `bifrost_dl_cache.o` so `arm11_renderer/Makefile` stays untouched and `sizeof(BifrostGxState)` stays **`4,112 B <= 8,192 B`**).
+* **ARM9 Sender Cache (`nds_capture/`)**:
+  * Replaced unused 98 KB `vram_stage` with a 384 KB `dl_stage_buf` snapshot buffer and 256-slot hash/LRU table (`head 8 + mid 4 + tail 4` words + `byte_len`). Never caches DTCM (`0x027xxxxx`) stack buffers or `< 24 B` / unaligned lists.
+  * Priority scheduler in `bifrost_cap_on_swap_buffers()`: (1) palette-first `TEX_DELTA` burst (`dirty_blocks >= 4`), (2) `BIFROST_PKT_DL_DEF` (burst when overflowing frame budget, inline for 0-frame latency otherwise), (3) 1-slot background trickle every 8th frame when `gx_bytes < 20 KB` (re-validating `fast_dl_hash` first) for reconnect resilience, and (4) zero-copy `BIFROST_PKT_GXFIFO` (`0x01`) fast path on all other frames.
+  * Built cleanly at **`9,392 / 16,384 B`** (`6,992 B` spare, `.text`-only, zero `.data`/`.bss`/undef); `arm11_renderer.bin = 14,424 / 32,768 B`.
+* **Measured *Mario Kart DS* Results (`melonDS 1.1` → `pc_previewer`)**:
+  * **Host Tests**: **8/8 PASS** (new test covers multi-chunk upload, `BUNDLE(DL_DEF + CALL_DL)` exact vertex/batch parity, self-call recursion guard, and `CLEAR_ALL`).
+  * **Live Telemetry (`mkds_frames_v4`, `JIT=true`)**:
+    * `Boot-to-3D = 22.11s`, **`640` unique frames in `642` VBlanks (`58.00` overall / `58.49` steady-state GAME FPS)**, up from `29.62 FPS` in v3.
+    * Steady-state payload (`fid >= 20`): `min = 4,400 B`, **`median = 6,432 B`**, **`avg = 6,032 B`**, `p95 = 7,952 B`, `max = 17,024 B` (down **~10×** from `64,000 B` cap and **~20×** from raw ~120 KB!).
+    * Course-load sync: 4 `TEX_DELTA` frames (`fid=0..3`) + 2 `DL_DEF` frames (`fid=4..5`), then `552` zero-copy `0x01` frames vs. `88` `0x05` bundle/trickle frames; **`80/80` CRC-16 OK** (0 mismatches).
+  * **Visual Renders (`pc_previewer`)**: Both `400×240` (`15:9`, `tris=4715`, `batches=66`, `tex_cache=53`, `dl=62`, `payload=6432B`) and `320×240` (`4:3` pillarbox) render **all 8 karts and drivers completely untruncated** (Mario, Luigi, Bowser, Donkey Kong, Toad, Yoshi, Peach, and Waluigi — with Peach & Waluigi visibly revealed by the true 15:9 widescreen FOV!).
+
+### 8.13. Phase 3 + Phase 4b Port to New 3DS ARM11 PICA200 (`arm11_renderer` & `TwlBg_n3ds`)
+* **Portable PICA200 Texture Swizzler & 384 KB DL Arena (`common/`)**:
+  * Added freestanding `bifrost_tex_swizzle_pica16()` in `common/src/bifrost_texture.c` converting linear `RGBA8` into PICA200 8×8 Morton Z-order 16-bit texels (`GPU_RGBA5551` for opaque/1-bit-alpha formats, `GPU_RGBA4` for `A3I5`/`A5I3`).
+  * Lowered default `BIFROST_DL_POOL_BYTES` to `384 KB` (with `#ifndef` override) so `BifrostTexMemory` + `BifrostDlCache` fit cleanly together inside New 3DS VRAM Bank B's free upper region (`0x1F500000..0x1F5FAFFF`), while remaining >3× an entire *Mario Kart DS* race with in-place compaction.
+  * Emitted explicit `bifrost_gxw_teximage_param(w, 0)` on Scenes `0..2` so switching back from `Textured Gallery` on a persistent `BifrostGxState` disables texturing cleanly.
+  * Upgraded `ctr_harness/source/vshader.v.pica` to 3 attributes (`v0=pos`, `v1=color`, `v2=texcoord0`) and `ctr_harness/source/main.c` to stream `BifrostTriVertex` directly (36 B stride).
+* **Verified New 3DS `arm11_renderer` Memory Map (`19,980 / 32,768 B`, zero `.data`/`.bss`/undef)**:
+  * **AXI WRAM (`0x00202000..0x0022FFFF`)**: `0x00202000` `RTCom`/`PEEK32` (64 B reserved), `0x00202040..0x00202094` `BifrostStage4Telemetry` (preserving `0x00202040..0x00202080` NDS HUD offsets), `0x00202100` `BifrostPicaTexCache` (128 slots × 32 B), `0x00204000` `BifrostGxState` (`4,112 B`), `0x00206000` `BifrostDrawBatch[450]`, `0x0020F400` `batch_tex_slot[450]`, `0x00210000` `DECODE_TEMP` (`64 KB`), `0x00220000` `PAYLOAD_SCRATCH` (`64 KB`).
+  * **VRAM Bank A Upper (`0x1F120000..0x1F2FDC00`)**: `0x1F120000` 512 KB 16-bit Morton texture pool, `0x1F1A0000` 64 KB command list, `0x1F1B0000` 576 KB VBO (`16,384` `BifrostTriVertex` = `5,461` tris, zero-copy execution target), `0x1F240000` Color RB (`0x5DC00`), `0x1F2A0000` Depth RB (`0x5DC00`, reused as 256 KB `RGBA8` decode scratch **before** `GX_MemoryFill`!).
+  * **VRAM Bank B Free Top (`0x1F500000..0x1F5FAFFF`)**: `0x1F500000` `BifrostTexMemory` (~608 KB), `0x1F599000` `BifrostDlCache` (~389 KB).
+* **Batched PICA200 Draw Pipeline (`arm11_renderer/src/stage4_renderer.c`)**:
+  * Handles `BIFROST_PKT_GXFIFO (0x01)`, `TEX_DELTA (0x02)`, `BUNDLE (0x05)`, and `DL_DEF (0x06)` with recursive sub-packet dispatch; burst frames that only update textures/DLs re-render the previously staged `GXFIFO` payload seamlessly.
+  * Runs a pre-clear texture upload pass (flushing `TWLBG_FLUSH_DCACHE_THUMB` per uploaded texture) before `GX_MemoryFill`, then renders all batches with lazy state updates for per-batch projection (`bifrost_gx_build_pica_projection`), `FACECULLING_CONFIG`, `DEPTH_COLOR_MASK`, `FRAGOP_ALPHA_TEST` (`GREATER 0`), `COLOR_OPERATION`/`BLEND_FUNC` (`SRC_ALPHA`/`1-SRC_ALPHA`), `TEXUNIT0`, and `TexEnv0` (`MODULATE` / `DECAL` via `GPU_INTERPOLATE`).
+* **Verification**:
+  * Host tests: **9/9 PASS** (added `test_pica16_morton_swizzle()` covering Morton Z-order, `RGBA5551`/`RGBA4` packing, and 4bpp/`A3I5` round-trip).
+  * Builds: `arm11_renderer.bin` **`19,980 / 32,768 B`** (`12,788 B` spare, `.text`-only, zero `.data`/`.bss`/undef), `dumps/TwlBg_n3ds_bifrost.cxi` (`1,307,648 B`, BLZ OK, `RTCom` inner plugin intact), `nds_capture`, `nds/project-bifrost.nds`, `ctr_harness/ctr_harness.3dsx`, and WSL + Windows `pc_previewer` all clean `-Werror`.
+  * **Next step before physical New 3DS test**: check `nds-bootstrap` Extended RAM address compatibility (`0x02800000+`) and deploy `dumps/TwlBg_n3ds_bifrost.cxi` + `dumps/mkds_bifrost.nds` for live hardware testing.
+* **`nds-bootstrap v2.4.2` Extended RAM Map Audit & Relocation (`0x02800000` → `0x02400000`)**:
+  * Audited upstream `DS-Homebrew/nds-bootstrap` `v2.4.2` (`retail/common/include/locations.h`, `bootloaderi/source/arm7/hook_arm9.c`, `bootloader/source/arm7/main.arm7.c`) matching `I:\_nds\release-bootstrap.ver` (`Release v2.4.2`).
+  * **Critical collision avoided**: In `nds-bootstrap`, `0x02800000` (aliased to `0x0C800000`) is the **exact start of `ROM_LOCATION_DSIMODE` / `CACHE_ADRESS_START_DSIMODE`**, and in DS mode `0x02400000` (`0x0C400000`) is the start of the ROM cache.
+  * **Verified safe window in DSi mode** (TWiLight Menu++ per-game **`Run in: DSi mode`** + **`ARM9 CPU Speed: 133 MHz (TWL)`**):
+    * `0x02000000..0x023FFFFF`: Game 4 MB DS Main RAM
+    * **`0x02400000..0x0267FFFF` (2.50 MB)**: **Unused & safe** — relocated `nds_capture` code (`0x02400000`), config (`0x02400040`), trampolines (`0x02404000`), and `BifrostCapState` (`0x02410000..~0x025C2000`), leaving **~760 KB headroom**.
+    * `0x02680000..0x027FFFFF`: `nds-bootstrap` cardengine, cheat engine, cache tables, headers.
+    * `0x0C800000..0x0DFFEFFF` (`0x02800000+`): `nds-bootstrap` DSi-mode ROM cache.
+  * Rebuilt `nds_capture/build/bifrost_capture.bin` (`9,392 / 16,384 B`, VMA `0x02400000`, `.text`-only, zero `.data`/`.bss`/undef), re-patched `dumps/mkds_bifrost.nds` (`33,554,432 B`, CRC `0x6E83`), and verified via headless `melonDS` smoke test (`Boot-to-3D = 21.70s`, `478 / 480` VBlanks, `median = 6,432 B`, `avg = 5,673 B`, `30/30` CRC-16 OK).
+

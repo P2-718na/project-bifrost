@@ -5,6 +5,7 @@
 #include "bifrost_protocol.h"
 #include "bifrost_gxfifo.h"
 #include "bifrost_texture.h"
+#include "bifrost_dl_cache.h"
 #include "bifrost_demo_scene.h"
 
 #define ASSERT_TRUE(cond, msg) do { \
@@ -607,6 +608,232 @@ static int test_lighting_and_polygon_attr(void) {
     return 0;
 }
 
+static int test_commercial_gx_features(void) {
+    ASSERT_TRUE(sizeof(BifrostGxState) <= 8192u, "BifrostGxState must fit inside 8 KB ARM11 WRAM slot");
+    ASSERT_TRUE(bifrost_gx_cmd_param_words(GX_CMD_BOX_TEST) == 3u, "BOX_TEST param count");
+    ASSERT_TRUE(bifrost_gx_cmd_param_words(GX_CMD_POS_TEST) == 2u, "POS_TEST param count");
+    ASSERT_TRUE(bifrost_gx_cmd_param_words(GX_CMD_VEC_TEST) == 1u, "VEC_TEST param count");
+
+    static uint32_t words[256];
+    BifrostGxWriter w;
+    bifrost_gxw_init(&w, words, 256);
+
+    /* 1. Perspective batch */
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_PROJECTION);
+    bifrost_gxw_mtx_perspective(&w, 60.0f, 4.0f / 3.0f, 0.1f, 100.0f);
+    /* Exercise TEX matrix PUSH/POP */
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_TEXTURE);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_mtx_scale(&w, 2.0f, 3.0f, 1.0f);
+    bifrost_gxw_mtx_push(&w);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_mtx_pop(&w, 1);
+
+    /* Emit BOX_TEST / POS_TEST / VEC_TEST before geometry to confirm zero desync */
+    uint32_t bt[3] = { 0x11111111u, 0x22222222u, 0x33333333u };
+    uint32_t pt[2] = { 0x44444444u, 0x55555555u };
+    uint32_t vt[1] = { 0x66666666u };
+    bifrost_gxw_cmd(&w, GX_CMD_BOX_TEST, bt, 3);
+    bifrost_gxw_cmd(&w, GX_CMD_POS_TEST, pt, 2);
+    bifrost_gxw_cmd(&w, GX_CMD_VEC_TEST, vt, 1);
+
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_POSITION);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_vtx16(&w, -1.0f, -1.0f, -2.0f);
+    bifrost_gxw_vtx16(&w,  1.0f, -1.0f, -2.0f);
+    bifrost_gxw_vtx16(&w,  0.0f,  1.0f, -2.0f);
+    bifrost_gxw_end(&w);
+
+    /* 2. Orthographic batch (must split batch and keep x_scale == 1.0 in 15:9!) */
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_PROJECTION);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_POSITION);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_vtx16(&w, -0.5f, -0.5f, 0.0f);
+    bifrost_gxw_vtx16(&w,  0.5f, -0.5f, 0.0f);
+    bifrost_gxw_vtx16(&w,  0.0f,  0.5f, 0.0f);
+    bifrost_gxw_end(&w);
+
+    BifrostGxState gx;
+    BifrostTriVertex tris[16];
+    BifrostDrawBatch batches[4];
+    size_t nbatches = 0u;
+    bifrost_gx_init(&gx);
+    size_t nv = bifrost_gx_execute_batched(&gx, words, w.len, tris, 16, batches, 4, &nbatches);
+    ASSERT_TRUE(nv == 6u, "Commercial GX test must emit 2 triangles (6 verts)");
+    ASSERT_TRUE(nbatches == 2u, "Projection change must split draw batches");
+    ASSERT_NEAR(gx.tex_curr.m[0], 2.0f, 0.01f, "TEX matrix PUSH/POP m[0]");
+    ASSERT_NEAR(gx.tex_curr.m[5], 3.0f, 0.01f, "TEX matrix PUSH/POP m[5]");
+
+    float persp_rows[4][4], ortho_rows[4][4];
+    bifrost_gx_build_pica_projection(&batches[0].proj, BIFROST_ASPECT_WIDESCREEN_400x240, persp_rows);
+    bifrost_gx_build_pica_projection(&batches[1].proj, BIFROST_ASPECT_WIDESCREEN_400x240, ortho_rows);
+    ASSERT_NEAR(persp_rows[0][0], batches[0].proj.m[0] * 0.8f, 0.01f, "Perspective batch gets 0.8x widescreen scale");
+    ASSERT_NEAR(ortho_rows[0][0], 1.0f, 0.001f, "Ortho batch stays un-squished (1.0x) in widescreen");
+
+    printf("  [PASS] Commercial GX (BOX/POS/VEC_TEST, TEX push/pop, per-batch proj & ortho auto-bypass, state=%u B)\n",
+           (unsigned)sizeof(BifrostGxState));
+    return 0;
+}
+
+static int test_dl_cache_and_call_dl(void) {
+    static BifrostDlCache cache;
+    bifrost_dl_cache_init(&cache);
+
+    /* Build a small reusable triangle display list */
+    uint32_t dl_words[64];
+    BifrostGxWriter dw;
+    bifrost_gxw_init(&dw, dl_words, 64);
+    bifrost_gxw_color_rgb8(&dw, 255, 64, 32);
+    bifrost_gxw_begin(&dw, GX_PRIM_TRIANGLES);
+    bifrost_gxw_vtx16(&dw, -1.0f, -1.0f, -2.0f);
+    bifrost_gxw_vtx16(&dw,  1.0f, -1.0f, -2.0f);
+    bifrost_gxw_vtx16(&dw,  0.0f,  1.0f, -2.0f);
+    bifrost_gxw_end(&dw);
+    bifrost_gxw_flush_pack(&dw);
+    uint32_t dl_bytes = (uint32_t)(dw.len * 4u);
+
+    /* 1. Multi-chunk upload of slot 7 (split cleanly on 4-byte boundary) */
+    uint32_t split = (dl_bytes / 2u) & ~3u;
+    uint8_t pkt[256];
+    BifrostDlDefHeader h0 = { 7u, 0u, dl_bytes, 0u, (uint16_t)split, 0u };
+    memcpy(pkt, &h0, sizeof(h0));
+    memcpy(pkt + sizeof(h0), dl_words, split);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, pkt, sizeof(h0) + split) == 1,
+                "First chunk must apply");
+    size_t wc = 0u;
+    ASSERT_TRUE(bifrost_dl_cache_lookup(&cache, 7u, &wc) == NULL,
+                "Incomplete multi-chunk DL must not be ready");
+
+    BifrostDlDefHeader h1 = { 7u, 0u, dl_bytes, split, (uint16_t)(dl_bytes - split), 0u };
+    memcpy(pkt, &h1, sizeof(h1));
+    memcpy(pkt + sizeof(h1), ((const uint8_t *)dl_words) + split, dl_bytes - split);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, pkt, sizeof(h1) + (dl_bytes - split)) == 1,
+                "Second chunk must apply");
+    const uint32_t *looked = bifrost_dl_cache_lookup(&cache, 7u, &wc);
+    ASSERT_TRUE(looked != NULL && wc == dw.len, "Completed DL must be ready with exact word count");
+    ASSERT_TRUE(cache.active_count == 1u, "active_count must be 1");
+
+    /* 2. Exact equivalence between inline GXFIFO and BUNDLE(DL_DEF + GXFIFO CALL_DL) */
+    uint32_t frame_words[16];
+    BifrostGxWriter fw;
+    bifrost_gxw_init(&fw, frame_words, 16);
+    bifrost_gxw_mtx_mode(&fw, GX_MTX_MODE_POSITION);
+    bifrost_gxw_mtx_identity(&fw);
+    uint32_t slot_param = 7u;
+    bifrost_gxw_cmd(&fw, GX_CMD_BIFROST_CALL_DL, &slot_param, 1);
+    bifrost_gxw_flush_pack(&fw);
+
+    BifrostGxState gx_inline, gx_cached;
+    BifrostTriVertex t_in[8], t_ca[8];
+    BifrostDrawBatch b_in[4], b_ca[4];
+    size_t nb_in = 0u, nb_ca = 0u;
+    bifrost_gx_init(&gx_inline);
+    bifrost_gx_init(&gx_cached);
+
+    size_t nv_in = bifrost_gx_execute_batched(&gx_inline, dl_words, dw.len, t_in, 8, b_in, 4, &nb_in);
+    size_t nv_ca = bifrost_gx_execute_batched_cached(
+        &gx_cached, frame_words, fw.len, &cache, t_ca, 8, b_ca, 4, &nb_ca
+    );
+    ASSERT_TRUE(nv_in == 3u && nv_ca == 3u, "CALL_DL must emit identical triangle count");
+    ASSERT_TRUE(nb_in == nb_ca, "CALL_DL must emit identical batch count");
+    for (size_t i = 0u; i < 3u; i++) {
+        ASSERT_NEAR(t_in[i].x, t_ca[i].x, 1e-4f, "CALL_DL vertex X parity");
+        ASSERT_NEAR(t_in[i].y, t_ca[i].y, 1e-4f, "CALL_DL vertex Y parity");
+        ASSERT_NEAR(t_in[i].r, t_ca[i].r, 1e-4f, "CALL_DL vertex R parity");
+    }
+
+    /* 3. Self-calling DL recursion guard (must terminate cleanly with depth < 2) */
+    uint32_t self_dl[4];
+    BifrostGxWriter sw;
+    bifrost_gxw_init(&sw, self_dl, 4);
+    uint32_t self_id = 9u;
+    bifrost_gxw_cmd(&sw, GX_CMD_BIFROST_CALL_DL, &self_id, 1);
+    bifrost_gxw_flush_pack(&sw);
+    uint32_t self_bytes = (uint32_t)(sw.len * 4u);
+    BifrostDlDefHeader hs = { 9u, 0u, self_bytes, 0u, (uint16_t)self_bytes, 0u };
+    memcpy(pkt, &hs, sizeof(hs));
+    memcpy(pkt + sizeof(hs), self_dl, self_bytes);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, pkt, sizeof(hs) + self_bytes) == 1,
+                "Self-call DL upload must succeed");
+    bifrost_gxw_init(&fw, frame_words, 16);
+    bifrost_gxw_cmd(&fw, GX_CMD_BIFROST_CALL_DL, &self_id, 1);
+    bifrost_gxw_flush_pack(&fw);
+    ASSERT_TRUE(bifrost_gx_execute_batched_cached(
+                    &gx_cached, frame_words, fw.len, &cache, t_ca, 8, b_ca, 4, &nb_ca) == 0u,
+                "Self-calling DL must terminate cleanly");
+
+    /* 4. CLEAR_ALL flag resets arena & active_count */
+    BifrostDlDefHeader hc = { 0u, BIFROST_DL_DEF_FLAG_CLEAR_ALL, 0u, 0u, 0u, 0u };
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, &hc, sizeof(hc)) == 1,
+                "CLEAR_ALL packet must succeed");
+    ASSERT_TRUE(cache.active_count == 0u && cache.pool_used == 0u,
+                "CLEAR_ALL must empty DL cache arena");
+
+    printf("  [PASS] DL cache (multi-chunk, BUNDLE/CALL_DL parity, recursion guard, CLEAR_ALL)\n");
+    return 0;
+}
+
+static int test_pica16_morton_swizzle(void) {
+    /* 1. Verify 8x8 Morton Z-order mapping + exact RGBA5551 & RGBA4 bit packing on 16x8 */
+    uint8_t src[16 * 8 * 4];
+    memset(src, 0, sizeof(src));
+    /* (0,0) red opaque, (1,0) green opaque, (0,1) blue transparent, (1,1) white half-alpha, (2,0) cyan, (8,0) tile1 */
+    uint8_t p_00[4] = { 255,   0,   0, 255 };
+    uint8_t p_10[4] = {   0, 255,   0, 255 };
+    uint8_t p_01[4] = {   0,   0, 255,   0 };
+    uint8_t p_11[4] = { 255, 255, 255, 128 };
+    uint8_t p_20[4] = {   0, 255, 255, 255 };
+    uint8_t p_80[4] = { 240,  16, 128, 192 };
+    memcpy(src + ((0 * 16 + 0) * 4), p_00, 4);
+    memcpy(src + ((0 * 16 + 1) * 4), p_10, 4);
+    memcpy(src + ((1 * 16 + 0) * 4), p_01, 4);
+    memcpy(src + ((1 * 16 + 1) * 4), p_11, 4);
+    memcpy(src + ((0 * 16 + 2) * 4), p_20, 4);
+    memcpy(src + ((0 * 16 + 8) * 4), p_80, 4);
+
+    uint16_t out5551[16 * 8];
+    uint16_t out4444[16 * 8];
+    ASSERT_TRUE(bifrost_tex_swizzle_pica16(src, 16u, 8u, false, out5551), "RGBA5551 swizzle must succeed");
+    ASSERT_TRUE(bifrost_tex_swizzle_pica16(src, 16u, 8u, true,  out4444), "RGBA4 swizzle must succeed");
+
+    ASSERT_TRUE(out5551[0]  == 0xF801u, "RGBA5551 (0,0) red opaque");
+    ASSERT_TRUE(out5551[1]  == 0x07C1u, "RGBA5551 (1,0) green opaque");
+    ASSERT_TRUE(out5551[2]  == 0x003Eu, "RGBA5551 (0,1) blue transparent");
+    ASSERT_TRUE(out5551[3]  == 0xFFFFu, "RGBA5551 (1,1) white a>=128");
+    ASSERT_TRUE(out5551[4]  == 0x07FFu, "RGBA5551 (2,0) cyan opaque");
+    ASSERT_TRUE(out5551[64] == ((30u << 11) | (2u << 6) | (16u << 1) | 1u), "RGBA5551 tile1 (8,0)");
+
+    ASSERT_TRUE(out4444[0]  == 0xF00Fu, "RGBA4 (0,0) red opaque");
+    ASSERT_TRUE(out4444[2]  == 0x00F0u, "RGBA4 (0,1) blue transparent");
+    ASSERT_TRUE(out4444[3]  == 0xFFF8u, "RGBA4 (1,1) white half-alpha");
+    ASSERT_TRUE(out4444[64] == 0xF18Cu, "RGBA4 tile1 (8,0)");
+
+    /* 2. Reject invalid dims */
+    ASSERT_TRUE(!bifrost_tex_swizzle_pica16(src, 4u, 8u, false, out5551), "Reject width < 8");
+    ASSERT_TRUE(!bifrost_tex_swizzle_pica16(src, 12u, 8u, false, out5551), "Reject non-multiple-of-8 width");
+
+    /* 3. Round-trip decode -> swizzle on Textured Gallery 4bpp & A3I5 textures */
+    static BifrostTexMemory tm;
+    uint8_t delta[4096];
+    size_t dlen = bifrost_build_demo_tex_delta(delta, sizeof(delta));
+    bifrost_tex_mem_init(&tm);
+    ASSERT_TRUE(bifrost_tex_apply_delta(&tm, delta, dlen) > 0, "Gallery delta must apply");
+
+    uint8_t rgba[16 * 16 * 4];
+    uint16_t tiled[16 * 16];
+    uint32_t p_4bpp = bifrost_tex_make_param(0x00000u, 16u, 16u, BIFROST_TEX_FMT_16COLOR, 0u);
+    uint32_t p_a3i5 = bifrost_tex_make_param(0x02000u, 16u, 16u, BIFROST_TEX_FMT_A3I5, 0u);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&tm, p_4bpp, 0u, rgba, sizeof(rgba)), "Decode 4bpp");
+    ASSERT_TRUE(bifrost_tex_swizzle_pica16(rgba, 16u, 16u, false, tiled), "Swizzle 4bpp RGBA5551");
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&tm, p_a3i5, 0x00200u >> 4u, rgba, sizeof(rgba)), "Decode A3I5");
+    ASSERT_TRUE(bifrost_tex_swizzle_pica16(rgba, 16u, 16u, true, tiled), "Swizzle A3I5 RGBA4");
+
+    printf("  [PASS] PICA200 16-bit 8x8 Morton swizzler (RGBA5551, RGBA4, 4bpp & A3I5 round-trip)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
     if (test_vram_15bit_codec() != 0)              return 1;
@@ -615,6 +842,9 @@ int main(void) {
     if (test_end_to_end_demo_pipeline() != 0)      return 1;
     if (test_bundle_and_tex_delta_and_formats() != 0) return 1;
     if (test_lighting_and_polygon_attr() != 0)     return 1;
+    if (test_commercial_gx_features() != 0)        return 1;
+    if (test_dl_cache_and_call_dl() != 0)          return 1;
+    if (test_pica16_morton_swizzle() != 0)         return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");
     return 0;
 }

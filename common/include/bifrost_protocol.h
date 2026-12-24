@@ -48,6 +48,7 @@ typedef enum {
     BIFROST_PKT_OAM_HUD    = 0x03, /* Phase 2 (Reserved): Top-Screen 2D OAM/BG HUD */
     BIFROST_PKT_DISPCAP    = 0x04, /* Phase 2 (Reserved): DISPCAPCNT render-to-tex */
     BIFROST_PKT_BUNDLE     = 0x05, /* Phase 3a: Framed container of sub-packets    */
+    BIFROST_PKT_DL_DEF     = 0x06, /* Phase 4b: Define/upload cached display list  */
     BIFROST_PKT_DIAG_PING  = 0x7F  /* LGYFB1 link self-test payload                */
 } BifrostPacketType;
 

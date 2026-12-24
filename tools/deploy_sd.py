@@ -58,6 +58,7 @@ from twlbg_tool import (  # noqa: E402
     is_embedded_plugin_base,
     is_inline_dbg_rtcom,
     is_inner_embedded_rtcom,
+    is_stage4_renderer_embedded,
     parse_ncch_and_exheader,
     repack_cxi_bytes,
 )
@@ -529,17 +530,19 @@ def check_twlbg(twlbg_path: Path) -> None:
         rt_off = decomp.find(RTCOM_SIGNATURE)
         if rt_off != -1:
             rt_va = meta["text"][0] + rt_off
+            s4_len = is_stage4_renderer_embedded(decomp, text_va=meta["text"][0])
+            s4_note = f", Stage 4 renderer {s4_len:,} B @ 0x0012F000" if s4_len else ""
             if is_inner_embedded_rtcom(decomp, rt_off):
                 print(
                     f"\n[+] TwlBg check: {twlbg_path} OK "
                     f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
-                    f"[Bifrost embedded inner 0x{INNER_CAVE_THUMB_ENTRY:08X} ready])"
+                    f"[Bifrost embedded inner 0x{INNER_CAVE_THUMB_ENTRY:08X} ready]{s4_note})"
                 )
             elif is_inline_dbg_rtcom(decomp, rt_off):
                 print(
                     f"\n[+] TwlBg check: {twlbg_path} OK "
                     f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
-                    f"[Bifrost inline RTCom debugger ready])"
+                    f"[Bifrost inline RTCom debugger ready]{s4_note})"
                 )
             else:
                 pbase = inspect_rtcom_plugin_base(decomp, rt_off, text_va=meta["text"][0])
@@ -548,7 +551,7 @@ def check_twlbg(twlbg_path: Path) -> None:
                     print(
                         f"\n[+] TwlBg check: {twlbg_path} OK "
                         f"(decompressed 0x{len(decomp):X} B, RTCom @ 0x{rt_va:08X}, "
-                        f"Embedded plugin @ 0x{pbase:08X} {mode})"
+                        f"Embedded plugin @ 0x{pbase:08X} {mode}{s4_note})"
                     )
                 elif pbase == BIFROST_RTCOM_PLUGIN_BASE:
                     print(
@@ -597,6 +600,18 @@ def main() -> int:
         action="store_true",
         help="Do not safely eject the SD card after deployment.",
     )
+    parser.add_argument(
+        "--no-mkds",
+        action="store_true",
+        help="Skip copying dumps/mkds_bifrost.nds even if present.",
+    )
+    parser.add_argument(
+        "--extra-nds",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional .nds ROM path to copy to <SD>/roms/nds/ (repeatable).",
+    )
 
     twl_group = parser.add_mutually_exclusive_group()
     twl_group.add_argument(
@@ -638,6 +653,14 @@ def main() -> int:
         REPO_ROOT / "ctr_harness" / "ctr_harness.3dsx",
         sd_root / "3ds" / "ctr_harness.3dsx",
     )
+
+    mkds_rom = REPO_ROOT / "dumps" / "mkds_bifrost.nds"
+    if not args.no_mkds and mkds_rom.is_file():
+        copy_verified(mkds_rom, sd_root / "roms" / "nds" / "mkds_bifrost.nds")
+
+    for extra_path in args.extra_nds:
+        extra_resolved = extra_path.resolve()
+        copy_verified(extra_resolved, sd_root / "roms" / "nds" / extra_resolved.name)
 
     # Optionally install TwlBg.cxi (backing up any different existing file)
     twlbg_src: Optional[Path] = None

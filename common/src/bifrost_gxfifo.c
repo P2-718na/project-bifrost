@@ -101,6 +101,7 @@ void bifrost_gx_init(BifrostGxState *st) {
         mtx3_set_identity(&st->vec_stack[i]);
     }
     mtx_set_identity(&st->tex_curr);
+    mtx_set_identity(&st->tex_store);
     st->cur_r = 1.0f;
     st->cur_g = 1.0f;
     st->cur_b = 1.0f;
@@ -154,6 +155,10 @@ size_t bifrost_gx_cmd_param_words(uint8_t cmd) {
         case GX_CMD_END_VTXS:       return 0;
         case GX_CMD_SWAP_BUFFERS:   return 1;
         case GX_CMD_VIEWPORT:       return 1;
+        case GX_CMD_BOX_TEST:       return 3;
+        case GX_CMD_POS_TEST:       return 2;
+        case GX_CMD_VEC_TEST:       return 1;
+        case GX_CMD_BIFROST_CALL_DL: return 1;
         default:                    return 0;
     }
 }
@@ -162,6 +167,8 @@ typedef struct {
     BifrostDrawBatch *batches;
     size_t            max_batches;
     size_t            count;
+    uint32_t          proj_gen;
+    uint32_t          last_batch_proj_gen;
 } BatchSink;
 
 static void emit_tri(
@@ -190,6 +197,7 @@ static void emit_tri(
             if (prev->teximage_param == st->teximage_param &&
                 prev->pltt_base      == st->pltt_base &&
                 prev->polygon_attr   == st->polygon_attr &&
+                sink->last_batch_proj_gen == sink->proj_gen &&
                 (prev->first_vert + prev->vert_count) == (uint32_t)start) {
                 prev->vert_count += 3u;
                 return;
@@ -202,6 +210,8 @@ static void emit_tri(
             nb->teximage_param = st->teximage_param;
             nb->pltt_base      = st->pltt_base;
             nb->polygon_attr   = st->polygon_attr;
+            nb->proj           = st->proj_curr;
+            sink->last_batch_proj_gen = sink->proj_gen;
         }
     }
 }
@@ -337,7 +347,9 @@ static void execute_single_cmd(
         case GX_CMD_MTX_PUSH:
             if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
                 st->proj_store = st->proj_curr;
-            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_TEXTURE) {
+                st->tex_store = st->tex_curr;
+            } else {
                 if (st->pos_sp < BIFROST_MV_STACK_DEPTH) {
                     st->pos_stack[st->pos_sp] = st->pos_curr;
                     st->vec_stack[st->pos_sp] = st->vec_curr;
@@ -349,7 +361,10 @@ static void execute_single_cmd(
         case GX_CMD_MTX_POP: {
             if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
                 st->proj_curr = st->proj_store;
-            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+                if (sink) sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_TEXTURE) {
+                st->tex_curr = st->tex_store;
+            } else {
                 /* 6-bit signed pop offset on DS hardware */
                 int32_t pop_n = (int32_t)(p[0] & 0x3Fu);
                 if (pop_n & 0x20) pop_n -= 0x40;
@@ -366,7 +381,9 @@ static void execute_single_cmd(
         case GX_CMD_MTX_STORE:
             if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
                 st->proj_store = st->proj_curr;
-            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_TEXTURE) {
+                st->tex_store = st->tex_curr;
+            } else {
                 uint32_t idx = p[0] & 0x1Fu;
                 st->pos_stack[idx] = st->pos_curr;
                 st->vec_stack[idx] = st->vec_curr;
@@ -376,7 +393,10 @@ static void execute_single_cmd(
         case GX_CMD_MTX_RESTORE:
             if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION) {
                 st->proj_curr = st->proj_store;
-            } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
+                if (sink) sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_TEXTURE) {
+                st->tex_curr = st->tex_store;
+            } else {
                 uint32_t idx = p[0] & 0x1Fu;
                 st->pos_curr = st->pos_stack[idx];
                 st->vec_curr = st->vec_stack[idx];
@@ -385,7 +405,9 @@ static void execute_single_cmd(
 
         case GX_CMD_MTX_IDENTITY:
             mtx_set_identity(active_mtx(st));
-            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
                 mtx3_set_identity(&st->vec_curr);
             }
             break;
@@ -395,7 +417,9 @@ static void execute_single_cmd(
             for (int i = 0; i < 16; i++) {
                 dst->m[i] = BIFROST_FX32_TO_FLOAT((int32_t)p[i]);
             }
-            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
                 mtx3_from_4x4(&st->vec_curr, dst);
             }
             break;
@@ -409,7 +433,9 @@ static void execute_single_cmd(
                 dst->m[r * 4 + 1] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 1]);
                 dst->m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
             }
-            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
                 mtx3_from_4x4(&st->vec_curr, dst);
             }
             break;
@@ -421,7 +447,9 @@ static void execute_single_cmd(
                 loc.m[i] = BIFROST_FX32_TO_FLOAT((int32_t)p[i]);
             }
             mtx_pre_multiply(active_mtx(st), &loc);
-            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
                 BifrostMtx3x3 loc3;
                 mtx3_from_4x4(&loc3, &loc);
                 mtx3_pre_multiply(&st->vec_curr, &loc3);
@@ -438,7 +466,9 @@ static void execute_single_cmd(
                 loc.m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
             }
             mtx_pre_multiply(active_mtx(st), &loc);
-            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
                 BifrostMtx3x3 loc3;
                 mtx3_from_4x4(&loc3, &loc);
                 mtx3_pre_multiply(&st->vec_curr, &loc3);
@@ -455,7 +485,9 @@ static void execute_single_cmd(
                 loc.m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
             }
             mtx_pre_multiply(active_mtx(st), &loc);
-            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            } else if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
                 BifrostMtx3x3 loc3;
                 mtx3_from_4x4(&loc3, &loc);
                 mtx3_pre_multiply(&st->vec_curr, &loc3);
@@ -470,6 +502,9 @@ static void execute_single_cmd(
             loc.m[5]  = BIFROST_FX32_TO_FLOAT((int32_t)p[1]);
             loc.m[10] = BIFROST_FX32_TO_FLOAT((int32_t)p[2]);
             mtx_pre_multiply(active_mtx(st), &loc);
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            }
             break;
         }
 
@@ -480,6 +515,9 @@ static void execute_single_cmd(
             loc.m[13] = BIFROST_FX32_TO_FLOAT((int32_t)p[1]);
             loc.m[14] = BIFROST_FX32_TO_FLOAT((int32_t)p[2]);
             mtx_pre_multiply(active_mtx(st), &loc);
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_PROJECTION && sink) {
+                sink->proj_gen++;
+            }
             break;
         }
 
@@ -692,15 +730,69 @@ static void execute_single_cmd(
             st->viewport = p[0];
             break;
 
+        case GX_CMD_BOX_TEST:
+        case GX_CMD_POS_TEST:
+        case GX_CMD_VEC_TEST:
+            break;
+
         default:
             break;
     }
 }
 
-size_t bifrost_gx_execute_batched(
+static void execute_stream_internal(
     BifrostGxState *st,
     const uint32_t *words,
     size_t word_count,
+    const BifrostDlCache *dl_cache,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts,
+    size_t *out_count,
+    BatchSink *sink,
+    int depth
+) {
+    size_t idx = 0;
+
+    while (idx < word_count) {
+        uint32_t pack = words[idx++];
+        for (int slot = 0; slot < 4; slot++) {
+            uint8_t cmd = (uint8_t)((pack >> (slot * 8)) & 0xFFu);
+            if (cmd == GX_CMD_NOP) {
+                continue;
+            }
+            size_t nparams = bifrost_gx_cmd_param_words(cmd);
+            if (idx + nparams > word_count) {
+                return; /* Truncated stream guard */
+            }
+            if (cmd == GX_CMD_BIFROST_CALL_DL) {
+                if (dl_cache != NULL && depth < 2) {
+                    uint32_t dl_id = words[idx] & 0xFFFFu;
+                    if (dl_id < BIFROST_DL_MAX_SLOTS) {
+                        const BifrostDlSlot *ds = &dl_cache->slots[dl_id];
+                        if (ds->ready && ds->total_bytes >= 4u &&
+                            ds->offset + ds->total_bytes <= BIFROST_DL_POOL_BYTES) {
+                            const uint32_t *dl_words = (const uint32_t *)(dl_cache->pool + ds->offset);
+                            execute_stream_internal(
+                                st, dl_words, (size_t)(ds->total_bytes >> 2u),
+                                dl_cache, out_tris, max_tris_verts,
+                                out_count, sink, depth + 1
+                            );
+                        }
+                    }
+                }
+            } else {
+                execute_single_cmd(st, cmd, &words[idx], out_tris, max_tris_verts, out_count, sink);
+            }
+            idx += nparams;
+        }
+    }
+}
+
+size_t bifrost_gx_execute_batched_cached(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    const BifrostDlCache *dl_cache,
     BifrostTriVertex *out_tris,
     size_t max_tris_verts,
     BifrostDrawBatch *out_batches,
@@ -715,34 +807,35 @@ size_t bifrost_gx_execute_batched(
     }
 
     BatchSink sink;
-    sink.batches     = out_batches;
-    sink.max_batches = max_batches;
-    sink.count       = 0u;
+    sink.batches             = out_batches;
+    sink.max_batches         = max_batches;
+    sink.count               = 0u;
+    sink.proj_gen            = 0u;
+    sink.last_batch_proj_gen = 0u;
 
     size_t out_count = 0;
-    size_t idx = 0;
-
-    while (idx < word_count) {
-        uint32_t pack = words[idx++];
-        for (int slot = 0; slot < 4; slot++) {
-            uint8_t cmd = (uint8_t)((pack >> (slot * 8)) & 0xFFu);
-            if (cmd == GX_CMD_NOP) {
-                continue;
-            }
-            size_t nparams = bifrost_gx_cmd_param_words(cmd);
-            if (idx + nparams > word_count) {
-                if (out_batch_count) *out_batch_count = sink.count;
-                return out_count; /* Truncated stream guard */
-            }
-            execute_single_cmd(st, cmd, &words[idx], out_tris, max_tris_verts, &out_count, &sink);
-            idx += nparams;
-        }
-    }
+    execute_stream_internal(st, words, word_count, dl_cache, out_tris, max_tris_verts, &out_count, &sink, 0);
 
     if (out_batch_count) {
         *out_batch_count = sink.count;
     }
     return out_count;
+}
+
+size_t bifrost_gx_execute_batched(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts,
+    BifrostDrawBatch *out_batches,
+    size_t max_batches,
+    size_t *out_batch_count
+) {
+    return bifrost_gx_execute_batched_cached(
+        st, words, word_count, NULL,
+        out_tris, max_tris_verts, out_batches, max_batches, out_batch_count
+    );
 }
 
 size_t bifrost_gx_execute(
@@ -755,14 +848,15 @@ size_t bifrost_gx_execute(
     return bifrost_gx_execute_batched(st, words, word_count, out_tris, max_tris_verts, NULL, 0u, NULL);
 }
 
-void bifrost_gx_get_pica_projection(
-    const BifrostGxState *st,
+void bifrost_gx_build_pica_projection(
+    const BifrostMtx4x4 *proj,
     BifrostAspectMode aspect,
     float out_rows[4][4]
 ) {
-    const float *p = st->proj_curr.m;
+    const float *p = proj->m;
     float x_scale = 1.0f;
-    if (aspect == BIFROST_ASPECT_WIDESCREEN_400x240) {
+    bool is_ortho = (p[11] == 0.0f && p[15] != 0.0f);
+    if (aspect == BIFROST_ASPECT_WIDESCREEN_400x240 && !is_ortho) {
         /* Widen 4:3 horizontal FOV to 5:3 (400/240) without horizontal stretching */
         x_scale = (4.0f / 3.0f) / (400.0f / 240.0f); /* 0.8f */
     }
@@ -777,6 +871,14 @@ void bifrost_gx_get_pica_projection(
         out_rows[r][2] = p[2 * 4 + r] * ((r == 0) ? x_scale : 1.0f);
         out_rows[r][3] = p[3 * 4 + r] * ((r == 0) ? x_scale : 1.0f);
     }
+}
+
+void bifrost_gx_get_pica_projection(
+    const BifrostGxState *st,
+    BifrostAspectMode aspect,
+    float out_rows[4][4]
+) {
+    bifrost_gx_build_pica_projection(&st->proj_curr, aspect, out_rows);
 }
 
 /* =========================================================================

@@ -223,18 +223,20 @@ void bifrost_gl_render_3d(
 
     if (gx && tris && nverts >= 3u) {
         float proj_rows[4][4];
-        bifrost_gx_get_pica_projection(gx, aspect, proj_rows);
-
-        /* Convert row-major dp4 matrix -> OpenGL column-major matrix */
         GLfloat gl_proj[16];
-        for (int row = 0; row < 4; row++) {
-            for (int col = 0; col < 4; col++) {
-                gl_proj[col * 4 + row] = proj_rows[row][col];
-            }
-        }
+        BifrostMtx4x4 active_proj;
+        bool has_active_proj = false;
 
         glMatrixMode(GL_PROJECTION);
-        glLoadMatrixf(gl_proj);
+        if (!batches || nbatches == 0u) {
+            bifrost_gx_build_pica_projection(&gx->proj_curr, aspect, proj_rows);
+            for (int row = 0; row < 4; row++) {
+                for (int col = 0; col < 4; col++) {
+                    gl_proj[col * 4 + row] = proj_rows[row][col];
+                }
+            }
+            glLoadMatrixf(gl_proj);
+        }
 
         /* Vertices emitted by bifrost_gx_execute() are already in View Space */
         glMatrixMode(GL_MODELVIEW);
@@ -261,6 +263,20 @@ void bifrost_gl_render_3d(
                 const BifrostDrawBatch *batch = &batches[b];
                 if (batch->vert_count < 3u) {
                     continue;
+                }
+
+                if (!has_active_proj || memcmp(&active_proj, &batch->proj, sizeof(active_proj)) != 0) {
+                    active_proj = batch->proj;
+                    has_active_proj = true;
+                    bifrost_gx_build_pica_projection(&batch->proj, aspect, proj_rows);
+                    for (int row = 0; row < 4; row++) {
+                        for (int col = 0; col < 4; col++) {
+                            gl_proj[col * 4 + row] = proj_rows[row][col];
+                        }
+                    }
+                    glMatrixMode(GL_PROJECTION);
+                    glLoadMatrixf(gl_proj);
+                    glMatrixMode(GL_MODELVIEW);
                 }
 
                 uint32_t attr = batch->polygon_attr;
@@ -444,6 +460,8 @@ void bifrost_gl_present(
     if (!r) return;
 
     if (dump_ppm_path != NULL) {
+        glReadBuffer(GL_BACK);
+        glFinish();
         glReadPixels(
             0, 0, BIFROST_PC_WIDTH, BIFROST_PC_HEIGHT,
             GL_RGB, GL_UNSIGNED_BYTE, r->capture_rgb

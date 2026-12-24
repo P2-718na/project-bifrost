@@ -44,8 +44,13 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x00202044u, /* 6: Stage 4a top_fb_va         */
     0x00202048u, /* 7: Stage 4a top_stride        */
     0x0020204Cu, /* 8: Stage 4a top_format        */
-    0x00202050u, /* 9: Stage 4a bfr1_status       */
-    0x00202054u  /* 10: Stage 4a bfr1_frame_id    */
+    0x00202050u, /* 9: Stage 4 bfr1_status        */
+    0x00202054u, /* 10: Stage 4 bfr1_frame_id     */
+    0x0020205Cu, /* 11: Stage 4 bfr1_crc_ok_cnt   */
+    0x00202070u, /* 12: Stage 4 tri_count         */
+    0x00202078u, /* 13: Stage 4c psc_spins        */
+    0x0020207Cu, /* 14: Stage 4c p3d_spins        */
+    0x00202080u  /* 15: Stage 4c ppf_spins        */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {
@@ -266,25 +271,27 @@ int main(void) {
                 uint8_t rep = 0;
                 bool ok = rtcom_exec_rpc1(rpc, &rep);
                 pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(BIFROST_IPC_EVT_HOOK, ok ? 1 : 0, enable, ok ? rep : s_last_rtc_user));
-            } else if (op == BIFROST_IPC_PEEK32) {
+            } else if (op == BIFROST_IPC_PEEK32 || op == BIFROST_IPC_TELEM_POLL) {
                 uint8_t idx = (uint8_t)(cmd & 0xFFu);
                 if (idx >= BIFROST_PEEK_PRESET_COUNT) {
                     idx = 0u;
                 }
+                uint8_t evt_lo = (op == BIFROST_IPC_TELEM_POLL) ? BIFROST_IPC_EVT_TELEM_LO : BIFROST_IPC_EVT_PEEK_LO;
+                uint8_t evt_hi = (op == BIFROST_IPC_TELEM_POLL) ? BIFROST_IPC_EVT_TELEM_HI : BIFROST_IPC_EVT_PEEK_HI;
                 uint32_t val = 0;
                 bool ok = rtcom_peek32(k_peek_addrs[idx] & ~3u, &val);
                 if (ok) {
                     pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
-                        BIFROST_IPC_EVT_PEEK_LO, 1u,
+                        evt_lo, 1u,
                         (uint8_t)((val >> 8) & 0xFFu),
                         (uint8_t)(val & 0xFFu)));
                     pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
-                        BIFROST_IPC_EVT_PEEK_HI, 1u,
+                        evt_hi, 1u,
                         (uint8_t)((val >> 24) & 0xFFu),
                         (uint8_t)((val >> 16) & 0xFFu)));
                 } else {
                     pxiSend(PxiChannel_User0, BIFROST_PACK_IPC_REPLY(
-                        BIFROST_IPC_EVT_PEEK_HI, 0u, idx, s_last_rtc_user));
+                        evt_hi, 0u, idx, s_last_rtc_user));
                 }
             }
         }

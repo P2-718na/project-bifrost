@@ -211,7 +211,7 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
 * **Active `LGYFB1` Double-Buffer & RW AXI WRAM Layout** (zeroed at boot by `0x00300142`):
   * **`*(uint32_t *)0x0012A5FC`**: active completed Top-Screen `LGYFB1` buffer VA (fallback `0x1F3A8180`).
   * `0x00202000..0x0020203F`: `RTCom` + `PEEK32` debugger state (`0x00100620`).
-  * `0x00202040..0x00202074`: Stage 4 telemetry (`swap_frames`, `top_fb_va`, `top_stride`, `top_format`, `bfr1_status`, `bfr1_frame_id`, `bfr1_flags_len`, `bfr1_crc_ok_cnt`, `bfr1_hold`, `last_frame_id`, `last_flags`, `last_lgy_va`, `tri_count`, `last_payload_len`).
+  * `0x00202040..0x00202080`: Stage 4 telemetry (`swap_frames`, `top_fb_va`, `top_stride`, `top_format`, `bfr1_status`, `bfr1_frame_id`, `bfr1_flags_len`, `bfr1_crc_ok_cnt`, `bfr1_hold`, `last_frame_id`, `last_flags`, `last_lgy_va`, `tri_count`, `last_payload_len`, `psc_spins` `0x00202078`, `p3d_spins` `0x0020207C`, `ppf_spins` `0x00202080`).
   * `0x00203000`: last valid `GXFIFO` payload (4 KB); `0x00204000`: `BifrostGxState`; `0x00206000`: `out_tris[512]` (18 KB); `0x0020C000`: `uint16_t zbuf[400 * 240]` (192 KB); `0x0023B000`: temp decode buffer (4 KB).
 * **Hardware Status & Open Polish Items**:
   * **Stage 4a (Takeover)**: Working — crisp native 400×240 / 320×240 takeover, VBlank-timed `VRAM_A` encoding (`DC_FlushRange` 4 KB) + 6-frame hold hysteresis + seamless `[B]` fallback.
@@ -243,4 +243,10 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Vertical ARM11 L1 D-cache dark slits are **100% eliminated** via hardware `DisplayTransfer`.
   * Shapes, Gouraud shading, Z-sorting, and 4:3 pillarbox aspect ratio all **display properly** on real New 3DS hardware.
   * Open polish items deferred to telemetry dashboard diagnosis: returning `LGYFB1` data-page flicker and framerate optimization.
+* **NDS Telemetry HUD, Scene Switcher & ROM Icon**:
+  * `BifrostStage4Telemetry` extended with per-stage GPU wait spin counters (`psc_spins` `0x00202078`, `p3d_spins` `0x0020207C`, `ppf_spins` `0x00202080`).
+  * `nds/include_ipc.h` adds presets `11..15` (`crc_ok_cnt`, `tri_count`, `psc_spins`, `p3d_spins`, `ppf_spins`) and background `BIFROST_IPC_TELEM_POLL` (`0x00060000`, reply events `8`/`9`) so auto-polling never clobbers manual `[SELECT]` `PEEK32`.
+  * Bottom-Screen dashboard shows live `A11 FPS`, `CRC %`, `tri_count`, signed `bfr1_status`, `PSC`/`P3D`/`PPF` spins, and `swap_frames`.
+  * `[LEFT/RIGHT]` cycles 3 test scenes in `common/src/bifrost_demo_scene.c` (`Cube+Pyramid`, `3x3 Stress Grid`, `Aspect Framing`), all verified `<= 1024` GXFIFO words in `tests/test_runner.c`.
+  * `tools/gen_nds_icon.py` extracts frame 0 of `docs/assets/bifrost.gif` into a 630-byte 32×32 4bpp transparent BMP (`nds/icon.bmp`) embedded by `ndstool`.
 

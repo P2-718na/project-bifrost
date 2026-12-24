@@ -45,15 +45,16 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 
 ---
 
-## Immediate Next Steps — Telemetry Tooling & Stage 4c Diagnostics
+## Immediate Next Steps — Stage 4c Diagnostics & Phase 3 Prep
 
-1. **Build Live Debug & Iteration Tools in the NDS ROM**:
-   - Auto-polled Bottom-Screen ARM11 telemetry dashboard (`A11 FPS`, `CRC %`, `tri_count`, `bfr1_status`, and per-stage `psc`/`p3d`/`ppf` GPU wait spin counts).
-   - Interactive D-Pad test scene switcher (`[LEFT/RIGHT]`) and custom ROM banner icon from `docs/assets/bifrost.gif`.
-2. **Diagnose & Fix Remaining Stage 4c Polish Items (Using Live Telemetry)**:
+- [x] **Live Debug & Iteration Tools in NDS ROM**:
+  - Auto-polled Bottom-Screen ARM11 telemetry dashboard (`A11 FPS`, `CRC %`, `tri_count`, `bfr1_status`, `swap_frames`, and per-stage `PSC`/`P3D`/`PPF` GPU wait spin counts at `0x00202078..0x00202080`).
+  - Interactive D-Pad test scene switcher (`[LEFT/RIGHT]`): `Cube+Pyramid`, `3x3 Stress Grid`, and `Aspect Framing` (4:3 vs 15:9 corner markers).
+  - Custom 32×32 4bpp transparent NDS banner icon (`nds/icon.bmp`) generated from frame 0 of `docs/assets/bifrost.gif` via `tools/gen_nds_icon.py`.
+1. **Diagnose & Fix Remaining Stage 4c Polish Items (Using Live Telemetry)**:
    - Identify & eliminate the returning `LGYFB1` data-page flicker (check `CRC %` and `bfr1_status` live).
-   - Measure & optimize framerate (check `psc`/`p3d`/`ppf` spin counts live) to hit locked 60 FPS before Phase 3.
-3. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
+   - Measure & optimize framerate (check `PSC`/`P3D`/`PPF` spin counts live) to hit locked 60 FPS before Phase 3.
+2. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
    - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS (deferred until after MKDS bring-up).
 
 ---

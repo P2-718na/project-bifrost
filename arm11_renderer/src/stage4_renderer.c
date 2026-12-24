@@ -156,6 +156,9 @@ typedef struct {
     volatile uint32_t last_lgy_va;      /* 0x0020206C */
     volatile uint32_t tri_count;        /* 0x00202070 */
     volatile uint32_t last_payload_len; /* 0x00202074 */
+    volatile uint32_t psc_spins;        /* 0x00202078 */
+    volatile uint32_t p3d_spins;        /* 0x0020207C */
+    volatile uint32_t ppf_spins;        /* 0x00202080 */
 } BifrostStage4Telemetry;
 
 #define TELEM ((BifrostStage4Telemetry *)0x00202040u)
@@ -304,10 +307,11 @@ static void load_pica_tilted_projection(uint32_t out_u32[4][4], const float gl_r
     }
 }
 
-static inline void wait_gx_bit_clear(uint32_t bit_mask) {
+static inline uint32_t wait_gx_bit_clear(uint32_t bit_mask) {
     uint32_t guard = HW_WAIT_TIMEOUT;
     while ((TWLBG_GX_BUSY_MASK & bit_mask) != 0u && --guard > 0u) {
     }
+    return HW_WAIT_TIMEOUT - guard;
 }
 
 static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
@@ -346,15 +350,16 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
         PICA_COLOR_VA, PICA_COLOR_VA + 0x5DC00u, clear_rgba, 0x0201u,
         PICA_DEPTH_VA, PICA_DEPTH_VA + 0x5DC00u, 0x00000000u, 0x0201u
     );
-    wait_gx_bit_clear(GX_BUSY_PSC);
+    uint32_t psc_spins = wait_gx_bit_clear(GX_BUSY_PSC);
     if (pillarbox) {
         /* Fill tile-row-aligned 320x240 inner viewport (y = 40..359) with navy */
         ((twlbg_gx_memfill_fn_t)TWLBG_GX_MEMFILL_THUMB)(
             PICA_COLOR_VA + 0x9600u, PICA_COLOR_VA + 0x54600u, 0x0C1224FFu, 0x0201u,
             0u, 0u, 0u, 0u
         );
-        wait_gx_bit_clear(GX_BUSY_PSC);
+        psc_spins += wait_gx_bit_clear(GX_BUSY_PSC);
     }
+    TELEM->psc_spins = psc_spins;
 
     /* 3. Build PICA200 command list */
     float gl_proj[4][4];
@@ -504,7 +509,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
     ((twlbg_gx_cmdlist_fn_t)TWLBG_GX_CMDLIST_THUMB)(
         PICA_CMD_VA, clen * sizeof(uint32_t), 1u, 0u
     );
-    wait_gx_bit_clear(GX_BUSY_P3D);
+    TELEM->p3d_spins = wait_gx_bit_clear(GX_BUSY_P3D);
 
     /* 4. Hardware DisplayTransfer from tiled RGBA8 renderbuffer -> linear Top LCD back buffer */
     uint32_t dt_flags = ((format & 7u) << 12u); /* IN=RGBA8(0), OUT=format, untiled, no flip */
@@ -513,7 +518,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
         left_fb, PICA_FB_W, PICA_FB_H,
         dt_flags
     );
-    wait_gx_bit_clear(GX_BUSY_PPF);
+    TELEM->ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF);
 }
 
 __attribute__((section(".text.entry")))

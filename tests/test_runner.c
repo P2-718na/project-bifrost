@@ -177,8 +177,20 @@ static int test_end_to_end_demo_pipeline(void) {
     ASSERT_TRUE(nverts == 48u, "Demo scene must decode to 48 triangle vertices (16 triangles)");
     ASSERT_TRUE(gx.frame_swapped, "Demo scene must commit frame via SWAP_BUFFERS");
 
-    printf("  [PASS] End-to-end Demo Scene -> 15-bit VRAM_A (%u B) -> GXFIFO -> 48 PICA200 vertices\n",
-           (unsigned)hdr.payload_len);
+    /* Verify all demo scenes fit inside 1024 GXFIFO words (4096 B VRAM_A payload) */
+    for (int s = 0; s < (int)BIFROST_SCENE_COUNT; s++) {
+        BifrostDemoSceneId id = (BifrostDemoSceneId)s;
+        size_t slen = bifrost_build_demo_scene(tx_words, 1024, id, 22.5f);
+        ASSERT_TRUE(slen > 20u && slen <= 1024u, "Scene GXFIFO stream must fit in 1024 words");
+        ASSERT_TRUE(bifrost_demo_scene_name(id) != NULL, "Scene name must be non-null");
+        bifrost_gx_init(&gx);
+        size_t snverts = bifrost_gx_execute(&gx, tx_words, slen, tris, 256);
+        ASSERT_TRUE(snverts >= 3u && (snverts % 3u) == 0u, "Scene must emit complete triangles");
+        ASSERT_TRUE(gx.frame_swapped, "Scene must end with SWAP_BUFFERS");
+    }
+
+    printf("  [PASS] End-to-end Demo Scene -> 15-bit VRAM_A (%u B) -> GXFIFO -> 48 PICA200 vertices (+ %d scenes OK)\n",
+           (unsigned)hdr.payload_len, (int)BIFROST_SCENE_COUNT);
     return 0;
 }
 

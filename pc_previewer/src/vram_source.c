@@ -292,7 +292,8 @@ bool bifrost_src_get_frame(
 
         memset(out_vram, 0, BIFROST_VRAM_BYTE_SIZE);
         BifrostStatus st;
-        if (scene_id == BIFROST_SCENE_TEXTURED_GALLERY) {
+        if (scene_id == BIFROST_SCENE_TEXTURED_GALLERY ||
+            scene_id == BIFROST_SCENE_LIT_SHOWCASE) {
             size_t delta_len = bifrost_build_demo_tex_delta(
                 src->tex_delta_buf, sizeof(src->tex_delta_buf)
             );

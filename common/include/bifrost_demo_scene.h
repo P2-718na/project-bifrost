@@ -12,7 +12,8 @@ typedef enum {
     BIFROST_SCENE_STRESS_GRID      = 1,
     BIFROST_SCENE_ASPECT_FRAMING   = 2,
     BIFROST_SCENE_TEXTURED_GALLERY = 3,
-    BIFROST_SCENE_COUNT            = 4
+    BIFROST_SCENE_LIT_SHOWCASE     = 4,
+    BIFROST_SCENE_COUNT            = 5
 } BifrostDemoSceneId;
 
 /* Returns a short UI label (<= 16 chars) for the given demo scene ID. */

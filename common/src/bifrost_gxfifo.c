@@ -14,6 +14,53 @@ static void mtx_set_identity(BifrostMtx4x4 *mtx) {
     mtx->m[15] = 1.0f;
 }
 
+static void mtx3_set_identity(BifrostMtx3x3 *mtx) {
+    memset(mtx->m, 0, sizeof(mtx->m));
+    mtx->m[0] = 1.0f;
+    mtx->m[4] = 1.0f;
+    mtx->m[8] = 1.0f;
+}
+
+static void mtx3_from_4x4(BifrostMtx3x3 *dst, const BifrostMtx4x4 *src) {
+    for (int r = 0; r < 3; r++) {
+        dst->m[r * 3 + 0] = src->m[r * 4 + 0];
+        dst->m[r * 3 + 1] = src->m[r * 4 + 1];
+        dst->m[r * 3 + 2] = src->m[r * 4 + 2];
+    }
+}
+
+static void mtx3_pre_multiply(BifrostMtx3x3 *curr, const BifrostMtx3x3 *local) {
+    BifrostMtx3x3 res;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            res.m[r * 3 + c] =
+                local->m[r * 3 + 0] * curr->m[0 * 3 + c] +
+                local->m[r * 3 + 1] * curr->m[1 * 3 + c] +
+                local->m[r * 3 + 2] * curr->m[2 * 3 + c];
+        }
+    }
+    *curr = res;
+}
+
+static inline float clamp01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static inline void unpack_bgr555(uint32_t c, float out[3]) {
+    out[0] = (float)(c & 0x1Fu) * (1.0f / 31.0f);
+    out[1] = (float)((c >> 5u) & 0x1Fu) * (1.0f / 31.0f);
+    out[2] = (float)((c >> 10u) & 0x1Fu) * (1.0f / 31.0f);
+}
+
+static inline void latch_polygon_attr(BifrostGxState *st, uint32_t attr) {
+    st->polygon_attr = attr;
+    uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
+    /* Alpha 0 is wireframe mode with opaque lines on DS hardware */
+    st->cur_a = (alpha5 == 0u) ? 1.0f : ((float)alpha5 * (1.0f / 31.0f));
+}
+
 /*
  * DS hardware matrix multiplication:
  * In DS row-vector convention (v' = v * Current), pushing a local transform L
@@ -48,15 +95,19 @@ void bifrost_gx_init(BifrostGxState *st) {
     mtx_set_identity(&st->proj_curr);
     mtx_set_identity(&st->proj_store);
     mtx_set_identity(&st->pos_curr);
+    mtx3_set_identity(&st->vec_curr);
     for (uint32_t i = 0; i < BIFROST_MV_STACK_DEPTH; i++) {
         mtx_set_identity(&st->pos_stack[i]);
+        mtx3_set_identity(&st->vec_stack[i]);
     }
     mtx_set_identity(&st->tex_curr);
     st->cur_r = 1.0f;
     st->cur_g = 1.0f;
     st->cur_b = 1.0f;
     st->cur_a = 1.0f;
-    st->polygon_attr = (31u << 16); /* Opaque alpha 31 */
+    uint32_t def_attr = (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK;
+    st->polygon_attr = def_attr;
+    st->pending_polygon_attr = def_attr;
 }
 
 void bifrost_gx_reset_frame(BifrostGxState *st) {
@@ -183,8 +234,12 @@ static void submit_current_vertex(
         float v_tx = st->cur_v;
         if (coord_mode == 1u) {
             const float *tm = st->tex_curr.m;
-            u_tx = st->cur_u * tm[0] + st->cur_v * tm[4] + tm[8]  + tm[12];
-            v_tx = st->cur_u * tm[1] + st->cur_v * tm[5] + tm[9]  + tm[13];
+            u_tx = st->raw_u * tm[0] + st->raw_v * tm[4] + tm[8]  + tm[12];
+            v_tx = st->raw_u * tm[1] + st->raw_v * tm[5] + tm[9]  + tm[13];
+        } else if (coord_mode == 3u) {
+            const float *tm = st->tex_curr.m;
+            u_tx = st->raw_u + (lx * tm[0] + ly * tm[4] + lz * tm[8]) * (1.0f / 16.0f);
+            v_tx = st->raw_v + (lx * tm[1] + ly * tm[5] + lz * tm[9]) * (1.0f / 16.0f);
         }
         u_out = u_tx / (float)tex_w;
         v_out = v_tx / (float)tex_h;
@@ -284,7 +339,9 @@ static void execute_single_cmd(
                 st->proj_store = st->proj_curr;
             } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
                 if (st->pos_sp < BIFROST_MV_STACK_DEPTH) {
-                    st->pos_stack[st->pos_sp++] = st->pos_curr;
+                    st->pos_stack[st->pos_sp] = st->pos_curr;
+                    st->vec_stack[st->pos_sp] = st->vec_curr;
+                    st->pos_sp++;
                 }
             }
             break;
@@ -301,6 +358,7 @@ static void execute_single_cmd(
                 if (target >= (int32_t)BIFROST_MV_STACK_DEPTH) target = (int32_t)BIFROST_MV_STACK_DEPTH - 1;
                 st->pos_sp = (uint32_t)target;
                 st->pos_curr = st->pos_stack[st->pos_sp];
+                st->vec_curr = st->vec_stack[st->pos_sp];
             }
             break;
         }
@@ -311,6 +369,7 @@ static void execute_single_cmd(
             } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
                 uint32_t idx = p[0] & 0x1Fu;
                 st->pos_stack[idx] = st->pos_curr;
+                st->vec_stack[idx] = st->vec_curr;
             }
             break;
 
@@ -320,17 +379,24 @@ static void execute_single_cmd(
             } else if ((st->mtx_mode & 3u) != GX_MTX_MODE_TEXTURE) {
                 uint32_t idx = p[0] & 0x1Fu;
                 st->pos_curr = st->pos_stack[idx];
+                st->vec_curr = st->vec_stack[idx];
             }
             break;
 
         case GX_CMD_MTX_IDENTITY:
             mtx_set_identity(active_mtx(st));
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+                mtx3_set_identity(&st->vec_curr);
+            }
             break;
 
         case GX_CMD_MTX_LOAD_4x4: {
             BifrostMtx4x4 *dst = active_mtx(st);
             for (int i = 0; i < 16; i++) {
                 dst->m[i] = BIFROST_FX32_TO_FLOAT((int32_t)p[i]);
+            }
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+                mtx3_from_4x4(&st->vec_curr, dst);
             }
             break;
         }
@@ -343,6 +409,9 @@ static void execute_single_cmd(
                 dst->m[r * 4 + 1] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 1]);
                 dst->m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
             }
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+                mtx3_from_4x4(&st->vec_curr, dst);
+            }
             break;
         }
 
@@ -352,6 +421,11 @@ static void execute_single_cmd(
                 loc.m[i] = BIFROST_FX32_TO_FLOAT((int32_t)p[i]);
             }
             mtx_pre_multiply(active_mtx(st), &loc);
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+                BifrostMtx3x3 loc3;
+                mtx3_from_4x4(&loc3, &loc);
+                mtx3_pre_multiply(&st->vec_curr, &loc3);
+            }
             break;
         }
 
@@ -364,6 +438,11 @@ static void execute_single_cmd(
                 loc.m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
             }
             mtx_pre_multiply(active_mtx(st), &loc);
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+                BifrostMtx3x3 loc3;
+                mtx3_from_4x4(&loc3, &loc);
+                mtx3_pre_multiply(&st->vec_curr, &loc3);
+            }
             break;
         }
 
@@ -376,6 +455,11 @@ static void execute_single_cmd(
                 loc.m[r * 4 + 2] = BIFROST_FX32_TO_FLOAT((int32_t)p[r * 3 + 2]);
             }
             mtx_pre_multiply(active_mtx(st), &loc);
+            if ((st->mtx_mode & 3u) == GX_MTX_MODE_POS_VECTOR) {
+                BifrostMtx3x3 loc3;
+                mtx3_from_4x4(&loc3, &loc);
+                mtx3_pre_multiply(&st->vec_curr, &loc3);
+            }
             break;
         }
 
@@ -407,11 +491,65 @@ static void execute_single_cmd(
             break;
         }
 
+        case GX_CMD_NORMAL: {
+            float nx = sign_extend_10bit(p[0],       1.0f / 512.0f);
+            float ny = sign_extend_10bit(p[0] >> 10, 1.0f / 512.0f);
+            float nz = sign_extend_10bit(p[0] >> 20, 1.0f / 512.0f);
+
+            /* TexCoord transform mode 2 (Normal source) */
+            if (((st->teximage_param >> 30u) & 3u) == 2u) {
+                const float *tm = st->tex_curr.m;
+                st->cur_u = st->raw_u + (nx * tm[0] + ny * tm[4] + nz * tm[8]) * (1.0f / 16.0f);
+                st->cur_v = st->raw_v + (nx * tm[1] + ny * tm[5] + nz * tm[9]) * (1.0f / 16.0f);
+            }
+
+            /* Transform normal by active 3x3 Direction/Vector matrix */
+            const float *vm = st->vec_curr.m;
+            float tnx = nx * vm[0] + ny * vm[3] + nz * vm[6];
+            float tny = nx * vm[1] + ny * vm[4] + nz * vm[7];
+            float tnz = nx * vm[2] + ny * vm[5] + nz * vm[8];
+
+            uint32_t attr = st->in_begin ? st->polygon_attr : st->pending_polygon_attr;
+            float acc_r = st->mat_emi[0];
+            float acc_g = st->mat_emi[1];
+            float acc_b = st->mat_emi[2];
+
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if ((attr & (1u << i)) == 0u) {
+                    continue;
+                }
+                const float *ld = st->light_dir[i];
+                const float *lh = st->light_half[i];
+                const float *lc = st->light_color[i];
+
+                float diff = clamp01(-(ld[0] * tnx + ld[1] * tny + ld[2] * tnz));
+                float spec_dot = clamp01(-(lh[0] * tnx + lh[1] * tny + lh[2] * tnz));
+                float spec = spec_dot * spec_dot;
+                if (st->use_shininess) {
+                    int idx = (int)(spec * 128.0f);
+                    if (idx < 0) idx = 0;
+                    if (idx > 127) idx = 127;
+                    spec = (float)st->shininess[idx] * (1.0f / 255.0f);
+                }
+
+                acc_r += lc[0] * (st->mat_dif[0] * diff + st->mat_spe[0] * spec + st->mat_amb[0]);
+                acc_g += lc[1] * (st->mat_dif[1] * diff + st->mat_spe[1] * spec + st->mat_amb[1]);
+                acc_b += lc[2] * (st->mat_dif[2] * diff + st->mat_spe[2] * spec + st->mat_amb[2]);
+            }
+
+            st->cur_r = clamp01(acc_r);
+            st->cur_g = clamp01(acc_g);
+            st->cur_b = clamp01(acc_b);
+            break;
+        }
+
         case GX_CMD_TEXCOORD: {
             int16_t s_fx = (int16_t)(p[0] & 0xFFFFu);
             int16_t t_fx = (int16_t)((p[0] >> 16) & 0xFFFFu);
-            st->cur_u = (float)s_fx * (1.0f / 16.0f);
-            st->cur_v = (float)t_fx * (1.0f / 16.0f);
+            st->raw_u = (float)s_fx * (1.0f / 16.0f);
+            st->raw_v = (float)t_fx * (1.0f / 16.0f);
+            st->cur_u = st->raw_u;
+            st->cur_v = st->raw_v;
             break;
         }
 
@@ -469,12 +607,12 @@ static void execute_single_cmd(
             break;
         }
 
-        case GX_CMD_POLYGON_ATTR: {
-            st->polygon_attr = p[0];
-            uint32_t alpha5 = (p[0] >> 16) & 0x1Fu;
-            st->cur_a = (float)alpha5 * (1.0f / 31.0f);
+        case GX_CMD_POLYGON_ATTR:
+            st->pending_polygon_attr = p[0];
+            if (!st->in_begin) {
+                latch_polygon_attr(st, p[0]);
+            }
             break;
-        }
 
         case GX_CMD_TEXIMAGE_PARAM:
             st->teximage_param = p[0];
@@ -484,7 +622,58 @@ static void execute_single_cmd(
             st->pltt_base = p[0];
             break;
 
+        case GX_CMD_DIF_AMB:
+            unpack_bgr555(p[0], st->mat_dif);
+            unpack_bgr555(p[0] >> 16u, st->mat_amb);
+            if ((p[0] & (1u << 15u)) != 0u) {
+                st->cur_r = st->mat_dif[0];
+                st->cur_g = st->mat_dif[1];
+                st->cur_b = st->mat_dif[2];
+            }
+            break;
+
+        case GX_CMD_SPE_EMI:
+            unpack_bgr555(p[0], st->mat_spe);
+            unpack_bgr555(p[0] >> 16u, st->mat_emi);
+            st->use_shininess = (p[0] & (1u << 15u)) != 0u;
+            break;
+
+        case GX_CMD_LIGHT_VECTOR: {
+            uint32_t li = (p[0] >> 30u) & 3u;
+            float lx = sign_extend_10bit(p[0],       1.0f / 512.0f);
+            float ly = sign_extend_10bit(p[0] >> 10, 1.0f / 512.0f);
+            float lz = sign_extend_10bit(p[0] >> 20, 1.0f / 512.0f);
+            const float *vm = st->vec_curr.m;
+            float dx = lx * vm[0] + ly * vm[3] + lz * vm[6];
+            float dy = lx * vm[1] + ly * vm[4] + lz * vm[7];
+            float dz = lx * vm[2] + ly * vm[5] + lz * vm[8];
+            st->light_dir[li][0] = dx;
+            st->light_dir[li][1] = dy;
+            st->light_dir[li][2] = dz;
+            st->light_half[li][0] = dx * 0.5f;
+            st->light_half[li][1] = dy * 0.5f;
+            st->light_half[li][2] = (dz - 1.0f) * 0.5f;
+            break;
+        }
+
+        case GX_CMD_LIGHT_COLOR: {
+            uint32_t li = (p[0] >> 30u) & 3u;
+            unpack_bgr555(p[0], st->light_color[li]);
+            break;
+        }
+
+        case GX_CMD_SHININESS:
+            for (int i = 0; i < 32; i++) {
+                uint32_t w = p[i];
+                st->shininess[i * 4 + 0] = (uint8_t)(w & 0xFFu);
+                st->shininess[i * 4 + 1] = (uint8_t)((w >> 8u) & 0xFFu);
+                st->shininess[i * 4 + 2] = (uint8_t)((w >> 16u) & 0xFFu);
+                st->shininess[i * 4 + 3] = (uint8_t)((w >> 24u) & 0xFFu);
+            }
+            break;
+
         case GX_CMD_BEGIN_VTXS:
+            latch_polygon_attr(st, st->pending_polygon_attr);
             st->in_begin = true;
             st->prim_type = p[0] & 3u;
             st->prim_vtx_count = 0u;
@@ -730,6 +919,55 @@ void bifrost_gxw_texcoord(BifrostGxWriter *w, float s_texels, float t_texels) {
     if (t_fx >  32767) t_fx =  32767;
     uint32_t p = ((uint32_t)(uint16_t)s_fx) | (((uint32_t)(uint16_t)t_fx) << 16u);
     bifrost_gxw_cmd(w, GX_CMD_TEXCOORD, &p, 1);
+}
+
+static inline uint32_t pack_s10_512(float v) {
+    int32_t s = (int32_t)(v * 512.0f);
+    if (s < -512) s = -512;
+    if (s >  511) s =  511;
+    return (uint32_t)(s & 0x3FF);
+}
+
+void bifrost_gxw_normal(BifrostGxWriter *w, float nx, float ny, float nz) {
+    uint32_t p = pack_s10_512(nx) | (pack_s10_512(ny) << 10u) | (pack_s10_512(nz) << 20u);
+    bifrost_gxw_cmd(w, GX_CMD_NORMAL, &p, 1);
+}
+
+void bifrost_gxw_dif_amb(BifrostGxWriter *w, uint16_t dif_bgr555, uint16_t amb_bgr555, bool set_vtx_color) {
+    uint32_t p = ((uint32_t)(dif_bgr555 & 0x7FFFu)) |
+                 (set_vtx_color ? (1u << 15u) : 0u) |
+                 (((uint32_t)(amb_bgr555 & 0x7FFFu)) << 16u);
+    bifrost_gxw_cmd(w, GX_CMD_DIF_AMB, &p, 1);
+}
+
+void bifrost_gxw_spe_emi(BifrostGxWriter *w, uint16_t spe_bgr555, uint16_t emi_bgr555, bool use_shininess) {
+    uint32_t p = ((uint32_t)(spe_bgr555 & 0x7FFFu)) |
+                 (use_shininess ? (1u << 15u) : 0u) |
+                 (((uint32_t)(emi_bgr555 & 0x7FFFu)) << 16u);
+    bifrost_gxw_cmd(w, GX_CMD_SPE_EMI, &p, 1);
+}
+
+void bifrost_gxw_light_vector(BifrostGxWriter *w, uint32_t light_idx, float lx, float ly, float lz) {
+    uint32_t p = pack_s10_512(lx) | (pack_s10_512(ly) << 10u) | (pack_s10_512(lz) << 20u) |
+                 ((light_idx & 3u) << 30u);
+    bifrost_gxw_cmd(w, GX_CMD_LIGHT_VECTOR, &p, 1);
+}
+
+void bifrost_gxw_light_color(BifrostGxWriter *w, uint32_t light_idx, uint16_t bgr555) {
+    uint32_t p = ((uint32_t)(bgr555 & 0x7FFFu)) | ((light_idx & 3u) << 30u);
+    bifrost_gxw_cmd(w, GX_CMD_LIGHT_COLOR, &p, 1);
+}
+
+void bifrost_gxw_shininess(BifrostGxWriter *w, const uint8_t table[128]) {
+    if (!table) return;
+    uint32_t words[32];
+    for (int i = 0; i < 32; i++) {
+        words[i] = ((uint32_t)table[i * 4 + 0]) |
+                   ((uint32_t)table[i * 4 + 1] << 8u) |
+                   ((uint32_t)table[i * 4 + 2] << 16u) |
+                   ((uint32_t)table[i * 4 + 3] << 24u);
+    }
+    bifrost_gxw_cmd(w, GX_CMD_SHININESS, words, 32);
 }
 
 void bifrost_gxw_begin(BifrostGxWriter *w, uint32_t prim_type) {

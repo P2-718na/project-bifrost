@@ -290,3 +290,18 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Builds: `pc_previewer` (Windows MinGW & WSL Linux), `arm11_renderer` (`10,684 / 32,768 B`, `.text`-only, zero `.data`/`.bss`/undef), `nds/project-bifrost.nds`, and `ctr_harness/ctr_harness.3dsx` all clean with zero warnings.
   * Visual inspection at 400×240 (`15:9`, `4:3`, `--no-tex`, `--linear`): all 7 formats (4bpp tiled cube, 2bpp transparent diamond, 4×4 modes 0–3, DIRECT16 cutout, A3I5 vertical alpha fade, 8bpp transparent-bordered spectrum, A5I3 smooth 5-bit alpha ramp) render cleanly (`pkt=0x05 payload=3384B crc=0x27C5 tris=24 batches=7 tex_cache=7`).
 
+### 8.9. Phase 3b — DS Hardware Lighting, `VECTOR` Matrix Stack & `POLYGON_ATTR`
+* **`bifrost_gxfifo` Extensions (Zero `libm`, `sizeof(BifrostGxState) = 4,048 B <= 8,192 B`)**:
+  * Added 32-deep 3×3 `BifrostMtx3x3 vec_curr` / `vec_stack[32]` synchronized with `pos_stack` on `PUSH`/`POP`/`STORE`/`RESTORE`, updated on `IDENTITY`/`LOAD_*`/`MULT_*` in `GX_MTX_MODE_POS_VECTOR`, and intentionally left untouched on `MTX_SCALE`/`MTX_TRANS` (exact DS hardware behavior).
+  * Implemented `LIGHT_VECTOR`, `LIGHT_COLOR`, `DIF_AMB` (including bit 15 vertex-color override), `SPE_EMI` (bit 15 shininess LUT enable), `SHININESS` (128-entry table), and `NORMAL` per-vertex diffuse + halfway-vector specular lighting (`diff = clamp(-(L·N), 0, 1)`, `spec = clamp(-(H·N), 0, 1)^2` with optional `shininess[clamp(spec * 128, 0, 127)]`).
+  * Completed all 4 DS TexCoord transformation modes (`0` raw, `1` TexCoord matrix, `2` Normal source in `GX_CMD_NORMAL`, `3` Vertex source in `submit_current_vertex`).
+  * Added `pending_polygon_attr` latching on `GX_CMD_BEGIN_VTXS` (immediate when `!in_begin`), keeping `alpha = 0` wireframe lines opaque (`cur_a = 1.0f`).
+  * Added writer helpers: `bifrost_gxw_normal`, `bifrost_gxw_dif_amb`, `bifrost_gxw_spe_emi`, `bifrost_gxw_light_vector`, `bifrost_gxw_light_color`, `bifrost_gxw_shininess`.
+* **Demo Scene 5 (`Lit Showcase`) & `pc_previewer/` `POLYGON_ATTR`**:
+  * Added `BIFROST_SCENE_LIT_SHOWCASE` (`--scene 4`, **433 GXFIFO words**, **4,116 B** `BIFROST_PKT_BUNDLE`) featuring a warm key light + cool cyan rim light, quartic `SHININESS` ramp, center lit & 4bpp-textured back-face-culled cube, left glossy untextured octahedron, right-bottom translucent glass cube (`alpha=14/31`, depth-write OFF, `FRONT|BACK`), and right-top DS wireframe pyramid (`alpha=0`).
+  * `pc_previewer/src/bifrost_gl_renderer.c` now applies per-batch `POLYGON_ATTR` face culling (`FRONT`/`BACK`), `alpha=0` wireframe, `alpha=1..30` translucency + bit-11 depth-write control, bit-14 `GL_EQUAL` depth test, and `MODULATE`/`DECAL` texture env mode.
+* **Verification**:
+  * Host tests: **ALL 6 SUITES PASSED** (including `sizeof(BifrostGxState) == 4,048 B`, `POS_VECTOR` scale-isolation, `DIF_AMB`/`LIGHT_*`/`NORMAL`/`SHININESS`, mid-`BEGIN` `POLYGON_ATTR` latching, UV modes `2`/`3`, and `Lit Showcase` 433-word fit).
+  * Builds: `pc_previewer` (WSL Linux + Windows MinGW), `arm11_renderer` (**`13,420 / 32,768 B`**, `19,348 B` spare, `.text`-only, zero `.data`/`.bss`/undef), `nds/project-bifrost.nds`, and `ctr_harness/ctr_harness.3dsx` all clean with zero warnings.
+  * Visual inspection at 400×240 (`--scene 4` at `25°` 15:9, `115°` 15:9, and `25°` 4:3 pillarbox): warm key + cool cyan rim shading, specular face response, textured lit cube, translucent glass cube, and gold wireframe pyramid all render properly (`pkt=0x05 payload=4116B tris=36 batches=4 tex_cache=1`).
+

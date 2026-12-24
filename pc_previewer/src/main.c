@@ -132,7 +132,7 @@ static const char *status_label(BifrostStatus st) {
 static void print_usage(const char *argv0) {
     fprintf(stderr,
         "Usage: %s [options]\n"
-        "  --scene <0|1|2|3>          Demo scene (0=Cube+Pyramid, 1=3x3 Grid, 2=Aspect, 3=Textured)\n"
+        "  --scene <0..4>             0=Cube+Pyr, 1=3x3 Grid, 2=Aspect, 3=Textured, 4=Lit\n"
         "  --angle <deg>              Initial rotation angle in degrees (default 0)\n"
         "  --aspect <15:9|4:3|stretch> Output aspect mode (default 15:9)\n"
         "  --scale <1|2|3>            Window scale factor over 400x240 (default 2)\n"

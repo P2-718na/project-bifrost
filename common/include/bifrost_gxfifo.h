@@ -64,6 +64,20 @@ extern "C" {
 #define GX_PRIM_TRI_STRIP      2u
 #define GX_PRIM_QUAD_STRIP     3u
 
+/* POLYGON_ATTR bitfields (DS 0x040004A4) */
+#define GX_POLYATTR_LIGHT_MASK         0x0Fu
+#define GX_POLYATTR_MODE_SHIFT         4u
+#define GX_POLYATTR_MODE_MODULATE      0u
+#define GX_POLYATTR_MODE_DECAL         1u
+#define GX_POLYATTR_MODE_TOON          2u
+#define GX_POLYATTR_MODE_SHADOW        3u
+#define GX_POLYATTR_BACK               (1u << 6u)
+#define GX_POLYATTR_FRONT              (1u << 7u)
+#define GX_POLYATTR_TRANS_DEPTH_WRITE  (1u << 11u)
+#define GX_POLYATTR_DEPTH_EQUAL        (1u << 14u)
+#define GX_POLYATTR_FOG                (1u << 15u)
+#define GX_POLYATTR_ALPHA_SHIFT        16u
+
 /* DS Fixed-point helpers (1.19.12 fx32 and 1.3.12 v16) */
 #define BIFROST_FX32_ONE       4096
 #define BIFROST_FLOAT_TO_FX32(f) ((int32_t)((f) * 4096.0f))
@@ -80,6 +94,10 @@ typedef enum {
 typedef struct {
     float m[16]; /* DS row-vector layout: rows 0..2 = X,Y,Z basis; row 3 = translation */
 } BifrostMtx4x4;
+
+typedef struct {
+    float m[9]; /* DS row-vector 3x3 Direction/Vector matrix */
+} BifrostMtx3x3;
 
 /* Output triangulated vertex in View Space (pre-multiplied by active DS ModelView) */
 typedef struct {
@@ -107,6 +125,8 @@ typedef struct {
 
     BifrostMtx4x4 pos_curr;
     BifrostMtx4x4 pos_stack[BIFROST_MV_STACK_DEPTH];
+    BifrostMtx3x3 vec_curr;
+    BifrostMtx3x3 vec_stack[BIFROST_MV_STACK_DEPTH];
     uint32_t      pos_sp;
 
     BifrostMtx4x4 tex_curr;
@@ -115,12 +135,25 @@ typedef struct {
     float cur_x, cur_y, cur_z; /* Untransformed local position (for VTX_XY/XZ/YZ/DIFF) */
     float cur_r, cur_g, cur_b, cur_a;
     float cur_u, cur_v;
+    float raw_u, raw_v; /* Last unmodified TEXCOORD value (for UV modes 2/3) */
     uint32_t polygon_attr;
+    uint32_t pending_polygon_attr; /* Latched into polygon_attr on BEGIN_VTXS */
     uint32_t teximage_param;
     uint32_t pltt_base;
     uint32_t viewport;
     uint32_t swap_flags;
     bool     frame_swapped;
+
+    /* DS hardware lighting state (zero libm calls in execute path) */
+    float   light_dir[4][3];
+    float   light_half[4][3];
+    float   light_color[4][3];
+    float   mat_dif[3];
+    float   mat_amb[3];
+    float   mat_spe[3];
+    float   mat_emi[3];
+    bool    use_shininess;
+    uint8_t shininess[128];
 
     /* Primitive assembly staging ring (holds up to 4 view-space vertices) */
     bool             in_begin;
@@ -209,6 +242,12 @@ void bifrost_gxw_polygon_attr(BifrostGxWriter *w, uint32_t attr);
 void bifrost_gxw_teximage_param(BifrostGxWriter *w, uint32_t param);
 void bifrost_gxw_pltt_base(BifrostGxWriter *w, uint32_t pltt_base);
 void bifrost_gxw_texcoord(BifrostGxWriter *w, float s_texels, float t_texels);
+void bifrost_gxw_normal(BifrostGxWriter *w, float nx, float ny, float nz);
+void bifrost_gxw_dif_amb(BifrostGxWriter *w, uint16_t dif_bgr555, uint16_t amb_bgr555, bool set_vtx_color);
+void bifrost_gxw_spe_emi(BifrostGxWriter *w, uint16_t spe_bgr555, uint16_t emi_bgr555, bool use_shininess);
+void bifrost_gxw_light_vector(BifrostGxWriter *w, uint32_t light_idx, float lx, float ly, float lz);
+void bifrost_gxw_light_color(BifrostGxWriter *w, uint32_t light_idx, uint16_t bgr555);
+void bifrost_gxw_shininess(BifrostGxWriter *w, const uint8_t table[128]);
 void bifrost_gxw_begin(BifrostGxWriter *w, uint32_t prim_type);
 void bifrost_gxw_end(BifrostGxWriter *w);
 void bifrost_gxw_color_rgb8(BifrostGxWriter *w, uint8_t r, uint8_t g, uint8_t b);

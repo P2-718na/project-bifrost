@@ -262,9 +262,40 @@ void bifrost_gl_render_3d(
                 if (batch->vert_count < 3u) {
                     continue;
                 }
+
+                uint32_t attr = batch->polygon_attr;
+                bool show_front = (attr & GX_POLYATTR_FRONT) != 0u;
+                bool show_back  = (attr & GX_POLYATTR_BACK) != 0u;
+                if (!show_front && !show_back) {
+                    continue;
+                }
+                if (show_front && !show_back) {
+                    glEnable(GL_CULL_FACE);
+                    glFrontFace(GL_CCW);
+                    glCullFace(GL_BACK);
+                } else if (!show_front && show_back) {
+                    glEnable(GL_CULL_FACE);
+                    glFrontFace(GL_CCW);
+                    glCullFace(GL_FRONT);
+                } else {
+                    glDisable(GL_CULL_FACE);
+                }
+
+                uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
+                bool poly_wire = wireframe || (alpha5 == 0u);
+                bool translucent = (alpha5 >= 1u && alpha5 <= 30u);
+                glPolygonMode(GL_FRONT_AND_BACK, poly_wire ? GL_LINE : GL_FILL);
+
+                glDepthFunc((attr & GX_POLYATTR_DEPTH_EQUAL) ? GL_EQUAL : GL_LEQUAL);
+                glDepthMask((translucent && !(attr & GX_POLYATTR_TRANS_DEPTH_WRITE)) ? GL_FALSE : GL_TRUE);
+
+                uint32_t pmode = (attr >> GX_POLYATTR_MODE_SHIFT) & 3u;
+                glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE,
+                          (pmode == GX_POLYATTR_MODE_DECAL) ? GL_DECAL : GL_MODULATE);
+
                 uint32_t fmt = (batch->teximage_param >> 26u) & 7u;
                 GLuint gl_tex = 0u;
-                if (enable_textures && !wireframe && fmt != BIFROST_TEX_FMT_NONE && tex_mem) {
+                if (enable_textures && !poly_wire && fmt != BIFROST_TEX_FMT_NONE && tex_mem) {
                     gl_tex = lookup_or_upload_tex(
                         r, tex_mem, batch->teximage_param, batch->pltt_base, linear_filter
                     );
@@ -275,16 +306,19 @@ void bifrost_gl_render_3d(
                     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
                     glEnable(GL_ALPHA_TEST);
                     glAlphaFunc(GL_GREATER, 0.0f);
-                    glEnable(GL_BLEND);
-                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 } else {
                     glDisable(GL_TEXTURE_2D);
                     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
                     glDisable(GL_ALPHA_TEST);
+                }
+
+                if (gl_tex != 0u || translucent) {
+                    glEnable(GL_BLEND);
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                } else {
                     glDisable(GL_BLEND);
                 }
 
-                /* Phase 3b hook: apply POLYGON_ATTR culling, alpha, and fog state. */
                 glDrawArrays(GL_TRIANGLES, (GLint)batch->first_vert, (GLsizei)batch->vert_count);
             }
         } else {
@@ -294,9 +328,13 @@ void bifrost_gl_render_3d(
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LEQUAL);
+        glDisable(GL_CULL_FACE);
         glDisable(GL_ALPHA_TEST);
         glDisable(GL_BLEND);
         glDisable(GL_TEXTURE_2D);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 

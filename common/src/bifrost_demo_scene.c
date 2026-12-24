@@ -109,6 +109,7 @@ const char *bifrost_demo_scene_name(BifrostDemoSceneId scene_id) {
         case BIFROST_SCENE_STRESS_GRID:      return "3x3 Stress Grid";
         case BIFROST_SCENE_ASPECT_FRAMING:   return "Aspect Framing";
         case BIFROST_SCENE_TEXTURED_GALLERY: return "Textured Gallery";
+        case BIFROST_SCENE_LIT_SHOWCASE:     return "Lit Showcase";
         default:                             return "Unknown";
     }
 }
@@ -485,6 +486,138 @@ size_t bifrost_build_demo_tex_delta(uint8_t *out_delta, size_t max_bytes) {
     return off;
 }
 
+static void emit_lit_cube(BifrostGxWriter *w, float scale, bool with_uv, float uv_max) {
+    static const float k_normals[6][3] = {
+        {  0.0f,  0.0f,  1.0f }, /* Front  (+Z) */
+        {  0.0f,  0.0f, -1.0f }, /* Back   (-Z) */
+        {  0.0f,  1.0f,  0.0f }, /* Top    (+Y) */
+        {  0.0f, -1.0f,  0.0f }, /* Bottom (-Y) */
+        {  1.0f,  0.0f,  0.0f }, /* Right  (+X) */
+        { -1.0f,  0.0f,  0.0f }  /* Left   (-X) */
+    };
+    bifrost_gxw_begin(w, GX_PRIM_QUADS);
+    for (int f = 0; f < 6; f++) {
+        bifrost_gxw_normal(w, k_normals[f][0], k_normals[f][1], k_normals[f][2]);
+        for (int c = 0; c < 4; c++) {
+            const DemoQuadVert *v = &s_cube_quads[f * 4 + c];
+            if (with_uv) {
+                float s = (c == 1 || c == 2) ? uv_max : 0.0f;
+                float t = (c == 2 || c == 3) ? 0.0f   : uv_max;
+                bifrost_gxw_texcoord(w, s, t);
+            }
+            bifrost_gxw_vtx16(w, v->x * scale, v->y * scale, v->z * scale);
+        }
+    }
+    bifrost_gxw_end(w);
+}
+
+static void build_scene_lit_showcase(BifrostGxWriter *w, float angle_deg) {
+    /* 1. Set two directional view-space lights with identity VECTOR matrix */
+    bifrost_gxw_mtx_mode(w, GX_MTX_MODE_POS_VECTOR);
+    bifrost_gxw_mtx_identity(w);
+
+    /* Light 0: Warm key coming from upper-right-front */
+    bifrost_gxw_light_vector(w, 0u, -0.55f, -0.60f, -0.58f);
+    bifrost_gxw_light_color(w, 0u, pack_bgr555(255, 248, 224));
+
+    /* Light 1: Cool cyan rim coming from lower-left-front */
+    bifrost_gxw_light_vector(w, 1u,  0.78f,  0.35f, -0.52f);
+    bifrost_gxw_light_color(w, 1u, pack_bgr555(64, 192, 255));
+
+    /* Quartic specular ramp in DS SHININESS LUT */
+    uint8_t shine[128];
+    for (int i = 0; i < 128; i++) {
+        uint32_t q = (uint32_t)(i * i) >> 7u; /* 0..127 */
+        uint32_t v = (q * q) >> 6u;           /* 0..251 */
+        shine[i] = (uint8_t)((v > 255u) ? 255u : v);
+    }
+    bifrost_gxw_shininess(w, shine);
+
+    /* 2. Center: Lit & Textured 4bpp cube (back-face culled FRONT, Lights 0+1) */
+    uint32_t p_4bpp = bifrost_tex_make_param(
+        DEMO_TEX_4BPP_VRAM, 16u, 16u, BIFROST_TEX_FMT_16COLOR,
+        BIFROST_TEX_FLAG_REPEAT_S | BIFROST_TEX_FLAG_REPEAT_T
+    );
+    bifrost_gxw_mtx_push(w);
+    bifrost_gxw_mtx_trans(w, 0.0f, 0.0f, -3.9f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 0.7f, angle_deg, 0.0f);
+    bifrost_gxw_teximage_param(w, p_4bpp);
+    bifrost_gxw_pltt_base(w, DEMO_TEX_4BPP_PLTT >> 4u);
+    bifrost_gxw_polygon_attr(w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | 0x03u);
+    bifrost_gxw_dif_amb(w, pack_bgr555(245, 245, 245), pack_bgr555(24, 30, 56), false);
+    bifrost_gxw_spe_emi(w, pack_bgr555(255, 255, 255), pack_bgr555(8, 10, 18), true);
+    emit_lit_cube(w, 0.78f, true, 32.0f);
+    bifrost_gxw_mtx_pop(w, 1);
+
+    /* 3. Left: Untextured glossy lit octahedron (pure DS per-vertex lighting) */
+    static const float s_oct_v[6][3] = {
+        {  0.0f,  0.95f,  0.0f }, /* 0: top */
+        {  0.0f, -0.95f,  0.0f }, /* 1: bottom */
+        {  0.80f, 0.0f,   0.0f }, /* 2: +X */
+        { -0.80f, 0.0f,   0.0f }, /* 3: -X */
+        {  0.0f,  0.0f,  0.80f }, /* 4: +Z */
+        {  0.0f,  0.0f, -0.80f }  /* 5: -Z */
+    };
+    static const int s_oct_f[8][3] = {
+        { 0, 4, 2 }, { 0, 2, 5 }, { 0, 5, 3 }, { 0, 3, 4 },
+        { 1, 2, 4 }, { 1, 5, 2 }, { 1, 3, 5 }, { 1, 4, 3 }
+    };
+    static const float s_oct_n[8][3] = {
+        {  0.577f,  0.577f,  0.577f }, {  0.577f,  0.577f, -0.577f },
+        { -0.577f,  0.577f, -0.577f }, { -0.577f,  0.577f,  0.577f },
+        {  0.577f, -0.577f,  0.577f }, {  0.577f, -0.577f, -0.577f },
+        { -0.577f, -0.577f, -0.577f }, { -0.577f, -0.577f,  0.577f }
+    };
+
+    bifrost_gxw_mtx_push(w);
+    bifrost_gxw_mtx_trans(w, -2.05f, 0.0f, -4.1f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 0.45f, -angle_deg * 1.1f, 0.0f);
+    bifrost_gxw_teximage_param(w, 0u);
+    bifrost_gxw_polygon_attr(w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | 0x03u);
+    bifrost_gxw_dif_amb(w, pack_bgr555(235, 195, 185), pack_bgr555(28, 22, 44), false);
+    bifrost_gxw_spe_emi(w, pack_bgr555(255, 255, 255), pack_bgr555(10, 8, 16), true);
+    bifrost_gxw_begin(w, GX_PRIM_TRIANGLES);
+    for (int f = 0; f < 8; f++) {
+        bifrost_gxw_normal(w, s_oct_n[f][0], s_oct_n[f][1], s_oct_n[f][2]);
+        for (int k = 0; k < 3; k++) {
+            const float *p = s_oct_v[s_oct_f[f][k]];
+            bifrost_gxw_vtx16(w, p[0], p[1], p[2]);
+        }
+    }
+    bifrost_gxw_end(w);
+    bifrost_gxw_mtx_pop(w, 1);
+
+    /* 4. Right-bottom: Translucent glass cube (alpha=14/31, depth-write OFF, FRONT|BACK) */
+    bifrost_gxw_mtx_push(w);
+    bifrost_gxw_mtx_trans(w, 2.05f, -0.50f, -4.1f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg * 0.55f, angle_deg * 0.9f, 15.0f);
+    bifrost_gxw_teximage_param(w, 0u);
+    bifrost_gxw_polygon_attr(w, (14u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK | 0x01u);
+    bifrost_gxw_dif_amb(w, pack_bgr555(90, 235, 255), pack_bgr555(20, 60, 90), false);
+    bifrost_gxw_spe_emi(w, pack_bgr555(220, 255, 255), pack_bgr555(16, 48, 64), true);
+    emit_lit_cube(w, 0.58f, false, 0.0f);
+    bifrost_gxw_mtx_pop(w, 1);
+
+    /* 5. Right-top: DS hardware wireframe pyramid (alpha=0, FRONT|BACK) */
+    bifrost_gxw_mtx_push(w);
+    bifrost_gxw_mtx_trans(w, 2.05f, 0.85f, -4.1f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, 15.0f, -angle_deg * 1.3f, 0.0f);
+    bifrost_gxw_teximage_param(w, 0u);
+    bifrost_gxw_polygon_attr(w, (0u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK);
+    bifrost_gxw_begin(w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_color_rgb8(w, 255, 220, 60);
+    for (int i = 0; i < 12; i++) {
+        bifrost_gxw_vtx16(
+            w,
+            s_mini_pyramid_tris[i].x * 1.35f,
+            s_mini_pyramid_tris[i].y * 1.35f,
+            s_mini_pyramid_tris[i].z * 1.35f
+        );
+    }
+    bifrost_gxw_end(w);
+    bifrost_gxw_mtx_pop(w, 1);
+}
+
 static void build_scene_aspect_framing(BifrostGxWriter *w, float angle_deg) {
     /*
      * At FOV=60 deg, z=-4.0:
@@ -552,6 +685,9 @@ size_t bifrost_build_demo_scene(
             break;
         case BIFROST_SCENE_TEXTURED_GALLERY:
             build_scene_textured_gallery(&w, angle_deg);
+            break;
+        case BIFROST_SCENE_LIT_SHOWCASE:
+            build_scene_lit_showcase(&w, angle_deg);
             break;
         case BIFROST_SCENE_CUBE_PYRAMID:
         default:

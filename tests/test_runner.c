@@ -478,6 +478,116 @@ static int test_bundle_and_tex_delta_and_formats(void) {
     return 0;
 }
 
+static int test_lighting_and_polygon_attr(void) {
+    /* Protect arm11_renderer fixed 8 KB WRAM slot (0x00204000..0x00205FFF) */
+    ASSERT_TRUE(sizeof(BifrostGxState) <= 8192u, "BifrostGxState must fit inside 8 KB ARM11 WRAM slot");
+
+    static uint32_t words[1024];
+    BifrostGxWriter w;
+    bifrost_gxw_init(&w, words, 1024);
+
+    /* 1. POS_VECTOR mode: rotation updates vec_curr, MTX_SCALE leaves vec_curr untouched */
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_POS_VECTOR);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_mtx_scale(&w, 3.0f, 3.0f, 3.0f);
+    bifrost_gxw_mtx_rot_xyz_deg(&w, 0.0f, 90.0f, 0.0f);
+
+    /* Light 0 pointing along -Z (towards viewer origin, illuminates +Z normals in view space) */
+    bifrost_gxw_mtx_push(&w);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_light_vector(&w, 0u, 0.0f, 0.0f, -1.0f);
+    bifrost_gxw_light_color(&w, 0u, 0x001Fu); /* pure red light */
+    bifrost_gxw_mtx_pop(&w, 1);
+
+    /* White diffuse, zero ambient, white specular, zero emission, shininess table ON */
+    uint8_t shine[128];
+    for (int i = 0; i < 128; i++) shine[i] = (uint8_t)(i * 2); /* 0 at index 0 -> 254 at index 127 */
+    bifrost_gxw_shininess(&w, shine);
+    bifrost_gxw_dif_amb(&w, 0x7FFFu, 0x0000u, false);
+    bifrost_gxw_spe_emi(&w, 0x7FFFu, 0x0000u, true);
+
+    /* Enable only Light 0, FRONT+BACK, alpha 31 */
+    bifrost_gxw_polygon_attr(&w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK | 0x01u);
+
+    /* Local normal (+1, 0, 0) rotated +90 deg Y -> view normal (0, 0, -1)?
+     * Check row-vector Y rot: [cos 0 -sin; 0 1 0; sin 0 cos], at 90 deg -> (0, 0, -1).
+     * Wait: (-1, 0, 0) rotated +90 deg Y -> (0, 0, +1), facing Light 0 (0, 0, -1)! */
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_normal(&w, -1.0f, 0.0f, 0.0f); /* lit by red light */
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, -2.0f);
+    bifrost_gxw_normal(&w,  1.0f, 0.0f, 0.0f); /* back-facing: dark (0,0,0) */
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, -2.0f);
+    bifrost_gxw_normal(&w, -1.0f, 0.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, -2.0f);
+    /* Change POLYGON_ATTR mid-BEGIN (must NOT take effect until next BEGIN_VTXS!) */
+    bifrost_gxw_polygon_attr(&w, (0u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK);
+    bifrost_gxw_end(&w);
+
+    /* Next primitive latches alpha=0 wireframe (cur_a=1.0) + DIF_AMB bit15 sets vtx color */
+    bifrost_gxw_dif_amb(&w, 0x03E0u, 0x0000u, true); /* pure green */
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, -2.0f);
+    bifrost_gxw_end(&w);
+
+    /* UV transform mode 2 (NORMAL) and mode 3 (VERTEX) */
+    uint32_t tp_nrm = bifrost_tex_make_param(0u, 16u, 16u, BIFROST_TEX_FMT_16COLOR, (2u << 30u));
+    uint32_t tp_vtx = bifrost_tex_make_param(0u, 16u, 16u, BIFROST_TEX_FMT_16COLOR, (3u << 30u));
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_TEXTURE);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_mtx_scale(&w, 16.0f, 16.0f, 16.0f);
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_POSITION);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_texcoord(&w, 4.0f, 4.0f);
+    bifrost_gxw_teximage_param(&w, tp_nrm);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_normal(&w, 0.5f, 0.25f, 0.0f); /* raw(4) + 0.5*16/16 = 4.5 -> /16 = 0.28125 */
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, -2.0f);
+    bifrost_gxw_end(&w);
+
+    bifrost_gxw_teximage_param(&w, tp_vtx);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_vtx16(&w, 0.5f, 0.75f, -2.0f); /* raw(4) + 0.5*16/16 = 4.5 -> /16 = 0.28125 */
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, -2.0f);
+    bifrost_gxw_end(&w);
+
+    BifrostGxState gx;
+    BifrostTriVertex tris[32];
+    BifrostDrawBatch batches[8];
+    size_t nbatches = 0u;
+    bifrost_gx_init(&gx);
+    size_t nv = bifrost_gx_execute_batched(&gx, words, w.len, tris, 32, batches, 8, &nbatches);
+    ASSERT_TRUE(nv == 12u, "Must emit 4 triangles (12 verts)");
+    ASSERT_TRUE(nbatches == 4u, "Must emit 4 distinct batches");
+    /* Lit vertex: red = 1.0 (clamped dif+spe), green = 0, blue = 0 */
+    ASSERT_NEAR(tris[0].r, 1.0f, 0.01f, "Lit vertex red channel");
+    ASSERT_NEAR(tris[0].g, 0.0f, 0.01f, "Lit vertex green channel");
+    ASSERT_NEAR(tris[0].a, 1.0f, 0.01f, "Mid-BEGIN POLYGON_ATTR must not affect active primitive");
+    /* Back-facing vertex: clamped to 0 */
+    ASSERT_NEAR(tris[1].r, 0.0f, 0.01f, "Back-facing vertex must clamp diffuse/spec to 0");
+    /* Wireframe alpha=0 latched on second primitive + DIF_AMB bit 15 green */
+    ASSERT_NEAR(tris[3].a, 1.0f, 0.01f, "Alpha=0 wireframe must set cur_a = 1.0");
+    ASSERT_NEAR(tris[3].g, 1.0f, 0.01f, "DIF_AMB bit 15 must update vertex color to green");
+    ASSERT_TRUE(((batches[1].polygon_attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu) == 0u, "Batch 1 alpha=0");
+    /* UV modes 2 & 3 */
+    ASSERT_NEAR(tris[6].u, 0.28125f, 0.005f, "UV mode 2 (NORMAL) U");
+    ASSERT_NEAR(tris[6].v, 0.2656f,  0.005f, "UV mode 2 (NORMAL) V");
+    ASSERT_NEAR(tris[9].u, 0.28125f, 0.005f, "UV mode 3 (VERTEX) U");
+    ASSERT_NEAR(tris[9].v, 0.2969f,  0.005f, "UV mode 3 (VERTEX) V");
+
+    /* Verify Lit Showcase scene fits comfortably in 1024 words */
+    size_t lit_words = bifrost_build_demo_scene(words, 1024, BIFROST_SCENE_LIT_SHOWCASE, 25.0f);
+    ASSERT_TRUE(lit_words > 80u && lit_words <= 1024u, "Lit Showcase GXFIFO must fit in 1024 words");
+
+    printf("  [PASS] DS hardware lighting, VECTOR stack, UV modes 2/3, POLYGON_ATTR & Lit Showcase (%u w, state=%u B)\n",
+           (unsigned)lit_words, (unsigned)sizeof(BifrostGxState));
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
     if (test_vram_15bit_codec() != 0)              return 1;
@@ -485,6 +595,7 @@ int main(void) {
     if (test_gxfifo_matrix_and_primitives() != 0)  return 1;
     if (test_end_to_end_demo_pipeline() != 0)      return 1;
     if (test_bundle_and_tex_delta_and_formats() != 0) return 1;
+    if (test_lighting_and_polygon_attr() != 0)     return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");
     return 0;
 }

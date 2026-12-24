@@ -37,6 +37,7 @@
 
 #include "bifrost_protocol.h"
 #include "bifrost_gxfifo.h"
+#include "bifrost_texture.h"
 #include "bifrost_demo_scene.h"
 #include "bifrost_gl_renderer.h"
 #include "vram_source.h"
@@ -54,6 +55,8 @@ typedef struct {
     bool               use_morton;
     bool               wireframe;
     bool               show_raw_vram;
+    bool               enable_textures;
+    bool               linear_filter;
     bool               paused;
     bool               quit;
     bool               save_shot_req;
@@ -69,12 +72,15 @@ typedef struct {
     BifrostVramSource src;
     BifrostGlRenderer gl;
     BifrostGxState    gx;
+    BifrostTexMemory  tex_mem;
     uint16_t          vram_a[BIFROST_VRAM_PIXELS];
     uint32_t          morton_rgba8[BIFROST_VRAM_PIXELS];
     uint8_t           rx_scratch[BIFROST_MAX_RX_BYTES];
     uint8_t           rx_last_good[BIFROST_MAX_RX_BYTES];
     BifrostTriVertex  tris[BIFROST_PC_MAX_VERTS];
+    BifrostDrawBatch  batches[BIFROST_PC_MAX_BATCHES];
     size_t            nverts;
+    size_t            nbatches;
     BifrostStatus     last_status;
     BifrostPacketHeader last_hdr;
     uint32_t          last_good_len;
@@ -126,13 +132,15 @@ static const char *status_label(BifrostStatus st) {
 static void print_usage(const char *argv0) {
     fprintf(stderr,
         "Usage: %s [options]\n"
-        "  --scene <0|1|2>            Demo scene (0=Cube+Pyramid, 1=3x3 Grid, 2=Aspect Framing)\n"
+        "  --scene <0|1|2|3>          Demo scene (0=Cube+Pyramid, 1=3x3 Grid, 2=Aspect, 3=Textured)\n"
         "  --angle <deg>              Initial rotation angle in degrees (default 0)\n"
         "  --aspect <15:9|4:3|stretch> Output aspect mode (default 15:9)\n"
         "  --scale <1|2|3>            Window scale factor over 400x240 (default 2)\n"
         "  --morton                   Decode via simulated LGYFB1 8x8 Morton RGBA8 (default)\n"
         "  --rgb555                   Decode directly from linear RGB555 VRAM_A\n"
         "  --wireframe                Render triangles as wireframe\n"
+        "  --no-tex                   Disable texture sampling\n"
+        "  --linear                   Use GL_LINEAR texture filtering (default GL_NEAREST)\n"
         "  --raw-vram                 Show raw 256x192 VRAM_A tunnel buffer\n"
         "  --vram-file <path>         Load static raw VRAM_A RGB555 file (up to 98,304 B)\n"
         "  --tcp <port>               Listen on 127.0.0.1:<port> for melonDS VRAM_A frames\n"
@@ -150,6 +158,8 @@ static bool parse_args(int argc, char **argv, AppConfig *cfg) {
     cfg->aspect = BIFROST_ASPECT_WIDESCREEN_400x240;
     cfg->scale = 2;
     cfg->use_morton = true;
+    cfg->enable_textures = true;
+    cfg->linear_filter = false;
     cfg->win_w = BIFROST_PC_WIDTH * cfg->scale;
     cfg->win_h = BIFROST_PC_HEIGHT * cfg->scale;
 
@@ -193,6 +203,10 @@ static bool parse_args(int argc, char **argv, AppConfig *cfg) {
             cfg->use_morton = false;
         } else if (strcmp(a, "--wireframe") == 0) {
             cfg->wireframe = true;
+        } else if (strcmp(a, "--no-tex") == 0) {
+            cfg->enable_textures = false;
+        } else if (strcmp(a, "--linear") == 0) {
+            cfg->linear_filter = true;
         } else if (strcmp(a, "--raw-vram") == 0) {
             cfg->show_raw_vram = true;
         } else if (strcmp(a, "--vram-file") == 0 && i + 1 < argc) {
@@ -283,6 +297,10 @@ static void handle_key_action(const char *name) {
         s_cfg.use_morton = !s_cfg.use_morton;
     } else if (strcmp(name, "wireframe") == 0) {
         s_cfg.wireframe = !s_cfg.wireframe;
+    } else if (strcmp(name, "textures") == 0) {
+        s_cfg.enable_textures = !s_cfg.enable_textures;
+    } else if (strcmp(name, "filter") == 0) {
+        s_cfg.linear_filter = !s_cfg.linear_filter;
     } else if (strcmp(name, "raw_vram") == 0) {
         s_cfg.show_raw_vram = !s_cfg.show_raw_vram;
     } else if (strcmp(name, "shot") == 0) {
@@ -330,6 +348,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 'R':                 handle_key_action("reset"); break;
                 case 'M':                 handle_key_action("morton"); break;
                 case 'W':                 handle_key_action("wireframe"); break;
+                case 'T':                 handle_key_action("textures"); break;
+                case 'F':                 handle_key_action("filter"); break;
                 case 'V':                 handle_key_action("raw_vram"); break;
                 case 'S':                 handle_key_action("shot"); break;
                 case '1':                 handle_key_action("scale1"); break;
@@ -541,6 +561,8 @@ static void platform_poll_events(void) {
                 case XK_r: case XK_R:                 handle_key_action("reset"); break;
                 case XK_m: case XK_M:                 handle_key_action("morton"); break;
                 case XK_w: case XK_W:                 handle_key_action("wireframe"); break;
+                case XK_t: case XK_T:                 handle_key_action("textures"); break;
+                case XK_f: case XK_F:                 handle_key_action("filter"); break;
                 case XK_v: case XK_V:                 handle_key_action("raw_vram"); break;
                 case XK_s: case XK_S:                 handle_key_action("shot"); break;
                 case XK_1:                            handle_key_action("scale1"); break;
@@ -598,19 +620,62 @@ static void update_title(void) {
 
     snprintf(
         title, sizeof(title),
-        "Bifrost PC | %s | %s | %.1f FPS | %lu tris | %u B | %s CRC:%04X | %s | %dx%s",
+        "Bifrost PC | %s | %s | %.1f FPS | %lu tris/%lu b | %u tex | %u B | %s CRC:%04X | %s%s | %dx%s",
         aspect_label(s_cfg.aspect),
         src_name,
         s_app.measured_fps,
         (unsigned long)(s_app.nverts / 3u),
+        (unsigned long)s_app.nbatches,
+        (unsigned)s_app.gl.cache_active_count,
         (unsigned)s_app.last_hdr.payload_len,
         status_label(s_app.last_status),
         (unsigned)s_app.last_hdr.payload_crc16,
         mode_str,
+        s_cfg.enable_textures ? (s_cfg.linear_filter ? "+TEX(L)" : "+TEX(N)") : "+NOTEX",
         s_cfg.scale,
         s_cfg.paused ? " [PAUSED]" : ""
     );
     platform_set_title(title);
+}
+
+static bool process_packet(uint8_t pkt_type, const uint8_t *payload, size_t len) {
+    if (pkt_type == BIFROST_PKT_TEX_DELTA) {
+        return bifrost_tex_apply_delta(&s_app.tex_mem, payload, len) >= 0;
+    }
+
+    if (pkt_type == BIFROST_PKT_GXFIFO && len >= 4u) {
+        memcpy(s_app.rx_last_good, payload, len);
+        s_app.last_good_len = (uint32_t)len;
+        bifrost_gx_init(&s_app.gx);
+        s_app.nverts = bifrost_gx_execute_batched(
+            &s_app.gx,
+            (const uint32_t *)s_app.rx_last_good,
+            len >> 2u,
+            s_app.tris,
+            BIFROST_PC_MAX_VERTS,
+            s_app.batches,
+            BIFROST_PC_MAX_BATCHES,
+            &s_app.nbatches
+        );
+        return true;
+    }
+
+    if (pkt_type == BIFROST_PKT_BUNDLE) {
+        size_t cursor = 0u;
+        BifrostSubPacketHeader sub;
+        const uint8_t *sub_data = NULL;
+        bool ok_any = false;
+        while (bifrost_bundle_next(payload, len, &cursor, &sub, &sub_data)) {
+            if (sub.pkt_type != BIFROST_PKT_BUNDLE) {
+                if (process_packet(sub.pkt_type, sub_data, sub.len)) {
+                    ok_any = true;
+                }
+            }
+        }
+        return ok_any;
+    }
+
+    return false;
 }
 
 static void run_frame(const char *dump_ppm_path) {
@@ -643,9 +708,10 @@ static void run_frame(const char *dump_ppm_path) {
 
         s_app.last_status = st;
 
-        if (st == BIFROST_OK && hdr.pkt_type == BIFROST_PKT_GXFIFO && hdr.payload_len >= 4u) {
-            memcpy(s_app.rx_last_good, s_app.rx_scratch, hdr.payload_len);
-            s_app.last_good_len = hdr.payload_len;
+        if (st == BIFROST_OK &&
+            (hdr.pkt_type == BIFROST_PKT_GXFIFO ||
+             hdr.pkt_type == BIFROST_PKT_TEX_DELTA ||
+             hdr.pkt_type == BIFROST_PKT_BUNDLE)) {
             s_app.last_good_flags = hdr.flags;
             s_app.last_hdr = hdr;
             s_app.hold_frames = BIFROST_HOLD_FRAMES;
@@ -658,23 +724,19 @@ static void run_frame(const char *dump_ppm_path) {
                 }
             }
 
-            bifrost_gx_init(&s_app.gx);
-            s_app.nverts = bifrost_gx_execute(
-                &s_app.gx,
-                (const uint32_t *)s_app.rx_last_good,
-                hdr.payload_len >> 2u,
-                s_app.tris,
-                BIFROST_PC_MAX_VERTS
-            );
+            process_packet(hdr.pkt_type, s_app.rx_scratch, hdr.payload_len);
         } else if (s_app.hold_frames > 0u && s_app.last_good_len >= 4u) {
             s_app.hold_frames--;
             bifrost_gx_init(&s_app.gx);
-            s_app.nverts = bifrost_gx_execute(
+            s_app.nverts = bifrost_gx_execute_batched(
                 &s_app.gx,
                 (const uint32_t *)s_app.rx_last_good,
                 s_app.last_good_len >> 2u,
                 s_app.tris,
-                BIFROST_PC_MAX_VERTS
+                BIFROST_PC_MAX_VERTS,
+                s_app.batches,
+                BIFROST_PC_MAX_BATCHES,
+                &s_app.nbatches
             );
         }
         (void)updated;
@@ -685,7 +747,9 @@ static void run_frame(const char *dump_ppm_path) {
     } else {
         bifrost_gl_render_3d(
             &s_app.gl, &s_app.gx, s_app.tris, s_app.nverts,
-            s_cfg.aspect, s_cfg.wireframe
+            &s_app.tex_mem, s_app.batches, s_app.nbatches,
+            s_cfg.aspect, s_cfg.wireframe,
+            s_cfg.enable_textures, s_cfg.linear_filter
         );
     }
 
@@ -707,6 +771,7 @@ int main(int argc, char **argv) {
 
     memset(&s_app, 0, sizeof(s_app));
     bifrost_gx_init(&s_app.gx);
+    bifrost_tex_mem_init(&s_app.tex_mem);
 
     if (s_cfg.vram_file) {
         if (!bifrost_src_init_file(&s_app.src, s_cfg.vram_file)) {
@@ -752,7 +817,7 @@ int main(int argc, char **argv) {
         if (ppm_path && s_cfg.dump_ppm) {
             printf(
                 "Bifrost PC Capture: file=%s scene=%s aspect=%s decode=%s mode=%s "
-                "payload=%uB crc=0x%04X tris=%lu\n",
+                "pkt=0x%02X payload=%uB crc=0x%04X tris=%lu batches=%lu tex_cache=%u\n",
                 ppm_path,
                 (s_app.src.kind == BIFROST_SRC_DEMO)
                     ? bifrost_demo_scene_name(s_cfg.scene_id)
@@ -760,9 +825,12 @@ int main(int argc, char **argv) {
                 aspect_label(s_cfg.aspect),
                 status_label(s_app.last_status),
                 s_cfg.use_morton ? "Morton-RGBA8" : "Direct-RGB555",
+                (unsigned)s_app.last_hdr.pkt_type,
                 (unsigned)s_app.last_hdr.payload_len,
                 (unsigned)s_app.last_hdr.payload_crc16,
-                (unsigned long)(s_app.nverts / 3u)
+                (unsigned long)(s_app.nverts / 3u),
+                (unsigned long)s_app.nbatches,
+                (unsigned)s_app.gl.cache_active_count
             );
             fflush(stdout);
         }

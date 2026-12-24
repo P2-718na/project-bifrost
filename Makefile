@@ -35,6 +35,7 @@ test:
 	gcc -std=c99 -O2 -Wall -Wextra -Werror -Icommon/include \
 		common/src/bifrost_protocol.c \
 		common/src/bifrost_gxfifo.c \
+		common/src/bifrost_texture.c \
 		common/src/bifrost_demo_scene.c \
 		tests/test_runner.c \
 		-lm -o tests/test_runner

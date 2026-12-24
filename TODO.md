@@ -65,9 +65,10 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 - [ ] **Fast-Iteration PC Previewer & PICA200 Emulator Loop**:
   - [x] Added zero-dependency C99 + OpenGL 1.1 400×240 PC previewer (`pc_previewer/`) linked directly against portable `common/` (`bifrost_protocol`, `bifrost_gxfifo`, `bifrost_demo_scene`), building cleanly on both Windows MinGW (`Win32/WGL`) and WSL/Linux (`X11/GLX`), with live Morton `RGBA8` / direct `RGB555` decoding, 15:9/4:3/stretch toggle, 3-scene switcher, raw `VRAM_A` viewer, `--vram-file`, `--tcp <port>` Phase 4 melonDS framing, and `--dump-ppm` capture.
   - [ ] Use `ctr_harness/ctr_harness.3dsx` in a 3DS emulator (Azahar/Citra) to validate PICA200 shaders, texture swizzling, and `TexEnv` configs before porting raw register writes into `arm11_renderer/src/stage4_renderer.c` and verifying on real New 3DS hardware.
-- [ ] **Texture & Palette Streaming (`BIFROST_PKT_TEX_DELTA` `0x02`)**:
-  - Track dirty 4 KB blocks of DS Texture VRAM (≤ 512 KB) and Texture Palette VRAM (≤ 96 KB) on ARM9.
-  - Decode DS texture formats (`A3I5`, `4bpp`, `8bpp`, `A5I3`, `4x4` texel-compressed format 5, `direct 16bpp`) on ARM11 into cached PICA200 `RGBA5551` / `RGBA4` / `ETC1A4` textures inside free 3DS VRAM (~2.5–3.0 MB).
+- [ ] **Texture & Palette Streaming (`BIFROST_PKT_TEX_DELTA` `0x02` & `BIFROST_PKT_BUNDLE` `0x05`)**:
+  - [x] Implemented portable freestanding `common/include/bifrost_texture.h` & `common/src/bifrost_texture.c` (4 KB block differ with `CLEAR` chunks, `BIFROST_PKT_BUNDLE` sub-packet framing, generation-tracked dirty bitmasks, and exact DS decoders for **all 7 active formats**: `A3I5`, `4COLOR` 2bpp with `<< 3` palette base, `16COLOR` 4bpp, `256COLOR` 8bpp, `4x4` compressed modes `0..3` + Slot 1 indexing, `A5I3`, `DIRECT16`).
+  - [x] Added `bifrost_gx_execute_batched()`, UV normalization, TexCoord matrix mode 1, `"Textured Gallery"` demo scene (3,384 B bundle over `LGYFB1`), unit tests, and 64-entry LRU cached OpenGL texture rendering in `pc_previewer/` (`[T]` textures, `[F]` nearest/linear).
+  - [ ] Track dirty 4 KB blocks on ARM9 for commercial games (Phase 4), and port cached PICA200 `RGBA5551` / `RGBA4` / `ETC1A4` texture upload into `ctr_harness` + `arm11_renderer/src/stage4_renderer.c` (~2.5–3.0 MB free 3DS VRAM).
 - [ ] **DS Hardware Lighting & UV Transforms**:
   - Add `NORMAL`, `TEXCOORD` transformation modes, `DIF_AMB`, `SPE_EMI`, `LIGHT_VECTOR`, `LIGHT_COLOR`, and `POLYGON_ATTR` culling/alpha/fog semantics to `bifrost_gxfifo.c`.
 - [ ] **Top-Screen 2D HUD Overlay (`BIFROST_PKT_OAM_HUD` `0x03`)**:

@@ -25,6 +25,8 @@ typedef struct {
     bool                  has_frame;
     uint16_t              last_vram[BIFROST_VRAM_PIXELS];
     uint32_t              tx_words[2048];
+    uint8_t               tex_delta_buf[8192];
+    uint8_t               bundle_buf[16384];
     uint32_t              tcp_frames_rx;
     char                  label[64];
 

@@ -297,3 +297,70 @@ BifrostStatus bifrost_decode_morton_rgba8_frame(
 
     return BIFROST_OK;
 }
+
+size_t bifrost_bundle_append(
+    uint8_t *buf,
+    size_t cap,
+    size_t cur_offset,
+    uint8_t pkt_type,
+    uint8_t flags,
+    const void *data,
+    uint16_t len
+) {
+    if (!buf || (len > 0u && !data)) {
+        return 0u;
+    }
+    if ((cur_offset & 3u) != 0u) {
+        return 0u;
+    }
+
+    const size_t padded_len = ((size_t)len + 3u) & ~3u;
+    const size_t need = sizeof(BifrostSubPacketHeader) + padded_len;
+    if (cur_offset > cap || need > (cap - cur_offset)) {
+        return 0u;
+    }
+
+    BifrostSubPacketHeader hdr;
+    hdr.pkt_type = pkt_type;
+    hdr.flags    = flags;
+    hdr.len      = len;
+
+    memcpy(buf + cur_offset, &hdr, sizeof(hdr));
+    if (len > 0u) {
+        memcpy(buf + cur_offset + sizeof(hdr), data, len);
+    }
+    if (padded_len > (size_t)len) {
+        memset(buf + cur_offset + sizeof(hdr) + (size_t)len, 0, padded_len - (size_t)len);
+    }
+
+    return cur_offset + need;
+}
+
+bool bifrost_bundle_next(
+    const uint8_t *buf,
+    size_t total_len,
+    size_t *cursor,
+    BifrostSubPacketHeader *out_hdr,
+    const uint8_t **out_data
+) {
+    if (!buf || !cursor || !out_hdr || !out_data) {
+        return false;
+    }
+    if (*cursor > total_len || (total_len - *cursor) < sizeof(BifrostSubPacketHeader)) {
+        return false;
+    }
+
+    BifrostSubPacketHeader hdr;
+    memcpy(&hdr, buf + *cursor, sizeof(hdr));
+
+    const size_t padded_len = ((size_t)hdr.len + 3u) & ~3u;
+    const size_t step = sizeof(BifrostSubPacketHeader) + padded_len;
+    if (step > (total_len - *cursor)) {
+        return false;
+    }
+
+    *out_hdr = hdr;
+    *out_data = buf + *cursor + sizeof(BifrostSubPacketHeader);
+    *cursor += step;
+    return true;
+}

@@ -15,23 +15,44 @@
 
 #include "bifrost_protocol.h"
 #include "bifrost_gxfifo.h"
+#include "bifrost_texture.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define BIFROST_PC_WIDTH     400
-#define BIFROST_PC_HEIGHT    240
-#define BIFROST_PC_MAX_VERTS 16384u
+#define BIFROST_PC_WIDTH         400
+#define BIFROST_PC_HEIGHT        240
+#define BIFROST_PC_MAX_VERTS     16384u
+#define BIFROST_PC_MAX_BATCHES   1024u
+#define BIFROST_PC_TEX_CACHE_LEN 64u
+
+typedef struct {
+    bool     used;
+    GLuint   gl_tex;
+    uint32_t teximage_param;
+    uint32_t pltt_base;
+    uint32_t tex_gen;
+    uint32_t pltt_gen;
+    uint32_t last_used_frame;
+} BifrostGlTexSlot;
 
 typedef struct {
     GLuint  screen_tex; /* 512x256 GL_RGB (stores 400x240 native frame) */
     GLuint  vram_tex;   /* 256x256 GL_RGB (stores 256x192 raw VRAM_A)   */
     uint8_t vram_rgb_scratch[BIFROST_VRAM_WIDTH * BIFROST_VRAM_HEIGHT * 3u];
     uint8_t capture_rgb[BIFROST_PC_WIDTH * BIFROST_PC_HEIGHT * 3u];
+
+    /* Phase 3a DS texture cache (decoded RGBA8 -> GL_TEXTURE_2D) */
+    BifrostGlTexSlot tex_cache[BIFROST_PC_TEX_CACHE_LEN];
+    uint8_t         *tex_decode_rgba; /* 1024x1024x4 scratch, allocated in init */
+    size_t           tex_decode_cap;
+    uint32_t         cache_frame;
+    uint32_t         cache_active_count;
+    bool             has_gl12_clamp;
+    bool             has_gl14_mirror;
     /*
      * Future Phase 3 extension points:
-     *   - Phase 3a (Textures): GLuint tex_cache[...] for BIFROST_PKT_TEX_DELTA
      *   - Phase 3b (Lighting): POLYGON_ATTR culling, alpha blending, and fog
      *   - Phase 3c (2D HUD):   Ortho pass compositing BIFROST_PKT_OAM_HUD
      */
@@ -45,8 +66,13 @@ void bifrost_gl_render_3d(
     const BifrostGxState *gx,
     const BifrostTriVertex *tris,
     size_t nverts,
+    const BifrostTexMemory *tex_mem,
+    const BifrostDrawBatch *batches,
+    size_t nbatches,
     BifrostAspectMode aspect,
-    bool wireframe
+    bool wireframe,
+    bool enable_textures,
+    bool linear_filter
 );
 
 void bifrost_gl_render_raw_vram(

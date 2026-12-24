@@ -270,3 +270,23 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Static raw dumps can also be loaded via `--vram-file <path>`.
 * **Verification**: Verified all 5 captured 400×240 screenshots (`Cube+Pyramid` 15:9, `3x3 Stress Grid`, `Aspect Framing` 4:3 pillarbox & 15:9, and raw `VRAM_A` sync bar), verified Morton `RGBA8` vs. direct `RGB555` CRC parity (`0x2DCF`), verified `--vram-file` honoring embedded 4:3 flags (`crc=0xEE24`), and verified `--tcp 19400` receiving full and split-chunk frames cleanly.
 
+### 8.8. Phase 3a — DS Texture Streaming (`TEX_DELTA` / `BUNDLE`) & Decoders
+* **Protocol Framing (`common/include/bifrost_protocol.h`)**:
+  * Added **`BIFROST_PKT_BUNDLE` (`0x05`)** with 4-byte-aligned `BifrostSubPacketHeader { pkt_type, flags, len }` (`bifrost_bundle_append` / `bifrost_bundle_next`), letting one `VRAM_A` frame carry `TEX_DELTA` + `GXFIFO` (and later `OAM_HUD`) while keeping nested `GXFIFO` streams naturally 4-byte aligned and remaining 100% backwards-compatible with `BIFROST_PKT_GXFIFO` (`0x01`).
+* **Freestanding Texture Library (`common/include/bifrost_texture.h`, `common/src/bifrost_texture.c`)**:
+  * Zero `malloc`, zero `stdio`, zero writable globals — compiles cleanly into `tests`, `pc_previewer`, `nds`, `ctr_harness`, and future `arm11_renderer`.
+  * `BifrostTexMemory` mirrors DS 512 KB Texture VRAM + 96 KB Texture Palette VRAM with `tex_gen`/`pltt_gen` counters and 4 KB dirty bitmasks (`tex_dirty_blocks[4]`, `pltt_dirty_blocks[1]`).
+  * `bifrost_tex_diff_4kb_blocks()` compares live VRAM vs. shadow VRAM in 4 KB blocks, emits compact `BIFROST_TEX_DELTA_FLAG_CLEAR` header-only chunks for zeroed blocks, and only updates shadow blocks that fit in the packet budget.
+  * Exact DS hardware decoders for all 7 active formats: `A3I5` (1), `4COLOR` 2bpp (2, **palette base `pltt_base << 3`** + `color0_transparent`), `16COLOR` 4bpp (3), `256COLOR` 8bpp (4), `4x4` compressed (5, modes `0..3` with Slot 0/2 → Slot 1 index mapping `0x20000 + ((addr & 0x1FFFF)>>1) + (addr & 0x40000 ? 0x10000 : 0)`), `A5I3` (6), and `DIRECT16` ABGR1555 (7).
+* **Batched `GXFIFO` & UV Normalization (`common/src/bifrost_gxfifo.c`)**:
+  * Kept `sizeof(BifrostGxState)` unchanged for `arm11_renderer`'s fixed `0x00204000` WRAM slot.
+  * Added `BifrostDrawBatch` + `bifrost_gx_execute_batched()`, splitting batches on `teximage_param`, `pltt_base`, or `polygon_attr` changes, transforming UVs by `tex_curr` when `coord_mode == 1`, and normalizing texel coordinates by texture `width`/`height`.
+  * Added `bifrost_gxw_teximage_param`, `bifrost_gxw_pltt_base`, and `bifrost_gxw_texcoord`.
+* **Demo Scene 4 (`Textured Gallery`) & `pc_previewer/` Cache**:
+  * Added `BIFROST_SCENE_TEXTURED_GALLERY` (`--scene 3`) and `bifrost_build_demo_tex_delta()` exercising all 7 active DS texture formats in a single **3,384 B** `BIFROST_PKT_BUNDLE` (3.7% of one `VRAM_A` frame).
+  * `pc_previewer/` now decodes `TEX_DELTA`, `GXFIFO`, and `BUNDLE` packets into a 64-entry LRU OpenGL texture cache keyed by `(teximage_param, pltt_base, tex_gen, pltt_gen)` with `[T]` textures toggle (`--no-tex`) and `[F]` nearest/linear filter toggle (`--linear`).
+* **Verification**:
+  * Host tests: **ALL PASSED** (including `BUNDLE`, `TEX_DELTA` 4 KB diff/clear/OOB rejection, all 7 DS texture formats, batched `coord_mode == 1` UV normalization, and end-to-end `Textured Gallery` 3,384 B over Morton `RGBA8`).
+  * Builds: `pc_previewer` (Windows MinGW & WSL Linux), `arm11_renderer` (`10,684 / 32,768 B`, `.text`-only, zero `.data`/`.bss`/undef), `nds/project-bifrost.nds`, and `ctr_harness/ctr_harness.3dsx` all clean with zero warnings.
+  * Visual inspection at 400×240 (`15:9`, `4:3`, `--no-tex`, `--linear`): all 7 formats (4bpp tiled cube, 2bpp transparent diamond, 4×4 modes 0–3, DIRECT16 cutout, A3I5 vertical alpha fade, 8bpp transparent-bordered spectrum, A5I3 smooth 5-bit alpha ramp) render cleanly (`pkt=0x05 payload=3384B crc=0x27C5 tris=24 batches=7 tex_cache=7`).
+

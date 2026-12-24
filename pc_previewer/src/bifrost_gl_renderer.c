@@ -1,6 +1,14 @@
 #include "bifrost_gl_renderer.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef GL_MIRRORED_REPEAT
+#define GL_MIRRORED_REPEAT 0x8370
+#endif
 
 /* Matches Stage 4c hardware PICA200 clear color: 0x0C1224FF */
 #define NAVY_R (12.0f / 255.0f)
@@ -29,11 +37,35 @@ void bifrost_gl_init(BifrostGlRenderer *r) {
     glGenTextures(1, &r->vram_tex);
     init_nearest_rgb_tex(r->vram_tex, 256, 256);
 
+    /* Allocate max DS texture decode scratch (1024x1024 RGBA8 = 4 MB) */
+    r->tex_decode_cap = 1024u * 1024u * 4u;
+    r->tex_decode_rgba = (uint8_t *)malloc(r->tex_decode_cap);
+
+    const char *ver = (const char *)glGetString(GL_VERSION);
+    if (ver && ver[0] >= '0' && ver[0] <= '9') {
+        int maj = ver[0] - '0';
+        int min = (ver[1] == '.' && ver[2] >= '0' && ver[2] <= '9') ? (ver[2] - '0') : 0;
+        r->has_gl12_clamp = (maj > 1) || (maj == 1 && min >= 2);
+        r->has_gl14_mirror = (maj > 1) || (maj == 1 && min >= 4);
+    }
+
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 void bifrost_gl_shutdown(BifrostGlRenderer *r) {
     if (!r) return;
+    for (size_t i = 0u; i < BIFROST_PC_TEX_CACHE_LEN; i++) {
+        if (r->tex_cache[i].gl_tex != 0u) {
+            glDeleteTextures(1, &r->tex_cache[i].gl_tex);
+            r->tex_cache[i].gl_tex = 0u;
+            r->tex_cache[i].used = false;
+        }
+    }
+    if (r->tex_decode_rgba) {
+        free(r->tex_decode_rgba);
+        r->tex_decode_rgba = NULL;
+        r->tex_decode_cap = 0u;
+    }
     if (r->screen_tex != 0u) {
         glDeleteTextures(1, &r->screen_tex);
         r->screen_tex = 0u;
@@ -44,19 +76,128 @@ void bifrost_gl_shutdown(BifrostGlRenderer *r) {
     }
 }
 
+static GLint choose_wrap_mode(const BifrostGlRenderer *r, bool repeat, bool flip) {
+    if (repeat) {
+        if (flip && r->has_gl14_mirror) {
+            return GL_MIRRORED_REPEAT;
+        }
+        return GL_REPEAT;
+    }
+    return r->has_gl12_clamp ? GL_CLAMP_TO_EDGE : GL_CLAMP;
+}
+
+static GLuint lookup_or_upload_tex(
+    BifrostGlRenderer *r,
+    const BifrostTexMemory *tex_mem,
+    uint32_t teximage_param,
+    uint32_t pltt_base,
+    bool linear_filter
+) {
+    if (!r || !tex_mem || !r->tex_decode_rgba) {
+        return 0u;
+    }
+
+    BifrostTexInfo info;
+    bifrost_tex_parse_param(teximage_param, &info);
+    if (info.format == BIFROST_TEX_FMT_NONE) {
+        return 0u;
+    }
+
+    /* 1. Exact cache hit (keyed by teximage_param + pltt_base + VRAM/pltt generation) */
+    for (size_t i = 0u; i < BIFROST_PC_TEX_CACHE_LEN; i++) {
+        BifrostGlTexSlot *s = &r->tex_cache[i];
+        if (s->used &&
+            s->teximage_param == teximage_param &&
+            s->pltt_base      == pltt_base &&
+            s->tex_gen        == tex_mem->tex_gen &&
+            s->pltt_gen       == tex_mem->pltt_gen) {
+            s->last_used_frame = r->cache_frame;
+            glBindTexture(GL_TEXTURE_2D, s->gl_tex);
+            GLint flt = linear_filter ? GL_LINEAR : GL_NEAREST;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
+            return s->gl_tex;
+        }
+    }
+
+    /* 2. Decode DS texture into RGBA8 scratch */
+    if (!bifrost_tex_decode_rgba8(
+            tex_mem, teximage_param, pltt_base,
+            r->tex_decode_rgba, r->tex_decode_cap)) {
+        return 0u;
+    }
+
+    /* 3. Pick a free slot, stale same-param slot, or LRU slot */
+    size_t victim = 0u;
+    bool found = false;
+    for (size_t i = 0u; i < BIFROST_PC_TEX_CACHE_LEN; i++) {
+        if (!r->tex_cache[i].used) {
+            victim = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        uint32_t oldest = r->tex_cache[0].last_used_frame;
+        for (size_t i = 1u; i < BIFROST_PC_TEX_CACHE_LEN; i++) {
+            if (r->tex_cache[i].last_used_frame < oldest) {
+                oldest = r->tex_cache[i].last_used_frame;
+                victim = i;
+            }
+        }
+    }
+
+    BifrostGlTexSlot *dst = &r->tex_cache[victim];
+    if (!dst->used) {
+        r->cache_active_count++;
+    }
+    if (dst->gl_tex == 0u) {
+        glGenTextures(1, &dst->gl_tex);
+    }
+
+    dst->used            = true;
+    dst->teximage_param  = teximage_param;
+    dst->pltt_base       = pltt_base;
+    dst->tex_gen         = tex_mem->tex_gen;
+    dst->pltt_gen        = tex_mem->pltt_gen;
+    dst->last_used_frame = r->cache_frame;
+
+    glBindTexture(GL_TEXTURE_2D, dst->gl_tex);
+    GLint flt = linear_filter ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, choose_wrap_mode(r, info.repeat_s, info.flip_s));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, choose_wrap_mode(r, info.repeat_t, info.flip_t));
+    glTexImage2D(
+        GL_TEXTURE_2D, 0, GL_RGBA,
+        (GLsizei)info.width, (GLsizei)info.height,
+        0, GL_RGBA, GL_UNSIGNED_BYTE, r->tex_decode_rgba
+    );
+
+    return dst->gl_tex;
+}
+
 void bifrost_gl_render_3d(
     BifrostGlRenderer *r,
     const BifrostGxState *gx,
     const BifrostTriVertex *tris,
     size_t nverts,
+    const BifrostTexMemory *tex_mem,
+    const BifrostDrawBatch *batches,
+    size_t nbatches,
     BifrostAspectMode aspect,
-    bool wireframe
+    bool wireframe,
+    bool enable_textures,
+    bool linear_filter
 ) {
-    (void)r;
+    if (r) {
+        r->cache_frame++;
+    }
 
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
     glViewport(0, 0, BIFROST_PC_WIDTH, BIFROST_PC_HEIGHT);
@@ -103,22 +244,60 @@ void bifrost_gl_render_3d(
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_TRUE);
         glShadeModel(GL_SMOOTH);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
         if (wireframe) {
             glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
         }
 
-        /*
-         * Phase 3a hook: bind decoded GL_TEXTURE_2D and TexCoordArray here.
-         * Phase 3b hook: apply POLYGON_ATTR culling, alpha, and fog state.
-         */
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
         glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(BifrostTriVertex), &tris[0].x);
         glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(BifrostTriVertex), &tris[0].r);
-        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)nverts);
+        glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(BifrostTriVertex), &tris[0].u);
+
+        if (batches && nbatches > 0u) {
+            for (size_t b = 0u; b < nbatches; b++) {
+                const BifrostDrawBatch *batch = &batches[b];
+                if (batch->vert_count < 3u) {
+                    continue;
+                }
+                uint32_t fmt = (batch->teximage_param >> 26u) & 7u;
+                GLuint gl_tex = 0u;
+                if (enable_textures && !wireframe && fmt != BIFROST_TEX_FMT_NONE && tex_mem) {
+                    gl_tex = lookup_or_upload_tex(
+                        r, tex_mem, batch->teximage_param, batch->pltt_base, linear_filter
+                    );
+                }
+
+                if (gl_tex != 0u) {
+                    glEnable(GL_TEXTURE_2D);
+                    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                    glEnable(GL_ALPHA_TEST);
+                    glAlphaFunc(GL_GREATER, 0.0f);
+                    glEnable(GL_BLEND);
+                    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                } else {
+                    glDisable(GL_TEXTURE_2D);
+                    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+                    glDisable(GL_ALPHA_TEST);
+                    glDisable(GL_BLEND);
+                }
+
+                /* Phase 3b hook: apply POLYGON_ATTR culling, alpha, and fog state. */
+                glDrawArrays(GL_TRIANGLES, (GLint)batch->first_vert, (GLsizei)batch->vert_count);
+            }
+        } else {
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)nverts);
+        }
+
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, 0);
     }
 
     /* Phase 3c hook: orthographic 2D OAM/BG HUD composite pass */
@@ -148,6 +327,7 @@ void bifrost_gl_render_raw_vram(
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
     glViewport(0, 0, BIFROST_PC_WIDTH, BIFROST_PC_HEIGHT);

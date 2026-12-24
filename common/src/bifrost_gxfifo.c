@@ -107,19 +107,51 @@ size_t bifrost_gx_cmd_param_words(uint8_t cmd) {
     }
 }
 
+typedef struct {
+    BifrostDrawBatch *batches;
+    size_t            max_batches;
+    size_t            count;
+} BatchSink;
+
 static void emit_tri(
+    BifrostGxState *st,
     BifrostTriVertex *out_tris,
     size_t max_verts,
     size_t *out_count,
+    BatchSink *sink,
     const BifrostTriVertex *a,
     const BifrostTriVertex *b,
     const BifrostTriVertex *c
 ) {
-    if (*out_count + 3u <= max_verts) {
-        out_tris[*out_count + 0u] = *a;
-        out_tris[*out_count + 1u] = *b;
-        out_tris[*out_count + 2u] = *c;
-        *out_count += 3u;
+    if (*out_count + 3u > max_verts) {
+        return;
+    }
+
+    size_t start = *out_count;
+    out_tris[start + 0u] = *a;
+    out_tris[start + 1u] = *b;
+    out_tris[start + 2u] = *c;
+    *out_count = start + 3u;
+
+    if (sink && sink->batches && sink->max_batches > 0u) {
+        if (sink->count > 0u) {
+            BifrostDrawBatch *prev = &sink->batches[sink->count - 1u];
+            if (prev->teximage_param == st->teximage_param &&
+                prev->pltt_base      == st->pltt_base &&
+                prev->polygon_attr   == st->polygon_attr &&
+                (prev->first_vert + prev->vert_count) == (uint32_t)start) {
+                prev->vert_count += 3u;
+                return;
+            }
+        }
+        if (sink->count < sink->max_batches) {
+            BifrostDrawBatch *nb = &sink->batches[sink->count++];
+            nb->first_vert     = (uint32_t)start;
+            nb->vert_count     = 3u;
+            nb->teximage_param = st->teximage_param;
+            nb->pltt_base      = st->pltt_base;
+            nb->polygon_attr   = st->polygon_attr;
+        }
     }
 }
 
@@ -127,7 +159,8 @@ static void submit_current_vertex(
     BifrostGxState *st,
     BifrostTriVertex *out_tris,
     size_t max_verts,
-    size_t *out_count
+    size_t *out_count,
+    BatchSink *sink
 ) {
     if (!st->in_begin) {
         return;
@@ -139,6 +172,24 @@ static void submit_current_vertex(
     const float ly = st->cur_y;
     const float lz = st->cur_z;
 
+    float u_out = st->cur_u;
+    float v_out = st->cur_v;
+    uint32_t tex_fmt = (st->teximage_param >> 26u) & 7u;
+    if (tex_fmt != 0u) {
+        uint32_t tex_w = 8u << ((st->teximage_param >> 20u) & 7u);
+        uint32_t tex_h = 8u << ((st->teximage_param >> 23u) & 7u);
+        uint32_t coord_mode = (st->teximage_param >> 30u) & 3u;
+        float u_tx = st->cur_u;
+        float v_tx = st->cur_v;
+        if (coord_mode == 1u) {
+            const float *tm = st->tex_curr.m;
+            u_tx = st->cur_u * tm[0] + st->cur_v * tm[4] + tm[8]  + tm[12];
+            v_tx = st->cur_u * tm[1] + st->cur_v * tm[5] + tm[9]  + tm[13];
+        }
+        u_out = u_tx / (float)tex_w;
+        v_out = v_tx / (float)tex_h;
+    }
+
     BifrostTriVertex tv;
     tv.x = lx * m[0] + ly * m[4] + lz * m[8]  + m[12];
     tv.y = lx * m[1] + ly * m[5] + lz * m[9]  + m[13];
@@ -147,8 +198,8 @@ static void submit_current_vertex(
     tv.g = st->cur_g;
     tv.b = st->cur_b;
     tv.a = st->cur_a;
-    tv.u = st->cur_u;
-    tv.v = st->cur_v;
+    tv.u = u_out;
+    tv.v = v_out;
 
     uint32_t n = st->prim_vtx_count;
 
@@ -157,7 +208,7 @@ static void submit_current_vertex(
             uint32_t slot = n % 3u;
             st->staging[slot] = tv;
             if (slot == 2u) {
-                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &st->staging[2]);
+                emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[1], &st->staging[2]);
             }
             break;
         }
@@ -165,8 +216,8 @@ static void submit_current_vertex(
             uint32_t slot = n % 4u;
             st->staging[slot] = tv;
             if (slot == 3u) {
-                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &st->staging[2]);
-                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[2], &st->staging[3]);
+                emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[1], &st->staging[2]);
+                emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[2], &st->staging[3]);
             }
             break;
         }
@@ -175,9 +226,9 @@ static void submit_current_vertex(
                 st->staging[n] = tv;
             } else {
                 if ((n & 1u) == 0u) {
-                    emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &tv);
+                    emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[1], &tv);
                 } else {
-                    emit_tri(out_tris, max_verts, out_count, &st->staging[1], &st->staging[0], &tv);
+                    emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[1], &st->staging[0], &tv);
                 }
                 st->staging[0] = st->staging[1];
                 st->staging[1] = tv;
@@ -189,8 +240,8 @@ static void submit_current_vertex(
                 st->staging[n] = tv;
             } else if ((n & 1u) == 1u) {
                 /* Pair (v0=staging[0], v1=staging[1]) with (v2=staging[2], v3=tv) */
-                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &st->staging[1], &tv);
-                emit_tri(out_tris, max_verts, out_count, &st->staging[0], &tv, &st->staging[2]);
+                emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[1], &tv);
+                emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &tv, &st->staging[2]);
                 st->staging[0] = st->staging[2];
                 st->staging[1] = tv;
             } else {
@@ -217,7 +268,8 @@ static void execute_single_cmd(
     const uint32_t *p,
     BifrostTriVertex *out_tris,
     size_t max_verts,
-    size_t *out_count
+    size_t *out_count,
+    BatchSink *sink
 ) {
     switch (cmd) {
         case GX_CMD_NOP:
@@ -370,7 +422,7 @@ static void execute_single_cmd(
             st->cur_x = (float)vx * (1.0f / 4096.0f);
             st->cur_y = (float)vy * (1.0f / 4096.0f);
             st->cur_z = (float)vz * (1.0f / 4096.0f);
-            submit_current_vertex(st, out_tris, max_verts, out_count);
+            submit_current_vertex(st, out_tris, max_verts, out_count, sink);
             break;
         }
 
@@ -378,7 +430,7 @@ static void execute_single_cmd(
             st->cur_x = sign_extend_10bit(p[0],       1.0f / 64.0f);
             st->cur_y = sign_extend_10bit(p[0] >> 10, 1.0f / 64.0f);
             st->cur_z = sign_extend_10bit(p[0] >> 20, 1.0f / 64.0f);
-            submit_current_vertex(st, out_tris, max_verts, out_count);
+            submit_current_vertex(st, out_tris, max_verts, out_count, sink);
             break;
         }
 
@@ -387,7 +439,7 @@ static void execute_single_cmd(
             int16_t vy = (int16_t)((p[0] >> 16) & 0xFFFFu);
             st->cur_x = (float)vx * (1.0f / 4096.0f);
             st->cur_y = (float)vy * (1.0f / 4096.0f);
-            submit_current_vertex(st, out_tris, max_verts, out_count);
+            submit_current_vertex(st, out_tris, max_verts, out_count, sink);
             break;
         }
 
@@ -396,7 +448,7 @@ static void execute_single_cmd(
             int16_t vz = (int16_t)((p[0] >> 16) & 0xFFFFu);
             st->cur_x = (float)vx * (1.0f / 4096.0f);
             st->cur_z = (float)vz * (1.0f / 4096.0f);
-            submit_current_vertex(st, out_tris, max_verts, out_count);
+            submit_current_vertex(st, out_tris, max_verts, out_count, sink);
             break;
         }
 
@@ -405,7 +457,7 @@ static void execute_single_cmd(
             int16_t vz = (int16_t)((p[0] >> 16) & 0xFFFFu);
             st->cur_y = (float)vy * (1.0f / 4096.0f);
             st->cur_z = (float)vz * (1.0f / 4096.0f);
-            submit_current_vertex(st, out_tris, max_verts, out_count);
+            submit_current_vertex(st, out_tris, max_verts, out_count, sink);
             break;
         }
 
@@ -413,7 +465,7 @@ static void execute_single_cmd(
             st->cur_x += sign_extend_10bit(p[0],       1.0f / 4096.0f);
             st->cur_y += sign_extend_10bit(p[0] >> 10, 1.0f / 4096.0f);
             st->cur_z += sign_extend_10bit(p[0] >> 20, 1.0f / 4096.0f);
-            submit_current_vertex(st, out_tris, max_verts, out_count);
+            submit_current_vertex(st, out_tris, max_verts, out_count, sink);
             break;
         }
 
@@ -456,16 +508,27 @@ static void execute_single_cmd(
     }
 }
 
-size_t bifrost_gx_execute(
+size_t bifrost_gx_execute_batched(
     BifrostGxState *st,
     const uint32_t *words,
     size_t word_count,
     BifrostTriVertex *out_tris,
-    size_t max_tris_verts
+    size_t max_tris_verts,
+    BifrostDrawBatch *out_batches,
+    size_t max_batches,
+    size_t *out_batch_count
 ) {
+    if (out_batch_count) {
+        *out_batch_count = 0u;
+    }
     if (!st || (!words && word_count > 0u)) {
         return 0;
     }
+
+    BatchSink sink;
+    sink.batches     = out_batches;
+    sink.max_batches = max_batches;
+    sink.count       = 0u;
 
     size_t out_count = 0;
     size_t idx = 0;
@@ -479,14 +542,28 @@ size_t bifrost_gx_execute(
             }
             size_t nparams = bifrost_gx_cmd_param_words(cmd);
             if (idx + nparams > word_count) {
+                if (out_batch_count) *out_batch_count = sink.count;
                 return out_count; /* Truncated stream guard */
             }
-            execute_single_cmd(st, cmd, &words[idx], out_tris, max_tris_verts, &out_count);
+            execute_single_cmd(st, cmd, &words[idx], out_tris, max_tris_verts, &out_count, &sink);
             idx += nparams;
         }
     }
 
+    if (out_batch_count) {
+        *out_batch_count = sink.count;
+    }
     return out_count;
+}
+
+size_t bifrost_gx_execute(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts
+) {
+    return bifrost_gx_execute_batched(st, words, word_count, out_tris, max_tris_verts, NULL, 0u, NULL);
 }
 
 void bifrost_gx_get_pica_projection(
@@ -634,6 +711,25 @@ void bifrost_gxw_mtx_rot_xyz_deg(BifrostGxWriter *w, float rx_deg, float ry_deg,
 
 void bifrost_gxw_polygon_attr(BifrostGxWriter *w, uint32_t attr) {
     bifrost_gxw_cmd(w, GX_CMD_POLYGON_ATTR, &attr, 1);
+}
+
+void bifrost_gxw_teximage_param(BifrostGxWriter *w, uint32_t param) {
+    bifrost_gxw_cmd(w, GX_CMD_TEXIMAGE_PARAM, &param, 1);
+}
+
+void bifrost_gxw_pltt_base(BifrostGxWriter *w, uint32_t pltt_base) {
+    bifrost_gxw_cmd(w, GX_CMD_PLTT_BASE, &pltt_base, 1);
+}
+
+void bifrost_gxw_texcoord(BifrostGxWriter *w, float s_texels, float t_texels) {
+    int32_t s_fx = (int32_t)(s_texels * 16.0f);
+    int32_t t_fx = (int32_t)(t_texels * 16.0f);
+    if (s_fx < -32768) s_fx = -32768;
+    if (s_fx >  32767) s_fx =  32767;
+    if (t_fx < -32768) t_fx = -32768;
+    if (t_fx >  32767) t_fx =  32767;
+    uint32_t p = ((uint32_t)(uint16_t)s_fx) | (((uint32_t)(uint16_t)t_fx) << 16u);
+    bifrost_gxw_cmd(w, GX_CMD_TEXCOORD, &p, 1);
 }
 
 void bifrost_gxw_begin(BifrostGxWriter *w, uint32_t prim_type) {

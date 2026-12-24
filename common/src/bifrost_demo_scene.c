@@ -1,4 +1,32 @@
 #include "bifrost_demo_scene.h"
+#include "bifrost_texture.h"
+
+/* Demo texture VRAM & Palette layout used by BIFROST_SCENE_TEXTURED_GALLERY */
+#define DEMO_TEX_4BPP_VRAM     0x00000u
+#define DEMO_TEX_4BPP_PLTT     0x00000u
+#define DEMO_TEX_4X4_VRAM      0x01000u
+#define DEMO_TEX_4X4_IDX_VRAM  0x20800u /* Slot 1 index for 0x01000: 0x20000 + (0x1000>>1) */
+#define DEMO_TEX_4X4_PLTT      0x00100u
+#define DEMO_TEX_A3I5_VRAM     0x02000u
+#define DEMO_TEX_A3I5_PLTT     0x00200u
+#define DEMO_TEX_A5I3_VRAM     0x02400u
+#define DEMO_TEX_A5I3_PLTT     0x00300u
+#define DEMO_TEX_2BPP_VRAM     0x02800u
+#define DEMO_TEX_2BPP_PLTT     0x00400u /* pltt_base = 0x0080 (0x0080 << 3 = 0x0400) */
+#define DEMO_TEX_DIRECT_VRAM   0x02C00u
+#define DEMO_TEX_8BPP_VRAM     0x03000u
+#define DEMO_TEX_8BPP_PLTT     0x00500u
+
+static inline uint16_t pack_bgr555(uint8_t r8, uint8_t g8, uint8_t b8) {
+    return (uint16_t)((uint16_t)(r8 >> 3u) |
+                      ((uint16_t)(g8 >> 3u) << 5u) |
+                      ((uint16_t)(b8 >> 3u) << 10u));
+}
+
+static inline void store_le16(uint8_t *dst, uint16_t val) {
+    dst[0] = (uint8_t)(val & 0xFFu);
+    dst[1] = (uint8_t)((val >> 8u) & 0xFFu);
+}
 
 typedef struct {
     float x, y, z;
@@ -77,10 +105,11 @@ static const DemoQuadVert s_mini_pyramid_tris[12] = {
 
 const char *bifrost_demo_scene_name(BifrostDemoSceneId scene_id) {
     switch (scene_id) {
-        case BIFROST_SCENE_CUBE_PYRAMID:   return "Cube+Pyramid";
-        case BIFROST_SCENE_STRESS_GRID:    return "3x3 Stress Grid";
-        case BIFROST_SCENE_ASPECT_FRAMING: return "Aspect Framing";
-        default:                           return "Unknown";
+        case BIFROST_SCENE_CUBE_PYRAMID:     return "Cube+Pyramid";
+        case BIFROST_SCENE_STRESS_GRID:      return "3x3 Stress Grid";
+        case BIFROST_SCENE_ASPECT_FRAMING:   return "Aspect Framing";
+        case BIFROST_SCENE_TEXTURED_GALLERY: return "Textured Gallery";
+        default:                             return "Unknown";
     }
 }
 
@@ -158,6 +187,304 @@ static void build_scene_stress_grid(BifrostGxWriter *w, float angle_deg) {
     }
 }
 
+static void emit_textured_quad(
+    BifrostGxWriter *w,
+    float x, float y, float z,
+    float half_w, float half_h,
+    uint32_t tex_param, uint32_t pltt_base,
+    float s_max, float t_max
+) {
+    bifrost_gxw_teximage_param(w, tex_param);
+    bifrost_gxw_pltt_base(w, pltt_base);
+    bifrost_gxw_begin(w, GX_PRIM_QUADS);
+    bifrost_gxw_color_rgb8(w, 255, 255, 255);
+    bifrost_gxw_texcoord(w, 0.0f,  t_max); bifrost_gxw_vtx16(w, x - half_w, y - half_h, z);
+    bifrost_gxw_texcoord(w, s_max, t_max); bifrost_gxw_vtx16(w, x + half_w, y - half_h, z);
+    bifrost_gxw_texcoord(w, s_max, 0.0f);  bifrost_gxw_vtx16(w, x + half_w, y + half_h, z);
+    bifrost_gxw_texcoord(w, 0.0f,  0.0f);  bifrost_gxw_vtx16(w, x - half_w, y + half_h, z);
+    bifrost_gxw_end(w);
+}
+
+static void build_scene_textured_gallery(BifrostGxWriter *w, float angle_deg) {
+    /* 1. Center spinning cube with 16x16 4bpp repeating texture (2x2 tiling) */
+    uint32_t p_4bpp = bifrost_tex_make_param(
+        DEMO_TEX_4BPP_VRAM, 16u, 16u, BIFROST_TEX_FMT_16COLOR,
+        BIFROST_TEX_FLAG_REPEAT_S | BIFROST_TEX_FLAG_REPEAT_T
+    );
+
+    bifrost_gxw_mtx_push(w);
+    bifrost_gxw_mtx_trans(w, 0.0f, 0.0f, -3.9f);
+    bifrost_gxw_mtx_rot_xyz_deg(w, angle_deg, angle_deg * 0.75f, 0.0f);
+    bifrost_gxw_teximage_param(w, p_4bpp);
+    bifrost_gxw_pltt_base(w, DEMO_TEX_4BPP_PLTT >> 4u);
+
+    bifrost_gxw_begin(w, GX_PRIM_QUADS);
+    bifrost_gxw_color_rgb8(w, 255, 255, 255);
+    for (int i = 0; i < 24; i++) {
+        int corner = i & 3;
+        float s = (corner == 1 || corner == 2) ? 32.0f : 0.0f;
+        float t = (corner == 2 || corner == 3) ? 0.0f  : 32.0f;
+        bifrost_gxw_texcoord(w, s, t);
+        bifrost_gxw_vtx16(w, s_cube_quads[i].x * 0.72f, s_cube_quads[i].y * 0.72f, s_cube_quads[i].z * 0.72f);
+    }
+    bifrost_gxw_end(w);
+    bifrost_gxw_mtx_pop(w, 1);
+
+    /* 2. Surrounding gallery quads exercising every remaining DS texture format */
+    const float gz = -4.0f;
+
+    /* Top-left: 4COLOR 2bpp (pltt_base << 3 + color0 transparent) */
+    uint32_t p_2bpp = bifrost_tex_make_param(
+        DEMO_TEX_2BPP_VRAM, 16u, 16u, BIFROST_TEX_FMT_4COLOR,
+        BIFROST_TEX_FLAG_COLOR0_TRANSP
+    );
+    emit_textured_quad(w, -2.15f,  1.15f, gz, 0.56f, 0.56f, p_2bpp, DEMO_TEX_2BPP_PLTT >> 3u, 16.0f, 16.0f);
+
+    /* Mid-left: 4x4 compressed (modes 0, 1, 2, 3) */
+    uint32_t p_4x4 = bifrost_tex_make_param(
+        DEMO_TEX_4X4_VRAM, 16u, 16u, BIFROST_TEX_FMT_4X4, 0u
+    );
+    emit_textured_quad(w, -2.15f,  0.00f, gz, 0.56f, 0.56f, p_4x4, DEMO_TEX_4X4_PLTT >> 4u, 16.0f, 16.0f);
+
+    /* Bottom-left: DIRECT16 ABGR1555 cutout */
+    uint32_t p_dir = bifrost_tex_make_param(
+        DEMO_TEX_DIRECT_VRAM, 16u, 16u, BIFROST_TEX_FMT_DIRECT16, 0u
+    );
+    emit_textured_quad(w, -2.15f, -1.15f, gz, 0.56f, 0.56f, p_dir, 0u, 16.0f, 16.0f);
+
+    /* Top-right: A3I5 translucent badge */
+    uint32_t p_a3i5 = bifrost_tex_make_param(
+        DEMO_TEX_A3I5_VRAM, 16u, 16u, BIFROST_TEX_FMT_A3I5, 0u
+    );
+    emit_textured_quad(w,  2.15f,  1.15f, gz, 0.56f, 0.56f, p_a3i5, DEMO_TEX_A3I5_PLTT >> 4u, 16.0f, 16.0f);
+
+    /* Mid-right: 256COLOR 8bpp spectrum (color0 transparent) */
+    uint32_t p_8bpp = bifrost_tex_make_param(
+        DEMO_TEX_8BPP_VRAM, 16u, 16u, BIFROST_TEX_FMT_256COLOR,
+        BIFROST_TEX_FLAG_COLOR0_TRANSP
+    );
+    emit_textured_quad(w,  2.15f,  0.00f, gz, 0.56f, 0.56f, p_8bpp, DEMO_TEX_8BPP_PLTT >> 4u, 16.0f, 16.0f);
+
+    /* Bottom-right: A5I3 smooth 5-bit alpha ramp */
+    uint32_t p_a5i3 = bifrost_tex_make_param(
+        DEMO_TEX_A5I3_VRAM, 16u, 16u, BIFROST_TEX_FMT_A5I3, 0u
+    );
+    emit_textured_quad(w,  2.15f, -1.15f, gz, 0.56f, 0.56f, p_a5i3, DEMO_TEX_A5I3_PLTT >> 4u, 16.0f, 16.0f);
+}
+
+size_t bifrost_build_demo_tex_delta(uint8_t *out_delta, size_t max_bytes) {
+    if (!out_delta) return 0u;
+    size_t off = 0u;
+
+    /* 1. 16x16 4bpp (FMT 3): crisp Bifröst tiled rune/check pattern */
+    {
+        uint8_t pix[128];
+        uint8_t pal[32];
+        static const uint16_t k_pal[8] = {
+            0x0000u, /* 0 unused */
+            0x7C60u, /* 1 deep blue */
+            0x7EC8u, /* 2 cyan */
+            0x035Fu, /* 3 gold */
+            0x7FFFu, /* 4 white */
+            0x7C1Fu, /* 5 magenta */
+            0x284Au, /* 6 slate */
+            0x03E0u  /* 7 green */
+        };
+        for (int i = 0; i < 8; i++) store_le16(&pal[i * 2], k_pal[i]);
+        for (int i = 8; i < 16; i++) store_le16(&pal[i * 2], 0x7FFFu);
+
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x += 2) {
+                uint8_t c0, c1;
+                for (int k = 0; k < 2; k++) {
+                    int px = x + k;
+                    uint8_t c = ((px ^ y) & 4) ? 1u : 6u;
+                    if (px == 0 || y == 0 || px == 15 || y == 15) c = 3u;
+                    else if (px == y || (px + y) == 15) c = 2u;
+                    else if (px >= 6 && px <= 9 && y >= 6 && y <= 9) c = 4u;
+                    if (k == 0) c0 = c; else c1 = c;
+                }
+                pix[(y * 16 + x) >> 1] = (uint8_t)(c0 | (c1 << 4u));
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_4BPP_VRAM, pix, sizeof(pix), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_PLTT, DEMO_TEX_4BPP_PLTT, pal, sizeof(pal), 0u);
+        if (!off) return 0u;
+    }
+
+    /* 2. 16x16 4x4 compressed (FMT 5): exercises modes 0, 1, 2, 3 across quadrants */
+    {
+        uint8_t texels[64];
+        uint8_t idx_tab[32];
+        uint8_t pal[64];
+
+        /* 4 palettes (each 8 bytes = 2 units of 4 bytes) */
+        /* Mode 0 (top-left): red, yellow, blue, transparent */
+        store_le16(&pal[0],  pack_bgr555(255,  50,  50));
+        store_le16(&pal[2],  pack_bgr555(255, 220,  40));
+        store_le16(&pal[4],  pack_bgr555( 50, 120, 255));
+        store_le16(&pal[6],  0u);
+        /* Mode 1 (top-right): green, cyan, half blend, transparent */
+        store_le16(&pal[8],  pack_bgr555( 40, 240,  80));
+        store_le16(&pal[10], pack_bgr555( 40, 220, 255));
+        store_le16(&pal[12], 0u);
+        store_le16(&pal[14], 0u);
+        /* Mode 2 (bottom-left): 4 explicit purple->pink->white->navy colors */
+        store_le16(&pal[16], pack_bgr555(120,  40, 220));
+        store_le16(&pal[18], pack_bgr555(220,  60, 200));
+        store_le16(&pal[20], pack_bgr555(255, 220, 255));
+        store_le16(&pal[22], pack_bgr555( 30,  30,  90));
+        /* Mode 3 (bottom-right): orange <-> teal 5:3 / 3:5 interpolation */
+        store_le16(&pal[24], pack_bgr555(255, 130,  20));
+        store_le16(&pal[26], pack_bgr555( 20, 210, 200));
+        store_le16(&pal[28], 0u);
+        store_le16(&pal[30], 0u);
+
+        for (int by = 0; by < 4; by++) {
+            for (int bx = 0; bx < 4; bx++) {
+                int bi = by * 4 + bx;
+                uint16_t mode = (uint16_t)((by >= 2 ? 2 : 0) | (bx >= 2 ? 1 : 0));
+                uint16_t pal_off_4b = (uint16_t)(mode * 2u); /* 8 B per palette */
+                store_le16(&idx_tab[bi * 2], (uint16_t)((mode << 14u) | pal_off_4b));
+                texels[bi * 4 + 0] = 0xE4u; /* 0,1,2,3 */
+                texels[bi * 4 + 1] = 0xB1u; /* 1,0,3,2 */
+                texels[bi * 4 + 2] = 0x4Eu; /* 2,3,0,1 */
+                texels[bi * 4 + 3] = 0x1Bu; /* 3,2,1,0 */
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_4X4_VRAM, texels, sizeof(texels), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_4X4_IDX_VRAM, idx_tab, sizeof(idx_tab), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_PLTT, DEMO_TEX_4X4_PLTT, pal, sizeof(pal), 0u);
+        if (!off) return 0u;
+    }
+
+    /* 3. 16x16 A3I5 (FMT 1): translucent striped cyan/magenta badge */
+    {
+        uint8_t pix[256];
+        uint8_t pal[64];
+        for (int i = 0; i < 32; i++) {
+            uint8_t r = (uint8_t)((i & 1) ? 255 : 40);
+            uint8_t g = (uint8_t)(80 + i * 5);
+            uint8_t b = (uint8_t)(255 - i * 4);
+            store_le16(&pal[i * 2], pack_bgr555(r, g, b));
+        }
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                uint8_t idx = (uint8_t)((x + y) & 31);
+                uint8_t a3 = (uint8_t)((y >> 1) & 7); /* 0 at top -> 7 at bottom */
+                pix[y * 16 + x] = (uint8_t)(idx | (a3 << 5u));
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_A3I5_VRAM, pix, sizeof(pix), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_PLTT, DEMO_TEX_A3I5_PLTT, pal, sizeof(pal), 0u);
+        if (!off) return 0u;
+    }
+
+    /* 4. 16x16 A5I3 (FMT 6): smooth 5-bit alpha fade ramp */
+    {
+        uint8_t pix[256];
+        uint8_t pal[16];
+        store_le16(&pal[0],  pack_bgr555(255, 190,  40));
+        store_le16(&pal[2],  pack_bgr555(255, 120,  40));
+        store_le16(&pal[4],  pack_bgr555(255,  70, 110));
+        store_le16(&pal[6],  pack_bgr555(255, 255, 255));
+        for (int i = 4; i < 8; i++) store_le16(&pal[i * 2], pack_bgr555(255, 220, 80));
+
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                uint8_t idx = (uint8_t)((y >> 2) & 3);
+                uint8_t a5 = (uint8_t)((x * 31) / 15);
+                pix[y * 16 + x] = (uint8_t)(idx | (a5 << 3u));
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_A5I3_VRAM, pix, sizeof(pix), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_PLTT, DEMO_TEX_A5I3_PLTT, pal, sizeof(pal), 0u);
+        if (!off) return 0u;
+    }
+
+    /* 5. 16x16 4COLOR 2bpp (FMT 2, pltt_base << 3, color0_transparent): diamond icon */
+    {
+        uint8_t pix[64];
+        uint8_t pal[8];
+        store_le16(&pal[0], 0x0000u); /* transparent */
+        store_le16(&pal[2], pack_bgr555( 40, 240,  90));
+        store_le16(&pal[4], pack_bgr555(255, 240,  50));
+        store_le16(&pal[6], pack_bgr555(255, 255, 255));
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x += 4) {
+                uint8_t packed = 0u;
+                for (int k = 0; k < 4; k++) {
+                    int px = x + k;
+                    int dist = (px > 7 ? px - 8 : 7 - px) + (y > 7 ? y - 8 : 7 - y);
+                    uint8_t c = 0u;
+                    if (dist <= 2) c = 3u;
+                    else if (dist <= 5) c = 2u;
+                    else if (dist <= 7) c = 1u;
+                    packed |= (uint8_t)(c << (k * 2));
+                }
+                pix[(y * 16 + x) >> 2] = packed;
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_2BPP_VRAM, pix, sizeof(pix), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_PLTT, DEMO_TEX_2BPP_PLTT, pal, sizeof(pal), 0u);
+        if (!off) return 0u;
+    }
+
+    /* 6. 16x16 DIRECT16 (FMT 7): ABGR1555 checkerboard + transparent center diamond */
+    {
+        uint8_t pix[512];
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                int dist = (x > 7 ? x - 8 : 7 - x) + (y > 7 ? y - 8 : 7 - y);
+                uint16_t c = 0u;
+                if (dist > 2) {
+                    uint8_t r = (uint8_t)(x * 16);
+                    uint8_t g = (uint8_t)(y * 16);
+                    uint8_t b = (uint8_t)(((x ^ y) & 2) ? 240 : 40);
+                    c = (uint16_t)(0x8000u | pack_bgr555(r, g, b));
+                }
+                store_le16(&pix[(y * 16 + x) * 2], c);
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_DIRECT_VRAM, pix, sizeof(pix), 0u);
+        if (!off) return 0u;
+    }
+
+    /* 7. 16x16 256COLOR 8bpp (FMT 4, color0_transparent): rainbow grid */
+    {
+        uint8_t pix[256];
+        uint8_t pal[512];
+        store_le16(&pal[0], 0x0000u);
+        for (int i = 1; i < 256; i++) {
+            uint8_t r = (uint8_t)((i * 16) & 255);
+            uint8_t g = (uint8_t)(i & 240);
+            uint8_t b = (uint8_t)(255 - ((r + g) >> 1));
+            store_le16(&pal[i * 2], pack_bgr555(r, g, b));
+        }
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                if (x == 0 || y == 0 || x == 15 || y == 15) {
+                    pix[y * 16 + x] = 0u; /* transparent border */
+                } else {
+                    pix[y * 16 + x] = (uint8_t)(y * 16 + x);
+                }
+            }
+        }
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_VRAM, DEMO_TEX_8BPP_VRAM, pix, sizeof(pix), 0u);
+        if (!off) return 0u;
+        off = bifrost_tex_delta_append(out_delta, max_bytes, off, BIFROST_TEX_BANK_PLTT, DEMO_TEX_8BPP_PLTT, pal, sizeof(pal), 0u);
+        if (!off) return 0u;
+    }
+
+    return off;
+}
+
 static void build_scene_aspect_framing(BifrostGxWriter *w, float angle_deg) {
     /*
      * At FOV=60 deg, z=-4.0:
@@ -222,6 +549,9 @@ size_t bifrost_build_demo_scene(
             break;
         case BIFROST_SCENE_ASPECT_FRAMING:
             build_scene_aspect_framing(&w, angle_deg);
+            break;
+        case BIFROST_SCENE_TEXTURED_GALLERY:
+            build_scene_textured_gallery(&w, angle_deg);
             break;
         case BIFROST_SCENE_CUBE_PYRAMID:
         default:

@@ -47,8 +47,16 @@ typedef enum {
     BIFROST_PKT_TEX_DELTA  = 0x02, /* Phase 2 (Reserved): Dirty Texture/Pltt block */
     BIFROST_PKT_OAM_HUD    = 0x03, /* Phase 2 (Reserved): Top-Screen 2D OAM/BG HUD */
     BIFROST_PKT_DISPCAP    = 0x04, /* Phase 2 (Reserved): DISPCAPCNT render-to-tex */
+    BIFROST_PKT_BUNDLE     = 0x05, /* Phase 3a: Framed container of sub-packets    */
     BIFROST_PKT_DIAG_PING  = 0x7F  /* LGYFB1 link self-test payload                */
 } BifrostPacketType;
+
+/* 4-byte-aligned sub-packet header used inside BIFROST_PKT_BUNDLE (0x05) */
+typedef struct {
+    uint8_t  pkt_type;      /* BifrostPacketType (e.g. TEX_DELTA, GXFIFO)       */
+    uint8_t  flags;         /* Sub-packet flags (reserved, 0)                   */
+    uint16_t len;           /* Exact byte length of payload (padded to 4 B)     */
+} BifrostSubPacketHeader;   /* 4 bytes exact                                    */
 
 typedef enum {
     BIFROST_FLAG_FRAME_END       = (1u << 0), /* Triggers buffer swap on consumer */
@@ -157,6 +165,31 @@ BifrostStatus bifrost_decode_morton_rgba8_frame(
     BifrostPacketHeader *out_hdr,
     void *out_payload,
     size_t max_payload_len
+);
+
+/*
+ * BIFROST_PKT_BUNDLE (0x05) helpers.
+ * Each sub-packet is padded to a 4-byte boundary so nested GXFIFO streams
+ * remain naturally 4-byte aligned.
+ *   append: returns new byte offset on success, or 0 on overflow/invalid arg.
+ *   next  : advances *cursor and returns true while sub-packets remain.
+ */
+size_t bifrost_bundle_append(
+    uint8_t *buf,
+    size_t cap,
+    size_t cur_offset,
+    uint8_t pkt_type,
+    uint8_t flags,
+    const void *data,
+    uint16_t len
+);
+
+bool bifrost_bundle_next(
+    const uint8_t *buf,
+    size_t total_len,
+    size_t *cursor,
+    BifrostSubPacketHeader *out_hdr,
+    const uint8_t **out_data
 );
 
 #ifdef __cplusplus

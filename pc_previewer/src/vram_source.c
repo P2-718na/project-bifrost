@@ -291,14 +291,48 @@ bool bifrost_src_get_frame(
         }
 
         memset(out_vram, 0, BIFROST_VRAM_BYTE_SIZE);
-        BifrostStatus st = bifrost_encode_vram_frame(
-            out_vram,
-            BIFROST_PKT_GXFIFO,
-            flags,
-            frame_id,
-            src->tx_words,
-            (uint16_t)(word_len * sizeof(uint32_t))
-        );
+        BifrostStatus st;
+        if (scene_id == BIFROST_SCENE_TEXTURED_GALLERY) {
+            size_t delta_len = bifrost_build_demo_tex_delta(
+                src->tex_delta_buf, sizeof(src->tex_delta_buf)
+            );
+            size_t boff = 0u;
+            if (delta_len > 0u) {
+                boff = bifrost_bundle_append(
+                    src->bundle_buf, sizeof(src->bundle_buf), boff,
+                    BIFROST_PKT_TEX_DELTA, 0u,
+                    src->tex_delta_buf, (uint16_t)delta_len
+                );
+            }
+            if (boff == 0u && delta_len > 0u) {
+                return false;
+            }
+            boff = bifrost_bundle_append(
+                src->bundle_buf, sizeof(src->bundle_buf), boff,
+                BIFROST_PKT_GXFIFO, 0u,
+                src->tx_words, (uint16_t)(word_len * sizeof(uint32_t))
+            );
+            if (boff == 0u) {
+                return false;
+            }
+            st = bifrost_encode_vram_frame(
+                out_vram,
+                BIFROST_PKT_BUNDLE,
+                flags,
+                frame_id,
+                src->bundle_buf,
+                (uint16_t)boff
+            );
+        } else {
+            st = bifrost_encode_vram_frame(
+                out_vram,
+                BIFROST_PKT_GXFIFO,
+                flags,
+                frame_id,
+                src->tx_words,
+                (uint16_t)(word_len * sizeof(uint32_t))
+            );
+        }
         if (st != BIFROST_OK) {
             return false;
         }

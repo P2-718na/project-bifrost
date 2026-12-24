@@ -4,6 +4,7 @@
 #include <math.h>
 #include "bifrost_protocol.h"
 #include "bifrost_gxfifo.h"
+#include "bifrost_texture.h"
 #include "bifrost_demo_scene.h"
 
 #define ASSERT_TRUE(cond, msg) do { \
@@ -284,12 +285,206 @@ static int test_morton_rgba8_codec(void) {
     return 0;
 }
 
+static int test_bundle_and_tex_delta_and_formats(void) {
+    static BifrostTexMemory mem;
+    static uint8_t cur_vram[8192];
+    static uint8_t shd_vram[8192];
+    static uint8_t delta[16384];
+    static uint8_t bundle[24576];
+    static uint8_t rgba[16 * 16 * 4];
+    static uint32_t tx_words[1024];
+    static uint16_t vram_a[BIFROST_VRAM_PIXELS];
+    static uint32_t morton[BIFROST_VRAM_PIXELS];
+    static uint8_t rx_bundle[24576];
+
+    bifrost_tex_mem_init(&mem);
+
+    /* 1. BIFROST_PKT_BUNDLE append + 4-byte alignment + iterate */
+    const uint8_t odd_bytes[3] = { 0x11u, 0x22u, 0x33u };
+    const uint32_t aligned_word = 0xDEADBEEFu;
+    size_t boff = 0u;
+    boff = bifrost_bundle_append(bundle, sizeof(bundle), boff, BIFROST_PKT_TEX_DELTA, 0u, odd_bytes, 3u);
+    ASSERT_TRUE(boff == 8u, "3-byte sub-packet must pad to 8 bytes (4 hdr + 4 data)");
+    boff = bifrost_bundle_append(bundle, sizeof(bundle), boff, BIFROST_PKT_GXFIFO, 1u, &aligned_word, 4u);
+    ASSERT_TRUE(boff == 16u, "Second sub-packet must end at offset 16");
+
+    size_t cur = 0u;
+    BifrostSubPacketHeader sh;
+    const uint8_t *sd = NULL;
+    ASSERT_TRUE(bifrost_bundle_next(bundle, boff, &cur, &sh, &sd), "Must read sub-packet 0");
+    ASSERT_TRUE(sh.pkt_type == BIFROST_PKT_TEX_DELTA && sh.len == 3u, "Sub-packet 0 mismatch");
+    ASSERT_TRUE(memcmp(sd, odd_bytes, 3u) == 0, "Sub-packet 0 bytes mismatch");
+    ASSERT_TRUE(bifrost_bundle_next(bundle, boff, &cur, &sh, &sd), "Must read sub-packet 1");
+    ASSERT_TRUE(sh.pkt_type == BIFROST_PKT_GXFIFO && sh.flags == 1u && sh.len == 4u, "Sub-packet 1 mismatch");
+    ASSERT_TRUE((((uintptr_t)sd) & 3u) == 0u || memcmp(sd, &aligned_word, 4u) == 0, "Sub-packet 1 value mismatch");
+    ASSERT_TRUE(!bifrost_bundle_next(bundle, boff, &cur, &sh, &sd), "Bundle must terminate cleanly");
+
+    /* 2. 4 KB block differ + CLEAR flag */
+    memset(cur_vram, 0, sizeof(cur_vram));
+    memset(shd_vram, 0, sizeof(shd_vram));
+    cur_vram[4096 + 5] = 0xABu;
+    size_t emitted = 0u;
+    size_t dlen = bifrost_tex_diff_4kb_blocks(delta, sizeof(delta), BIFROST_TEX_BANK_VRAM, cur_vram, shd_vram, sizeof(cur_vram), &emitted);
+    ASSERT_TRUE(emitted == 1u && dlen == sizeof(BifrostTexDeltaChunk) + 4096u, "Diff must emit exactly 1 dirty 4KB block");
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, delta, dlen) == 1, "Apply dirty 4KB block");
+    ASSERT_TRUE(mem.tex_vram[4096 + 5] == 0xABu && mem.tex_gen == 2u, "Dirty block byte & tex_gen update");
+
+    /* Zero out block -> diff must emit compact CLEAR chunk (0 data bytes) */
+    cur_vram[4096 + 5] = 0x00u;
+    dlen = bifrost_tex_diff_4kb_blocks(delta, sizeof(delta), BIFROST_TEX_BANK_VRAM, cur_vram, shd_vram, sizeof(cur_vram), &emitted);
+    ASSERT_TRUE(emitted == 1u && dlen == sizeof(BifrostTexDeltaChunk), "Clear block must emit header-only chunk");
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, delta, dlen) == 1, "Apply CLEAR chunk");
+    ASSERT_TRUE(mem.tex_vram[4096 + 5] == 0x00u && mem.tex_gen == 3u, "CLEAR chunk must zero byte & bump tex_gen");
+
+    /* Bounds-check rejection on OOB delta chunk */
+    BifrostTexDeltaChunk bad_ch = { BIFROST_TEX_VRAM_SIZE, 16u, BIFROST_TEX_BANK_VRAM, 0u };
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, &bad_ch, sizeof(bad_ch)) < 0, "OOB chunk must be rejected");
+
+    /* 3. Verify all 7 active DS texture formats */
+    bifrost_tex_mem_init(&mem);
+    /* Write pure red (0x001F), pure green (0x03E0), pure blue (0x7C00), white (0x7FFF) into palette */
+    const uint16_t red5 = 0x001Fu, grn5 = 0x03E0u, blu5 = 0x7C00u, wht5 = 0x7FFFu;
+    /* A3I5 (fmt 1): idx=1 (green), a3=4 -> a5=(4<<2)|(4>>1)=18 -> a8=(18<<3)|(18>>2)=148 */
+    mem.pltt_vram[2] = (uint8_t)(grn5 & 0xFFu); mem.pltt_vram[3] = (uint8_t)(grn5 >> 8u);
+    mem.tex_vram[0] = (uint8_t)((4u << 5u) | 1u);
+    uint32_t tp = bifrost_tex_make_param(0u, 8u, 8u, BIFROST_TEX_FMT_A3I5, 0u);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 0u, rgba, sizeof(rgba)), "Decode A3I5");
+    ASSERT_TRUE(rgba[0] == 0u && rgba[1] == 255u && rgba[2] == 0u && rgba[3] == 148u, "A3I5 texel 0 mismatch");
+
+    /* 4COLOR 2bpp (fmt 2) with pltt_base=2 (byte 0x10 via <<3) + color0_transparent */
+    mem.pltt_vram[0x12] = (uint8_t)(blu5 & 0xFFu); mem.pltt_vram[0x13] = (uint8_t)(blu5 >> 8u);
+    mem.tex_vram[0x100] = 0x04u; /* px0=0 (trans), px1=1 (blue) */
+    tp = bifrost_tex_make_param(0x100u, 8u, 8u, BIFROST_TEX_FMT_4COLOR, BIFROST_TEX_FLAG_COLOR0_TRANSP);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 2u, rgba, sizeof(rgba)), "Decode 4COLOR 2bpp");
+    ASSERT_TRUE(rgba[3] == 0u, "2bpp color0 must be transparent");
+    ASSERT_TRUE(rgba[4] == 0u && rgba[5] == 0u && rgba[6] == 255u && rgba[7] == 255u, "2bpp pltt_base<<3 texel 1 mismatch");
+
+    /* 16COLOR 4bpp (fmt 3) with color0_transparent */
+    mem.pltt_vram[0x22] = (uint8_t)(red5 & 0xFFu); mem.pltt_vram[0x23] = (uint8_t)(red5 >> 8u);
+    mem.tex_vram[0x200] = 0x10u; /* px0=0, px1=1 */
+    tp = bifrost_tex_make_param(0x200u, 8u, 8u, BIFROST_TEX_FMT_16COLOR, BIFROST_TEX_FLAG_COLOR0_TRANSP);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 2u, rgba, sizeof(rgba)), "Decode 16COLOR 4bpp");
+    ASSERT_TRUE(rgba[3] == 0u && rgba[4] == 255u && rgba[7] == 255u, "4bpp texel mismatch");
+
+    /* 256COLOR 8bpp (fmt 4) */
+    mem.pltt_vram[0x40 + 42 * 2] = (uint8_t)(wht5 & 0xFFu); mem.pltt_vram[0x40 + 42 * 2 + 1] = (uint8_t)(wht5 >> 8u);
+    mem.tex_vram[0x300] = 42u;
+    tp = bifrost_tex_make_param(0x300u, 8u, 8u, BIFROST_TEX_FMT_256COLOR, 0u);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 4u, rgba, sizeof(rgba)), "Decode 256COLOR 8bpp");
+    ASSERT_TRUE(rgba[0] == 255u && rgba[1] == 255u && rgba[2] == 255u && rgba[3] == 255u, "8bpp texel mismatch");
+
+    /* 4x4 compressed (fmt 5): Slot 2 (0x40000) -> Slot 1 index at 0x30000, mode 1 & mode 3 */
+    mem.pltt_vram[0x100] = (uint8_t)(red5 & 0xFFu); mem.pltt_vram[0x101] = (uint8_t)(red5 >> 8u);
+    mem.pltt_vram[0x102] = (uint8_t)(blu5 & 0xFFu); mem.pltt_vram[0x103] = (uint8_t)(blu5 >> 8u);
+    mem.tex_vram[0x40000] = 0xE4u; /* idx 0,1,2,3 */
+    uint16_t pidx_m1 = (uint16_t)((1u << 14u) | 0u);
+    mem.tex_vram[0x30000] = (uint8_t)(pidx_m1 & 0xFFu); mem.tex_vram[0x30001] = (uint8_t)(pidx_m1 >> 8u);
+    tp = bifrost_tex_make_param(0x40000u, 8u, 8u, BIFROST_TEX_FMT_4X4, 0u);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 0x10u, rgba, sizeof(rgba)), "Decode 4x4 mode 1 Slot 2");
+    ASSERT_TRUE(rgba[0] == 255u && rgba[2] == 0u && rgba[3] == 255u, "4x4 mode 1 c0=red");
+    ASSERT_TRUE(rgba[4] == 0u && rgba[6] == 255u && rgba[7] == 255u, "4x4 mode 1 c1=blue");
+    ASSERT_TRUE(rgba[8] > 100u && rgba[10] > 100u && rgba[11] == 255u, "4x4 mode 1 c2=blend");
+    ASSERT_TRUE(rgba[15] == 0u, "4x4 mode 1 idx 3=transparent");
+
+    /* A5I3 (fmt 6) */
+    mem.pltt_vram[0x60 + 2 * 2] = (uint8_t)(red5 & 0xFFu); mem.pltt_vram[0x60 + 2 * 2 + 1] = (uint8_t)(red5 >> 8u);
+    mem.tex_vram[0x500] = (uint8_t)((16u << 3u) | 2u); /* a5=16 -> a8=(16<<3)|(16>>2)=132 */
+    tp = bifrost_tex_make_param(0x500u, 8u, 8u, BIFROST_TEX_FMT_A5I3, 0u);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 6u, rgba, sizeof(rgba)), "Decode A5I3");
+    ASSERT_TRUE(rgba[0] == 255u && rgba[1] == 0u && rgba[3] == 132u, "A5I3 texel 0 mismatch");
+
+    /* DIRECT16 (fmt 7): opaque green + transparent pixel */
+    uint16_t d0 = (uint16_t)(0x8000u | grn5);
+    mem.tex_vram[0x600] = (uint8_t)(d0 & 0xFFu); mem.tex_vram[0x601] = (uint8_t)(d0 >> 8u);
+    mem.tex_vram[0x602] = 0x00u; mem.tex_vram[0x603] = 0x00u;
+    tp = bifrost_tex_make_param(0x600u, 8u, 8u, BIFROST_TEX_FMT_DIRECT16, 0u);
+    ASSERT_TRUE(bifrost_tex_decode_rgba8(&mem, tp, 0u, rgba, sizeof(rgba)), "Decode DIRECT16");
+    ASSERT_TRUE(rgba[1] == 255u && rgba[3] == 255u && rgba[7] == 0u, "DIRECT16 alpha mismatch");
+
+    /* 4. Batched execution + TexCoord transform mode 1 */
+    BifrostGxWriter w;
+    bifrost_gxw_init(&w, tx_words, 1024);
+    uint32_t tp_norm = bifrost_tex_make_param(0u, 16u, 16u, BIFROST_TEX_FMT_16COLOR, (1u << 30u));
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_TEXTURE);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_mtx_trans(&w, 4.0f, 0.0f, 0.0f);
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_POSITION);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_teximage_param(&w, tp_norm);
+    bifrost_gxw_pltt_base(&w, 1u);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_texcoord(&w, 4.0f, 8.0f); /* +4.0 trans = 8.0 -> 8/16 = 0.5 */
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, -2.0f);
+    bifrost_gxw_end(&w);
+    bifrost_gxw_pltt_base(&w, 2u); /* forces second batch */
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, -2.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, -2.0f);
+    bifrost_gxw_end(&w);
+
+    BifrostGxState gx;
+    BifrostTriVertex tris[128];
+    BifrostDrawBatch batches[8];
+    size_t nbatches = 0u;
+    bifrost_gx_init(&gx);
+    size_t nv = bifrost_gx_execute_batched(&gx, tx_words, w.len, tris, 128, batches, 8, &nbatches);
+    ASSERT_TRUE(nv == 6u && nbatches == 2u, "Batched execution must emit 2 batches of 3 verts");
+    ASSERT_NEAR(tris[0].u, 0.5f, 0.002f, "TexCoord mode 1 + /16 normalization U");
+    ASSERT_NEAR(tris[0].v, 0.5f, 0.002f, "TexCoord mode 1 + /16 normalization V");
+
+    /* 5. End-to-end Textured Gallery BUNDLE through 15-bit VRAM_A + Morton RGBA8 */
+    size_t tdelta_len = bifrost_build_demo_tex_delta(delta, sizeof(delta));
+    ASSERT_TRUE(tdelta_len > 100u && tdelta_len < 4096u, "Demo texture delta size sanity check");
+    size_t gwords = bifrost_build_demo_scene(tx_words, 1024, BIFROST_SCENE_TEXTURED_GALLERY, 30.0f);
+    ASSERT_TRUE(gwords > 40u && gwords <= 1024u, "Textured Gallery GXFIFO must fit in 1024 words");
+
+    boff = 0u;
+    boff = bifrost_bundle_append(bundle, sizeof(bundle), boff, BIFROST_PKT_TEX_DELTA, 0u, delta, (uint16_t)tdelta_len);
+    boff = bifrost_bundle_append(bundle, sizeof(bundle), boff, BIFROST_PKT_GXFIFO, 0u, tx_words, (uint16_t)(gwords * 4u));
+    ASSERT_TRUE(boff > 0u && boff < BIFROST_MAX_FRAME_BYTES, "Textured Gallery bundle fits in VRAM_A");
+
+    ASSERT_TRUE(bifrost_encode_vram_frame(vram_a, BIFROST_PKT_BUNDLE, BIFROST_FLAG_FRAME_END | BIFROST_FLAG_WIDESCREEN_15_9, 99u, bundle, (uint16_t)boff) == BIFROST_OK, "Encode bundle");
+    static const uint8_t morton_x[8] = { 0u, 1u, 4u, 5u, 16u, 17u, 20u, 21u };
+    for (size_t idx = 0u; idx < BIFROST_VRAM_PIXELS; idx++) {
+        size_t x = idx & 0xFFu, y = idx >> 8u;
+        size_t ti = ((y >> 3u) << 5u) | (x >> 3u);
+        size_t mi = (size_t)morton_x[x & 7u] | ((size_t)morton_x[y & 7u] << 1u);
+        morton[(ti << 6u) | mi] = expand_rgb555_to_lgyfb_rgba8(vram_a[idx] & 0x7FFFu);
+    }
+    BifrostPacketHeader hdr;
+    ASSERT_TRUE(bifrost_decode_morton_rgba8_frame(morton, &hdr, rx_bundle, sizeof(rx_bundle)) == BIFROST_OK, "Decode bundle via Morton RGBA8");
+    ASSERT_TRUE(hdr.pkt_type == BIFROST_PKT_BUNDLE && hdr.payload_len == boff, "Bundle header round-trip");
+
+    bifrost_tex_mem_init(&mem);
+    cur = 0u;
+    int sub_cnt = 0;
+    while (bifrost_bundle_next(rx_bundle, hdr.payload_len, &cur, &sh, &sd)) {
+        if (sh.pkt_type == BIFROST_PKT_TEX_DELTA) {
+            ASSERT_TRUE(bifrost_tex_apply_delta(&mem, sd, sh.len) > 0, "Apply gallery delta from bundle");
+        } else if (sh.pkt_type == BIFROST_PKT_GXFIFO) {
+            bifrost_gx_init(&gx);
+            nv = bifrost_gx_execute_batched(&gx, (const uint32_t *)sd, sh.len >> 2u, tris, 128, batches, 8, &nbatches);
+            ASSERT_TRUE(nv == 72u && nbatches == 7u, "Gallery must emit 7 batches (24 tris = 72 verts)");
+        }
+        sub_cnt++;
+    }
+    ASSERT_TRUE(sub_cnt == 2, "Bundle must contain TEX_DELTA + GXFIFO");
+
+    printf("  [PASS] BUNDLE framing, TEX_DELTA (4KB diff/clear), all 7 DS texture formats & Gallery (%u B)\n",
+           (unsigned)boff);
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
-    if (test_vram_15bit_codec() != 0)          return 1;
-    if (test_morton_rgba8_codec() != 0)        return 1;
-    if (test_gxfifo_matrix_and_primitives() != 0) return 1;
-    if (test_end_to_end_demo_pipeline() != 0)  return 1;
+    if (test_vram_15bit_codec() != 0)              return 1;
+    if (test_morton_rgba8_codec() != 0)            return 1;
+    if (test_gxfifo_matrix_and_primitives() != 0)  return 1;
+    if (test_end_to_end_demo_pipeline() != 0)      return 1;
+    if (test_bundle_and_tex_delta_and_formats() != 0) return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");
     return 0;
 }

@@ -8,10 +8,11 @@ extern "C" {
 #endif
 
 typedef enum {
-    BIFROST_SCENE_CUBE_PYRAMID   = 0,
-    BIFROST_SCENE_STRESS_GRID    = 1,
-    BIFROST_SCENE_ASPECT_FRAMING = 2,
-    BIFROST_SCENE_COUNT          = 3
+    BIFROST_SCENE_CUBE_PYRAMID     = 0,
+    BIFROST_SCENE_STRESS_GRID      = 1,
+    BIFROST_SCENE_ASPECT_FRAMING   = 2,
+    BIFROST_SCENE_TEXTURED_GALLERY = 3,
+    BIFROST_SCENE_COUNT            = 4
 } BifrostDemoSceneId;
 
 /* Returns a short UI label (<= 16 chars) for the given demo scene ID. */
@@ -31,6 +32,14 @@ size_t bifrost_build_demo_scene(
     BifrostDemoSceneId scene_id,
     float angle_deg
 );
+
+/*
+ * Builds a BIFROST_PKT_TEX_DELTA (0x02) payload containing 7 compact 16x16
+ * procedural DS textures exercising every active DS hardware texture format:
+ *   4bpp, 4x4 compressed (modes 0..3), A3I5, A5I3, 2bpp (<<3 pltt), DIRECT16, 8bpp.
+ * Returns total bytes written, or 0 if max_bytes is too small.
+ */
+size_t bifrost_build_demo_tex_delta(uint8_t *out_delta, size_t max_bytes);
 
 /* Backwards-compatible wrapper for BIFROST_SCENE_CUBE_PYRAMID. */
 size_t bifrost_build_demo_gxfifo_frame(

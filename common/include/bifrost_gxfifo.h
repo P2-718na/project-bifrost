@@ -88,6 +88,15 @@ typedef struct {
     float u, v;
 } BifrostTriVertex;
 
+/* Draw batch produced by bifrost_gx_execute_batched() for texture/attr state changes */
+typedef struct {
+    uint32_t first_vert;
+    uint32_t vert_count;
+    uint32_t teximage_param;
+    uint32_t pltt_base;
+    uint32_t polygon_attr;
+} BifrostDrawBatch;
+
 #define BIFROST_MV_STACK_DEPTH 32u
 
 typedef struct {
@@ -143,6 +152,23 @@ size_t bifrost_gx_execute(
 );
 
 /*
+ * Same as bifrost_gx_execute(), additionally splitting emitted triangles into
+ * BifrostDrawBatch spans whenever teximage_param, pltt_base, or polygon_attr
+ * changes. When a texture format is active, vertex UVs are normalized by
+ * texture width/height (and transformed by tex_curr in coord_mode == 1).
+ */
+size_t bifrost_gx_execute_batched(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts,
+    BifrostDrawBatch *out_batches,
+    size_t max_batches,
+    size_t *out_batch_count
+);
+
+/*
  * Exports the active Projection matrix adjusted for the 3DS screen in
  * column-vector row-major order (`out_rows[row][col]`, matching PICA200 `dp4`
  * vertex shader rows: outpos.x = dot(row0, v_view), etc.).
@@ -180,6 +206,9 @@ void bifrost_gxw_mtx_trans(BifrostGxWriter *w, float x, float y, float z);
 void bifrost_gxw_mtx_scale(BifrostGxWriter *w, float x, float y, float z);
 void bifrost_gxw_mtx_rot_xyz_deg(BifrostGxWriter *w, float rx_deg, float ry_deg, float rz_deg);
 void bifrost_gxw_polygon_attr(BifrostGxWriter *w, uint32_t attr);
+void bifrost_gxw_teximage_param(BifrostGxWriter *w, uint32_t param);
+void bifrost_gxw_pltt_base(BifrostGxWriter *w, uint32_t pltt_base);
+void bifrost_gxw_texcoord(BifrostGxWriter *w, float s_texels, float t_texels);
 void bifrost_gxw_begin(BifrostGxWriter *w, uint32_t prim_type);
 void bifrost_gxw_end(BifrostGxWriter *w);
 void bifrost_gxw_color_rgb8(BifrostGxWriter *w, uint8_t r, uint8_t g, uint8_t b);

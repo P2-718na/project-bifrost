@@ -200,9 +200,24 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
   * Tile 1 (`x = 8..15, y = 0`, packet pixels `P8..`) at **`+0x100`** (`+0x100`, `+0x104`, `+0x110`, ...)
 * **Hardware Proof**: Live `[X]` stream on New 3DS returned **`LGYFB1: S=1 T=1 B=1`** (sync bar + Morton tiling + exact **`0x31524642` `'BFR1'`** magic decoded from Tile 1).
 
-### 8.5. Stage 4 Starting Points (Inside Live `0x00100000 .. 0x001281CC`)
-* **`LGYFB1` (`0x1EC11000`)**: referenced at `0x00105820`, `0x001083A0`.
-* **`PDC0` / `PDC1` (`0x1EF00440` / `0x1EF00540`, Top/Bottom LCD framebuffer regs) & `PICA200` (`0x1EF00000`)**: referenced around `0x001021B0 .. 0x001056AC`, `0x0010B258`, `0x0010C850`.
-* **Code Space for C Renderer (~8–16 KB)**: Do **not** try to squeeze `bifrost_gxfifo.c` into the 252-byte `0x00100620` cave. Copy the compiled renderer payload alongside `inner` during boot (`0x00300150`) before `svc 0x7A` (extending the `svc 0x7A` length cleanly at boot so Kernel11 maps it `R-X` and flushes all caches).
+### 8.5. Stage 4 Hardware-Verified Bring-Up (`TwlBg_n3ds.cxi` Native 400×240 / 320×240)
+* **Verified Per-Frame Render & Swap Chain (same thread as `RTCom` at `0x001014F0`)**:
+  * `0x00100358` → `0x001132C0` → `0x00111DC0` (frame tick / screen quads) → `0x00103D10` (`glFlush` + `nngxWaitCmdlistDone`) → `0x00105F78` (`nngxSwapBuffers` for `r5 = 0` Top / `r5 = 1` Bottom) → **`0x00106090: bl 0x1088C0`** → `0x001093B8` → `0x0010B1E4` (`PDC0`/`PDC1` flip).
+  * AAPCS arguments at `0x00106090`: `(screen, buf_idx, left_fb, right_fb, stride, format, active_idx)`.
+* **Boot-Time Embedding (32 KB C Renderer Space, Zero Runtime Upload)**:
+  * Compiled freestanding `arm11_renderer/build/arm11_renderer.bin` (**10,348 / 32,768 B**, linked at **`0x0012F000`**, `.text` only, zero `.data`/`.bss`/undefined symbols) is stored inside unused `DsFatalError` `.rodata` at **`0x00394000`**.
+  * A 48-byte Thumb-1 boot helper at **`0x00302728`** (hooked from `0x00300166`) runs stock `svc 0x7A(0x00100000, 0x000281CC)`, copies `0x00394000 → 0x0012F000`, calls `svc 0x7A(0x0012F000, aligned_len)`, and restores `r5 = 0` for the `.bss` zero loop.
+  * `0x00106090` (file `0x003250D0`) branches to **`0x0012F000`**, keeping the **`0x00100620`** `RTCom` + `PEEK32` debugger active.
+* **Active `LGYFB1` Double-Buffer & RW AXI WRAM Layout** (zeroed at boot by `0x00300142`):
+  * **`*(uint32_t *)0x0012A5FC`**: active completed Top-Screen `LGYFB1` buffer VA (fallback `0x1F3A8180`).
+  * `0x00202000..0x0020203F`: `RTCom` + `PEEK32` debugger state (`0x00100620`).
+  * `0x00202040..0x00202074`: Stage 4 telemetry (`swap_frames`, `top_fb_va`, `top_stride`, `top_format`, `bfr1_status`, `bfr1_frame_id`, `bfr1_flags_len`, `bfr1_crc_ok_cnt`, `bfr1_hold`, `last_frame_id`, `last_flags`, `last_lgy_va`, `tri_count`, `last_payload_len`).
+  * `0x00203000`: last valid `GXFIFO` payload (4 KB); `0x00204000`: `BifrostGxState`; `0x00206000`: `out_tris[512]` (18 KB); `0x0020C000`: `uint16_t zbuf[400 * 240]` (192 KB); `0x0023B000`: temp decode buffer (4 KB).
+* **Hardware Status & Open Polish Items**:
+  * **Stage 4a (Takeover)**: Working — crisp native 400×240 / 320×240 takeover, VBlank-timed `VRAM_A` encoding (`DC_FlushRange` 4 KB) + 6-frame hold hysteresis + seamless `[B]` fallback.
+  * **Stage 4b (Live `GXFIFO` 3D)**: Working — spinning cube + orbiting pyramid render sharp & solid at native 400×240 (15:9) / 320×240 (4:3) with proper Z-sorting (fixed signed 32-bit Z overflow with 12-bit fractional Z in `[0, 32766]` + delta-form plane equations + back-face culling + zero screen-switch flicker).
+  * **Remaining Issues**:
+    1. Occasional short vertical dark slits on cube/pyramid faces (suspected 32-byte ARM11 L1 D-cache line = ~10.67 vertical `BGR8` pixels not flushed before `PDC0` flip).
+    2. Software rasterizer framerate is lower than native 60 Hz DS — next major step is migrating from CPU rasterization to hardware **PICA200 (`DMPGL` / `GX_ProcessCommandList` at `0x0010C338`)**.
 * **Full SD Backup**: Complete 1,386-file (2.64 GB) SD card backup is saved in gitignored `dumps/sd_backup/` (`.backup_complete` sentinel present). `tools/deploy_sd.py` handles SHA-256 verified deployment and locale-independent Win32 safe ejection.
 

@@ -16,9 +16,9 @@ ifneq ($(wildcard $(DEVKITPRO)/devkitARM),)
     export DEVKITARM ?= $(DEVKITPRO)/devkitARM
 endif
 
-.PHONY: all test arm11 twlbg nds ctr deploy clean
+.PHONY: all test arm11 arm11_renderer twlbg nds ctr deploy clean
 
-all: test arm11 twlbg
+all: test arm11 arm11_renderer twlbg
 ifneq ($(strip $(DEVKITARM)),)
 	$(MAKE) nds
 	$(MAKE) ctr
@@ -49,9 +49,12 @@ test:
 arm11:
 	$(MAKE) -C arm11_plugin
 
-twlbg: arm11
+arm11_renderer:
+	$(MAKE) -C arm11_renderer
+
+twlbg: arm11 arm11_renderer
 	@if [ -f dumps/TwlBg_n3ds.cxi ]; then \
-		python3 tools/twlbg_tool.py embed-inner dumps/TwlBg_n3ds.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_n3ds_bifrost.cxi; \
+		python3 tools/twlbg_tool.py embed-inner dumps/TwlBg_n3ds.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_n3ds_bifrost.cxi --renderer arm11_renderer/build/arm11_renderer.bin; \
 	fi
 	@if [ -f dumps/TwlBg.cxi ]; then \
 		python3 tools/twlbg_tool.py embed-plugin dumps/TwlBg.cxi arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_bifrost.cxi; \
@@ -69,6 +72,7 @@ deploy:
 clean:
 	rm -f tests/test_runner tests/test_runner.exe
 	$(MAKE) -C arm11_plugin clean
+	$(MAKE) -C arm11_renderer clean
 	@if [ -n "$(DEVKITARM)" ]; then \
 		$(MAKE) -C nds clean; \
 		$(MAKE) -C ctr_harness clean; \

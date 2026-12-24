@@ -182,9 +182,100 @@ static int test_end_to_end_demo_pipeline(void) {
     return 0;
 }
 
+static uint32_t expand_rgb555_to_lgyfb_rgba8(uint16_t p) {
+    uint32_t r5 = (uint32_t)(p & 0x1Fu);
+    uint32_t g5 = (uint32_t)((p >> 5u) & 0x1Fu);
+    uint32_t b5 = (uint32_t)((p >> 10u) & 0x1Fu);
+    uint32_t r6 = r5 << 1u;
+    uint32_t g6 = g5 << 1u;
+    uint32_t b6 = b5 << 1u;
+    uint32_t r8 = (r6 << 2u) | (r6 >> 4u);
+    uint32_t g8 = (g6 << 2u) | (g6 >> 4u);
+    uint32_t b8 = (b6 << 2u) | (b6 >> 4u);
+    return (r8 << 24u) | (g8 << 16u) | (b8 << 8u) | 0xFFu;
+}
+
+static int test_morton_rgba8_codec(void) {
+    static const uint8_t morton_x[8] = { 0u, 1u, 4u, 5u, 16u, 17u, 20u, 21u };
+    static uint16_t vram[BIFROST_VRAM_PIXELS];
+    static uint32_t morton_buf[BIFROST_VRAM_PIXELS];
+    static uint8_t  tx[2048];
+    static uint8_t  rx[2048];
+
+    for (size_t i = 0; i < sizeof(tx); i++) {
+        tx[i] = (uint8_t)((i * 131u + 53u) & 0xFFu);
+    }
+
+    BifrostPacketHeader hdr;
+    memset(morton_buf, 0x22, sizeof(morton_buf));
+    ASSERT_TRUE(
+        bifrost_decode_morton_rgba8_frame(morton_buf, &hdr, rx, sizeof(rx)) == BIFROST_ERR_NO_SYNC,
+        "Morton buffer without sync bar must return BIFROST_ERR_NO_SYNC"
+    );
+
+    const uint16_t lengths[] = { 0, 1, 15, 16, 257, 2048 };
+    for (size_t t = 0; t < sizeof(lengths) / sizeof(lengths[0]); t++) {
+        uint16_t len = lengths[t];
+        memset(vram, 0, sizeof(vram));
+        BifrostStatus st = bifrost_encode_vram_frame(
+            vram,
+            BIFROST_PKT_GXFIFO,
+            BIFROST_FLAG_FRAME_END | BIFROST_FLAG_PILLARBOX_4_3,
+            5000u + (uint32_t)t,
+            tx,
+            len
+        );
+        ASSERT_TRUE(st == BIFROST_OK, "encode for Morton RGBA8 test must succeed");
+
+        for (size_t idx = 0; idx < BIFROST_VRAM_PIXELS; idx++) {
+            size_t x = idx & 0xFFu;
+            size_t y = idx >> 8u;
+            size_t tile_idx = ((y >> 3u) << 5u) | (x >> 3u);
+            size_t morton = (size_t)morton_x[x & 7u] | ((size_t)morton_x[y & 7u] << 1u);
+            morton_buf[(tile_idx << 6u) | morton] = expand_rgb555_to_lgyfb_rgba8(vram[idx]);
+        }
+
+        /* Verify hardware-observed White/Red/Green/Tile1 offsets */
+        if (t == 0) {
+            ASSERT_TRUE(morton_buf[0] == 0xFBFBFBFFu, "White pixel at +0 must be 0xFBFBFBFF");
+            ASSERT_TRUE(morton_buf[1] == 0xFB0000FFu, "Red pixel at +4 must be 0xFB0000FF");
+            ASSERT_TRUE(morton_buf[4] == 0x00FB00FFu, "Green pixel at +16 must be 0x00FB00FF");
+        }
+
+        memset(rx, 0, sizeof(rx));
+        st = bifrost_decode_morton_rgba8_frame(morton_buf, &hdr, rx, sizeof(rx));
+        ASSERT_TRUE(st == BIFROST_OK, "bifrost_decode_morton_rgba8_frame must succeed");
+        ASSERT_TRUE(hdr.frame_id == 5000u + (uint32_t)t, "Morton frame_id mismatch");
+        ASSERT_TRUE(hdr.payload_len == len, "Morton payload_len mismatch");
+        ASSERT_TRUE(hdr.flags == (BIFROST_FLAG_FRAME_END | BIFROST_FLAG_PILLARBOX_4_3), "Morton flags mismatch");
+        if (len > 0) {
+            ASSERT_TRUE(memcmp(tx, rx, len) == 0, "Morton payload must round-trip bit-identically");
+        }
+    }
+
+    /* Single-bit corruption in Tile 1 header pixel (x=8, y=0, magic) must fail magic check */
+    morton_buf[0x40 + 0x00] ^= 0x00008000u;
+    ASSERT_TRUE(
+        bifrost_decode_morton_rgba8_frame(morton_buf, &hdr, rx, sizeof(rx)) == BIFROST_ERR_BAD_MAGIC,
+        "Corrupted Morton RGBA8 header pixel must trigger BIFROST_ERR_BAD_MAGIC"
+    );
+    morton_buf[0x40 + 0x00] ^= 0x00008000u;
+
+    /* Single-bit corruption in Tile 3 payload pixel (x=24, y=0) must fail CRC-16 */
+    morton_buf[0xC0 + 0x00] ^= 0x00008000u; /* flip B4 bit inside RGBA8 */
+    ASSERT_TRUE(
+        bifrost_decode_morton_rgba8_frame(morton_buf, &hdr, rx, sizeof(rx)) == BIFROST_ERR_CRC_MISMATCH,
+        "Corrupted Morton RGBA8 pixel must trigger BIFROST_ERR_CRC_MISMATCH"
+    );
+
+    printf("  [PASS] 8x8 Morton Z-order RGBA8 BFR1 decoder & CRC-16 verification\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
     if (test_vram_15bit_codec() != 0)          return 1;
+    if (test_morton_rgba8_codec() != 0)        return 1;
     if (test_gxfifo_matrix_and_primitives() != 0) return 1;
     if (test_end_to_end_demo_pipeline() != 0)  return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");

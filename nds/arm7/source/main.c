@@ -39,7 +39,13 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x0020202Cu, /* 1: g_decoded_magic ('BFR1')   */
     0x00202020u, /* 2: Red pixel (*(hit + 4))     */
     0x00202024u, /* 3: Green pixel (*(hit + 16))  */
-    0x00202028u  /* 4: raw P8 (*(hit + 0x100))    */
+    0x00202028u, /* 4: raw P8 (*(hit + 0x100))    */
+    0x00202040u, /* 5: Stage 4a swap_frames       */
+    0x00202044u, /* 6: Stage 4a top_fb_va         */
+    0x00202048u, /* 7: Stage 4a top_stride        */
+    0x0020204Cu, /* 8: Stage 4a top_format        */
+    0x00202050u, /* 9: Stage 4a bfr1_status       */
+    0x00202054u  /* 10: Stage 4a bfr1_frame_id    */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {

@@ -30,11 +30,17 @@ typedef enum {
 } TopOutputMode;
 
 static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
-    0x0020200Cu, /* 0: g_vram_hit_addr  */
-    0x0020202Cu, /* 1: g_decoded_magic  */
-    0x00202020u, /* 2: Red pixel        */
-    0x00202024u, /* 3: Green pixel      */
-    0x00202028u  /* 4: raw P8           */
+    0x0020200Cu, /* 0: g_vram_hit_addr            */
+    0x0020202Cu, /* 1: g_decoded_magic ('BFR1')   */
+    0x00202020u, /* 2: Red pixel                  */
+    0x00202024u, /* 3: Green pixel                */
+    0x00202028u, /* 4: raw P8                     */
+    0x00202040u, /* 5: Stage 4a swap_frames       */
+    0x00202044u, /* 6: Stage 4a top_fb_va         */
+    0x00202048u, /* 7: Stage 4a top_stride        */
+    0x0020204Cu, /* 8: Stage 4a top_format        */
+    0x00202050u, /* 9: Stage 4a bfr1_status       */
+    0x00202054u  /* 10: Stage 4a bfr1_frame_id    */
 };
 
 static volatile bool     s_arm11_connected = false;
@@ -95,7 +101,7 @@ static void arm9_pxi_cb(void *user, u32 val) {
         case BIFROST_IPC_EVT_PROBE:
             s_probe_mask      = res;
             s_hook_frames_lo  = aux;
-            if ((ok != 0u) && (res & BIFROST_PROBE_FOUND_SYNC)) {
+            if ((ok != 0u) && (res & BIFROST_PROBE_FOUND_SYNC) && !s_peek_started) {
                 s_peek_auto_vram = true;
             }
             break;
@@ -230,10 +236,13 @@ int main(void) {
             for (size_t i = 0; i < gx_words; i++) {
                 REG_GXFIFO_RAW = s_gxfifo_buf[i];
             }
+            swiWaitForVBlank();
         } else {
             uint16_t flags = BIFROST_FLAG_FRAME_END |
                 (widescreen_15_9 ? BIFROST_FLAG_WIDESCREEN_15_9 : BIFROST_FLAG_PILLARBOX_4_3);
 
+            /* Wait for VBlank first so VRAM_A is updated & flushed before scanline 0 */
+            swiWaitForVBlank();
             bifrost_encode_vram_frame(
                 VRAM_A,
                 BIFROST_PKT_GXFIFO,
@@ -242,14 +251,13 @@ int main(void) {
                 s_gxfifo_buf,
                 gx_bytes
             );
-            DC_FlushRange(VRAM_A, BIFROST_VRAM_PIXELS * sizeof(uint16_t));
+            DC_FlushRange(VRAM_A, 4096u);
 
             if (s_arm11_connected && (frame % 30u == 15u)) {
                 pxiSend(PxiChannel_User0, BIFROST_IPC_PROBE_LGYFB1);
             }
         }
 
-        swiWaitForVBlank();
         frame++;
 
         if ((frame & 3u) == 0u || s_connect_step > 0u) {

@@ -16,12 +16,18 @@
 #define BIFROST_IPC_PEEK32          0x00050000u /* ARM9 -> ARM7: low byte = preset target index 0..4  */
 
 /* Preset ARM11 PEEK32 targets (low byte of BIFROST_IPC_PEEK32, all 4B aligned) */
-#define BIFROST_PEEK_VRAM_HIT_ADDR  0u /* 0x0020200C (g_vram_hit_addr)               */
-#define BIFROST_PEEK_DECODED_MAGIC  1u /* 0x0020202C (g_decoded_magic = 'BFR1')      */
-#define BIFROST_PEEK_HIT_RED        2u /* 0x00202020 (*(u32*)(hit + 4))              */
-#define BIFROST_PEEK_HIT_GREEN      3u /* 0x00202024 (*(u32*)(hit + 16))             */
-#define BIFROST_PEEK_HIT_P8_RAW     4u /* 0x00202028 (*(u32*)(hit + 0x100))          */
-#define BIFROST_PEEK_PRESET_COUNT   5u
+#define BIFROST_PEEK_VRAM_HIT_ADDR  0u  /* 0x0020200C (g_vram_hit_addr)               */
+#define BIFROST_PEEK_DECODED_MAGIC  1u  /* 0x0020202C (g_decoded_magic = 'BFR1')      */
+#define BIFROST_PEEK_HIT_RED        2u  /* 0x00202020 (*(u32*)(hit + 4))              */
+#define BIFROST_PEEK_HIT_GREEN      3u  /* 0x00202024 (*(u32*)(hit + 16))             */
+#define BIFROST_PEEK_HIT_P8_RAW     4u  /* 0x00202028 (*(u32*)(hit + 0x100))          */
+#define BIFROST_PEEK_SWAP_FRAMES    5u  /* 0x00202040 (Stage 4a swap_frames)          */
+#define BIFROST_PEEK_TOP_FB         6u  /* 0x00202044 (Stage 4a top_fb_va)            */
+#define BIFROST_PEEK_TOP_STRIDE     7u  /* 0x00202048 (Stage 4a top_stride)           */
+#define BIFROST_PEEK_TOP_FORMAT     8u  /* 0x0020204C (Stage 4a top_format)           */
+#define BIFROST_PEEK_BFR1_STATUS    9u  /* 0x00202050 (Stage 4a bfr1_status)          */
+#define BIFROST_PEEK_BFR1_FRAME     10u /* 0x00202054 (Stage 4a bfr1_frame_id)        */
+#define BIFROST_PEEK_PRESET_COUNT   11u
 
 /* ARM7 -> ARM9 reply packet packed into 24 bits (fits in PXI imm26):
  *   [23:20] = 4-bit event tag (1=upload/connect, 2=ping, 3=probe, 4=hook,

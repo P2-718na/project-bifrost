@@ -1,0 +1,53 @@
+CROSS   ?= arm-none-eabi-
+CC      := $(CROSS)gcc
+OBJCOPY := $(CROSS)objcopy
+OBJDUMP := $(CROSS)objdump
+NM      := $(CROSS)nm
+
+BUILD_DIR := build
+TARGET    := $(BUILD_DIR)/arm11_renderer.bin
+ELF       := $(BUILD_DIR)/arm11_renderer.elf
+OBJS      := $(BUILD_DIR)/stage4_renderer.o $(BUILD_DIR)/bifrost_protocol.o $(BUILD_DIR)/bifrost_gxfifo.o
+MAX_BYTES := 32768
+
+CFLAGS := -mcpu=mpcore -mthumb -mfloat-abi=soft -Os -ffreestanding -nostdlib -fno-builtin \
+          -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+          -I../common/include
+CFLAGS_FAST := -mcpu=mpcore -mthumb -mfloat-abi=soft -O2 -ffreestanding -nostdlib -fno-builtin \
+               -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+               -I../common/include
+
+.PHONY: all clean disasm
+
+all: $(TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/stage4_renderer.o: src/stage4_renderer.c ../common/include/bifrost_protocol.h ../common/include/bifrost_gxfifo.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS_FAST) -c -o $@ $<
+
+$(BUILD_DIR)/bifrost_protocol.o: ../common/src/bifrost_protocol.c ../common/include/bifrost_protocol.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/bifrost_gxfifo.o: ../common/src/bifrost_gxfifo.c ../common/include/bifrost_gxfifo.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(ELF): $(OBJS) linker.ld
+	$(CC) -mcpu=mpcore -mthumb -mfloat-abi=soft -nostdlib -Wl,-T,linker.ld -Wl,--gc-sections -o $@ $(OBJS) -lgcc
+
+$(TARGET): $(ELF)
+	$(OBJCOPY) -O binary $< $@
+	@python3 -c 'import pathlib; p=pathlib.Path("$@"); d=p.read_bytes(); assert len(d) > 0, "Empty renderer binary"; pad=(4-(len(d)%4))%4; d=d+(b"\x00"*pad); p.write_bytes(d) if pad else None; assert len(d) <= $(MAX_BYTES), f"Renderer size {len(d)} exceeds {$(MAX_BYTES)} B"; print(f"[+] Built $@: {len(d)} / $(MAX_BYTES) bytes ({$(MAX_BYTES)-len(d)} bytes spare in 0x0012F000)")'
+	@if $(NM) -u $(ELF) | grep -q .; then \
+		echo "[FAIL] Undefined symbols in $(ELF):"; $(NM) -u $(ELF); exit 1; \
+	fi
+	@if $(OBJDUMP) -h $(ELF) | grep -E ' \.data| \.bss'; then \
+		echo "[FAIL] Writable .data/.bss section found in $(ELF)!"; exit 1; \
+	fi
+
+disasm: $(ELF)
+	$(OBJDUMP) -d $(ELF)
+
+clean:
+	rm -rf $(BUILD_DIR)

@@ -32,27 +32,23 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 - [x] **Stage 3 (`[X]` — `VRAM_A` → `LGYFB1` 15-bit Data Tunnel)**: **PASSED** on real New 3DS:
   - Verified exact 3DS VRAM capture address **`0x1F3A8180`** (Bank B `0x1F300000..0x1F4FD800`), format **32-bit `RGBA8` (`0xRRGGBBAA` LE, White = `0xFBFBFBFF`)**, **8×8 Morton Z-order** (`+0` White, `+4` Red, `+16` Green, Tile 1 at `+0x100`).
   - Bottom Screen confirmed **`LGYFB1: S=1 T=1 B=1`** (sync bar + Morton tiling + exact **`0x31524642` `'BFR1'`** magic decoded live on ARM11).
+- [x] **Stage 4a & 4b (`[X]` + `[L/R]` — Native 400×240 / 320×240 Rendering Inside `TwlBg`)**: **WORKING** on real New 3DS:
+  - Boot-time 32 KB ARM11 C renderer space at **`0x0012F000`** (stored in unused `.rodata` `0x00394000`, copied + flushed via 48 B Thumb-1 helper at `0x00302728` calling `svc 0x7A`, hooked at `0x00300166`), keeping the `0x00100620` `RTCom` + `PEEK32` debugger active.
+  - Hooked `TwlBg_n3ds` `nngxSwapBuffers` at **`0x00106090`** (post-`nngxWaitCmdlistDone`, pre-`PDC0`/`PDC1` flip), leaving Bottom Screen (`screen != 0`) untouched.
+  - Full 8×8 Morton Z-order `RGBA8` `BFR1` + CRC-16 decoder (`bifrost_decode_morton_rgba8_frame`) reading active `LGYFB1` double-buffer VA `*(u32*)0x0012A5FC` (fallback `0x1F3A8180`), with 6-frame hold hysteresis and VBlank-timed `VRAM_A` encoding.
+  - Linked `common/src/bifrost_gxfifo.c` into freestanding `arm11_renderer.bin` (**10,348 / 32,768 B**, `.text` only, zero `.data`/`.bss`/undefined symbols) rendering the live spinning cube + orbiting pyramid at sharp native **400×240** (15:9) / **320×240** (4:3) with back-face culling, delta-form Gouraud RGB + 12-bit fractional Z-buffer, zero screen-switch flicker, and seamless `[B]` fallback.
+  - Fixed `nds/arm9/source/main.c` `PEEK32` UX annoyance (`!s_peek_started` guard) and added Stage 4 telemetry presets (`0x00202040..0x00202054`).
 
 ---
 
-## Immediate Next Steps — Stage 4 (Native 400×240 Rendering Inside `TwlBg`)
+## Immediate Next Steps — Stage 4 Polish & Hardware GPU Migration
 
-1. **Locate & Disassemble `TwlBg`'s Live Top-Screen Frame Loop** (inside `0x00100000 .. 0x001281CC` / file `0x0031F040 .. 0x0034720C`):
-   - Inspect references to **`LGYFB1` (`0x1EC11000`)** at `0x00105820`, `0x001083A0` and **`PDC0`/`PDC1` (`0x1EF00440` / `0x1EF00540`) / `PICA200` (`0x1EF00000`)** around `0x001021B0 .. 0x001056AC`, `0x0010B258`, `0x0010C850`.
-   - Identify the exact per-frame Top-Screen draw call & framebuffer swap (and confirm the Top-Screen 400×240 / 320×240 VRAM address, stride, and rotation).
-2. **Add Boot-Time Code Space for the C Renderer (~8–16 KB)**:
-   - Extend the boot copy (`0x00300150` / `svc 0x7A(0x00100000, size)`) in `tools/twlbg_tool.py` (or append right after `inner` at `0x001281D0` / adjust `.bss` base) so Kernel11 maps our compiled C renderer executable and flushes caches at boot — zero runtime upload.
-   - *(Tip: Keep the existing `0x00100620` `RTCom` + `PEEK32` plugin active as our live hardware debugger while bringing up Stage 4!)*
-3. **Decode Full `BFR1` Packet & CRC-16 from `0x1F3A8180` on ARM11**:
-   - Write an 8×8 Morton Z-order `RGBA8` reader (using `(ch >> 3) & 0x1F` for lossless 5-bit recovery) and verify `BFR1` header (`version`, `pkt_type`, `flags`, `frame_id`, `payload_len`) + CRC-16/CCITT match live frames sent by `[X]`.
-   - Fix the minor UX annoyance in `nds/arm9/source/main.c` where periodic `PROBE_LGYFB1` resets `s_peek_idx` back to `0` while `[X]` is active (so `[SELECT]` stays on whichever preset you chose).
-4. **Stage 4a — Render First Native 400×240 Frame on Top Screen**:
-   - When `BFR1` is valid (`[X]` active), draw first a solid/test pattern or simple triangle into the Top-Screen 400×240 framebuffer (software or `PICA200`/`DMPGL`) to prove clean Top-Screen takeover without breaking Bottom Screen or `RTCom`.
-   - When `BFR1` is absent (`[B]` active), fall back seamlessly to standard `TwlBg` 2D/3D output.
-5. **Stage 4b — Live `GXFIFO` Cube at Native 400×240**:
-   - Link `common/src/bifrost_gxfifo.c` into the ARM11 renderer and draw the spinning cube + orbiting pyramid decoded live from `VRAM_A` → `0x1F3A8180` at **native 400×240** (with `[L/R]` toggling 15:9 widescreen vs. 320×240 4:3).
-6. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
-   - Match the equivalent `RTCom` (`0x0031F328`) and Top-Screen draw hook offsets in O3DS once N3DS Stage 4 works.
+1. **Eliminate Remaining ~10–11 px Vertical Dark Slits on Cube/Pyramid Faces**:
+   - Flush `left_fb` from ARM11 L1 D-cache (32 B cache line = ~10.67 vertical `BGR8` pixels) right before `PDC0` flips (via `TwlBg`'s built-in cache flush / `GSPGPU` helper or write-through check). Confirm pixel height of slits with hardware count/photo if needed.
+2. **Upgrade Stage 4b Software Rasterizer to Hardware `PICA200` (`DMPGL` / Raw Command List)**:
+   - Replace the CPU column-major rasterizer with `PICA200` hardware drawing (using `TwlBg`'s existing `DMPGL` / `GX_ProcessCommandList` at `0x0010C338` / `0x0010BDD0`) for locked 60 FPS and headroom for textured Phase 3 scenes.
+3. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
+   - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS once N3DS Stage 4 polish is complete.
 
 ---
 
@@ -83,3 +79,12 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Support continuous 16–64 KB overworld chunk streaming (*Castelia City*, *Skyarrow Bridge*) via LRU texture/VBO eviction.
 - [ ] **`TWLSDK` & Inline Register Support**:
   - Support DSi-Enhanced (`TWLSDK`) resident-ARM9 hooks across overlay reloads, inline `0x04000400..0x040005FF` scanning, and per-game profiles (400×240 vs. 320×240, dual-screen 30 FPS 3D).
+
+### Phase 6 — True Stereoscopic 3D Output (Parallax Barrier Top Screen)
+- [ ] **Stereo `PDC0` & Parallax Barrier Bring-Up**:
+  - Enable the Top-Screen physical parallax barrier via `TwlBg`'s already-mapped LCD registers (`0x1ED02000..0x1ED02C00`) and allocate a double-buffered Right-Eye 400×240 framebuffer (384 KB `RGB565` / 576 KB `BGR8`, sharing the single depth buffer) wired into `PDC0_FB_A_RIGHT_1/2` (`0x1EF00480`) with stereo format bit `0x20`.
+  - Read the 3D depth slider via MCU I2C (with button-combo fallback) to scale stereo depth dynamically and disable the barrier cleanly at 0%.
+- [ ] **Dual-Eye Off-Axis Projection & Orthographic Auto-Bypass**:
+  - Render the decoded `GXFIFO` scene twice per frame on PICA200 (zero extra NDS → 3DS bandwidth) using asymmetric off-axis frustum shifts (`±d` view-space X offset + `∓d / z_conv` projection shift).
+  - Detect orthographic `PROJECTION` matrices to automatically keep 3D-rendered menus/skyboxes flat at screen depth, and composite 2D `BIFROST_PKT_OAM_HUD` overlays at zero parallax.
+  - Add per-game `eye_separation` and `convergence` presets (note: New 3DS runs in classic sweet-spot 3D since `TWL_FIRM` does not run CTR `qtm` face tracking).

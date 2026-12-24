@@ -53,6 +53,17 @@ STOCK_RTCOM_PLUGIN_BASE = 0x00201000
 BIFROST_RTCOM_PLUGIN_BASE = 0x0012F000
 BIFROST_INNER_END_VA = 0x00130000
 BIFROST_INNER_SVC7A_SIZE = 0x00030000
+# Stage 4a boot-time C renderer placement (N3DS TwlBg_n3ds.cxi):
+STAGE4_BOOT_CALLSITE_VA = 0x00300166
+STAGE4_BOOT_STOCK_BYTES = bytes.fromhex("05f03ce9")  # blx 0x003053E0 (svc 0x7A)
+STAGE4_BOOT_HELPER_VA = 0x00302728
+STAGE4_SVC7A_STUB_VA = 0x003053E0
+STAGE4_RODATA_SRC_VA = 0x00394000
+STAGE4_RUNTIME_DST_VA = 0x0012F000
+STAGE4_MAX_BYTES = 0x8000  # 32 KB
+STAGE4_SWAP_CALLSITE_VA = 0x00106090
+STAGE4_SWAP_FILE_VA = 0x003250D0
+STAGE4_SWAP_STOCK_BYTES = bytes.fromhex("02f016fc")  # bl 0x001088C0
 # Thumb-1 user-mode L1 D-cache eviction sweep for RTCom CMD 0x42 (6 bytes, keeping trailing b.n):
 #   3b20 : subs r3, #32          (r3 enters as 0x4200 = 528 * 32 when param_byte == 0x00)
 #   58c1 : ldr  r1, [r0, r3]     (reads 16,896 B at [0x0010060C + r3], does not alter Z flag)
@@ -602,6 +613,130 @@ def patch_rtcom_rwx(decomp: bytes, text_va: int = 0x00300000) -> Tuple[bytes, di
     return bytes(buf), info
 
 
+def encode_thumb_bl(src_va: int, dst_va: int) -> bytes:
+    diff = dst_va - (src_va + 4)
+    if diff < -0x400000 or diff >= 0x400000 or (diff & 1) != 0:
+        raise ValueError(f"Thumb BL target 0x{dst_va:08X} out of range from 0x{src_va:08X}.")
+    hi = 0xF000 | ((diff >> 12) & 0x7FF)
+    lo = 0xF800 | ((diff >> 1) & 0x7FF)
+    return struct.pack("<HH", hi, lo)
+
+
+def encode_thumb_blx(src_va: int, dst_va: int) -> bytes:
+    pc_aligned = (src_va + 4) & ~3
+    diff = dst_va - pc_aligned
+    if diff < -0x400000 or diff >= 0x400000 or (diff & 3) != 0:
+        raise ValueError(f"Thumb BLX target 0x{dst_va:08X} out of range from 0x{src_va:08X}.")
+    hi = 0xF000 | ((diff >> 12) & 0x7FF)
+    lo = 0xE800 | ((diff >> 1) & 0x7FE)
+    return struct.pack("<HH", hi, lo)
+
+
+def is_stage4_renderer_embedded(decomp: bytes, text_va: int = 0x00300000) -> Optional[int]:
+    boot_off = STAGE4_BOOT_CALLSITE_VA - text_va
+    swap_off = STAGE4_SWAP_FILE_VA - text_va
+    helper_off = STAGE4_BOOT_HELPER_VA - text_va
+    if swap_off + 4 > len(decomp) or helper_off + 48 > len(decomp):
+        return None
+    if bytes(decomp[boot_off : boot_off + 4]) != encode_thumb_bl(STAGE4_BOOT_CALLSITE_VA, STAGE4_BOOT_HELPER_VA):
+        return None
+    if bytes(decomp[swap_off : swap_off + 4]) != encode_thumb_bl(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA):
+        return None
+    dst, src, length = struct.unpack_from("<III", decomp, helper_off + 0x24)
+    if dst == STAGE4_RUNTIME_DST_VA and src == STAGE4_RODATA_SRC_VA and 0 < length <= STAGE4_MAX_BYTES:
+        return length
+    return None
+
+
+def embed_stage4_renderer(
+    decomp: bytes,
+    renderer_bytes: bytes,
+    text_va: int = 0x00300000,
+) -> Tuple[bytes, dict]:
+    """
+    Embeds a compiled freestanding ARM11 C renderer (<= 32 KB, linked at
+    0x0012F000) inside N3DS TwlBg .rodata (0x00394000), installs a 48-byte
+    Thumb-1 boot copy + svc 0x7A helper at 0x00302728, hooks the boot svc 0x7A
+    callsite at 0x00300166, and hooks Top/Bottom swap at inner 0x00106090
+    (file 0x003250D0) -> 0x0012F000.
+    """
+    if len(renderer_bytes) == 0 or len(renderer_bytes) > STAGE4_MAX_BYTES:
+        raise ValueError(
+            f"Renderer size ({len(renderer_bytes)} B) must be between 1 and {STAGE4_MAX_BYTES} bytes."
+        )
+    pad = (4 - (len(renderer_bytes) % 4)) % 4
+    payload = renderer_bytes + (b"\x00" * pad)
+    aligned_len = len(payload)
+
+    buf = bytearray(decomp)
+    boot_off = STAGE4_BOOT_CALLSITE_VA - text_va
+    swap_off = STAGE4_SWAP_FILE_VA - text_va
+    helper_off = STAGE4_BOOT_HELPER_VA - text_va
+    rodata_off = STAGE4_RODATA_SRC_VA - text_va
+
+    if bytes(buf[boot_off : boot_off + 4]) != STAGE4_BOOT_STOCK_BYTES:
+        raise ValueError(
+            f"Unexpected bytes at boot svc 0x7A callsite 0x{STAGE4_BOOT_CALLSITE_VA:08X}: "
+            f"{bytes(buf[boot_off : boot_off + 4]).hex()} (expected {STAGE4_BOOT_STOCK_BYTES.hex()})."
+        )
+    if bytes(buf[swap_off : swap_off + 4]) != STAGE4_SWAP_STOCK_BYTES:
+        raise ValueError(
+            f"Unexpected bytes at swap callsite 0x{STAGE4_SWAP_CALLSITE_VA:08X} "
+            f"(file 0x{STAGE4_SWAP_FILE_VA:08X}): "
+            f"{bytes(buf[swap_off : swap_off + 4]).hex()} (expected {STAGE4_SWAP_STOCK_BYTES.hex()})."
+        )
+    if rodata_off + aligned_len > len(buf):
+        raise ValueError("Renderer payload exceeds .rodata bounds.")
+
+    # 1. Place compiled renderer payload at .rodata 0x00394000 (unused DsFatalError data)
+    buf[rodata_off : rodata_off + aligned_len] = payload
+
+    # 2. Build 48-byte Thumb-1 boot helper at 0x00302728:
+    #      push {r4, r5, r6, lr}
+    #      blx  0x003053E0          ; stock svc 0x7A(0x00100000, 0x000281CC)
+    #      ldr  r4, [pc, #28]       ; 0x0012F000
+    #      ldr  r5, [pc, #28]       ; 0x00394000
+    #      ldr  r6, [pc, #32]       ; aligned_len
+    #      movs r1, #0
+    #      b.n  +4
+    #    loop:
+    #      ldr  r2, [r5, r1]
+    #      str  r2, [r4, r1]
+    #      adds r1, r1, #4
+    #    cond:
+    #      cmp  r1, r6
+    #      bcc.n loop
+    #      mov  r0, r4
+    #      mov  r1, r6
+    #      blx  0x003053E0          ; svc 0x7A(0x0012F000, aligned_len)
+    #      pop  {r4, r5, r6, pc}    ; restores r5=0 for .bss zero loop
+    helper = bytearray()
+    helper += bytes.fromhex("70b5")                                               # 0x00: push {r4-r6, lr}
+    helper += encode_thumb_blx(STAGE4_BOOT_HELPER_VA + 0x02, STAGE4_SVC7A_STUB_VA)  # 0x02: blx 0x3053E0
+    helper += bytes.fromhex("074c074d084e002102e06a586250091db142fad320463146")   # 0x06..0x1D
+    helper += encode_thumb_blx(STAGE4_BOOT_HELPER_VA + 0x1E, STAGE4_SVC7A_STUB_VA)  # 0x1E: blx 0x3053E0
+    helper += bytes.fromhex("70bd")                                               # 0x22: pop {r4-r6, pc}
+    helper += struct.pack("<III", STAGE4_RUNTIME_DST_VA, STAGE4_RODATA_SRC_VA, aligned_len)
+    assert len(helper) == 48
+    buf[helper_off : helper_off + len(helper)] = helper
+
+    # 3. Patch boot svc 0x7A callsite (0x00300166 -> bl 0x00302728)
+    buf[boot_off : boot_off + 4] = encode_thumb_bl(STAGE4_BOOT_CALLSITE_VA, STAGE4_BOOT_HELPER_VA)
+
+    # 4. Patch swap callsite (inner 0x00106090 -> bl 0x0012F000)
+    buf[swap_off : swap_off + 4] = encode_thumb_bl(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA)
+
+    return bytes(buf), {
+        "boot_callsite_va": STAGE4_BOOT_CALLSITE_VA,
+        "boot_helper_va": STAGE4_BOOT_HELPER_VA,
+        "rodata_src_va": STAGE4_RODATA_SRC_VA,
+        "runtime_dst_va": STAGE4_RUNTIME_DST_VA,
+        "swap_callsite_va": STAGE4_SWAP_CALLSITE_VA,
+        "renderer_size": len(renderer_bytes),
+        "aligned_size": aligned_len,
+    }
+
+
 def repack_cxi_bytes(orig_cxi: bytes, new_code: bytes) -> Tuple[bytes, int]:
     cxi = bytearray(orig_cxi)
     meta = parse_ncch_and_exheader(cxi)
@@ -684,6 +819,14 @@ def cmd_info(args):
         print(f"  TWPatch RTCom     : DETECTED at VAddr 0x{rtcom_va:08X} ({tag})")
     else:
         print("  TWPatch RTCom     : Not detected (Stock TwlBg)")
+
+    s4_len = is_stage4_renderer_embedded(decomp, text_va=t_a)
+    if s4_len is not None:
+        print(
+            f"  Stage 4 Renderer  : EMBEDDED ({s4_len} / {STAGE4_MAX_BYTES} B @ "
+            f"0x{STAGE4_RUNTIME_DST_VA:08X}, src 0x{STAGE4_RODATA_SRC_VA:08X}, "
+            f"hook 0x{STAGE4_SWAP_CALLSITE_VA:08X})"
+        )
 
 
 def cmd_extract(args):
@@ -825,6 +968,20 @@ def cmd_embed_inner(args):
         f"RTCom @ 0x{info['rtcom_va']:08X} lit 0x{info['pbase_lit_va']:08X}: "
         f"0x{info['old_plugin_base']:08X} -> 0x{info['new_plugin_base']:08X}"
     )
+
+    if args.renderer:
+        with open(args.renderer, "rb") as f:
+            renderer_bytes = f.read()
+        patched_decomp, rinfo = embed_stage4_renderer(
+            patched_decomp, renderer_bytes, text_va=meta["text"][0]
+        )
+        print(
+            f"[*] Embedded Stage 4 renderer {rinfo['renderer_size']} B "
+            f"(aligned 0x{rinfo['aligned_size']:X}) at .rodata 0x{rinfo['rodata_src_va']:08X} -> "
+            f"runtime 0x{rinfo['runtime_dst_va']:08X}; boot helper 0x{rinfo['boot_helper_va']:08X} "
+            f"(from 0x{rinfo['boot_callsite_va']:08X}), swap hook 0x{rinfo['swap_callsite_va']:08X}"
+        )
+
     print(f"[*] Recompressing 0x{len(patched_decomp):X} bytes (prefix 0x{prefix:X}) & verifying BLZ safety...")
     final_cxi, code_len = repack_cxi_bytes(orig_cxi, patched_decomp)
 
@@ -906,6 +1063,7 @@ def main():
     p_ein.add_argument("orig_cxi")
     p_ein.add_argument("plugin_bin")
     p_ein.add_argument("out_cxi")
+    p_ein.add_argument("--renderer", default=None, help="Optional freestanding ARM11 Stage 4 renderer binary (linked at 0x0012F000)")
     p_ein.set_defaults(func=cmd_embed_inner)
 
     p_dbg = sub.add_parser("patch-dbg")

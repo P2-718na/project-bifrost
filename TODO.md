@@ -69,12 +69,11 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 - [x] **Stage B — 180° Projection Orientation Fix & `LGYFB1` Tunnel Integrity**:
   - Fixed `load_pica_tilted_projection()` (`+ry, -rx`, matching `citro3d` `<Mtx_PerspTilt>`), added consecutive `frame_id` dedup, cached `96 KB` `vram_stage` in `nds_capture`, `REG_MASTER_BRIGHT_A`/Forced-Blank clearing, VBlank/scanline-safe publication, 2-VBlank burst hold, and rotating DL/Palette/Texture trickle.
   - Hardware-verified on physical New 3DS: **first right-side-up, full-color textured *Mario Kart DS* at native 400×240 (`LED 0, 1, 2, 4, 5` solid green from race start)**.
-1. **Next — Stage C (Texture Orientation, Expanded Bank A TexPool & LRU DL Cache)**:
-   - Flip `dy = (height - 1u) - y` in `bifrost_tex_swizzle_pica16()` (fixes upside-down textures/faces).
-   - Switch PICA200 Color RB from `RGBA8` (`375 KB`) → `RGB565` (`187.5 KB`) to expand Bank A TexPool from `240 KB` → `432 KB` (stops per-frame thrash & white untextured meshes).
-   - Upgrade `BifrostDlCache` eviction from blind FIFO to true LRU (`last_used` updated on `CALL_DL`).
-2. **Next — Stage D (ARM11 Performance: VFPv2 FPU & Static `NSBMD` VBO Caching)**:
-   - Benchmark & enable hardware VFPv2 (`-mfpu=vfp -mfloat-abi=softfp -marm -O2`) on `project-bifrost.nds` first, then `loki.nds` to eliminate the soft-float Stage 1 CPU bottleneck (`LED 3` mostly blue).
+- [x] **Stage C — Texture V-Flip, Dual-Bank `432 KB` TexPool & True LRU DL Cache**:
+  - Flipped `dy = (height - 1u) - y` in `bifrost_tex_swizzle_pica16()` (fixes upside-down textures/faces), upgraded `BifrostDlCache` to true LRU (`last_used` updated on `CALL_DL`), and expanded texture pool to **`432 KB`** (`240 KB` Bank A + `192 KB` Bank B spill pool, keeping proven `RGBA8` Color RB after `IN=RGB565 -> OUT=RGB8` `DisplayTransfer` stalled `GX_BUSY_PPF`).
+  - Hardware-verified on physical New 3DS: small MKDS course renders right-side up with properly oriented, stable textures (`LED 0, 1, 2, 4, 5` solid green), and **`HOME` menu open/resume works cleanly** (`~149.5 KB` Bank B free). *(Larger courses exceeding `432 KB` still stream slowly / fall back to shaded white — follow-up after Stage D.)*
+1. **Next — Stage D (ARM11 Performance: Hardware VFPv2 FPU, Hot-Loop Cleanup & Static `NSBMD` VBO Caching)**:
+   - Benchmark & enable hardware VFPv2 (`-mfpu=vfp -mfloat-abi=softfp -marm -O2`) on `bifrost_gxfifo.o`/`bifrost_protocol.o`/`bifrost_texture.o` (keeping `stage4_renderer.o` entry Thumb-1) plus reciprocal UV LUT, `n % 3u` removal, and 256-entry GX opcode LUT to eliminate the soft-float Stage 1 CPU bottleneck (`LED 3` mostly blue).
    - Longer-term: cache static `NSBMD` DLs as local-space VRAM VBOs so the PICA200 vertex shader performs ModelView transforms.
 3. **Known Issues / Deferred Hardware Bugs**:
    - **Low FPS (~10–15 FPS on `loki.nds`)**: Soft-float Thumb-1 Stage 1 (`~14k` verts/frame) + per-frame `240 KB` texture pool thrash; Stage C expands the texture pool, Stage D enables VFPv2 / GPU-side MV caching.

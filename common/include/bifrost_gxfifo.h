@@ -213,7 +213,7 @@ size_t bifrost_gx_execute_batched_cached(
     BifrostGxState *st,
     const uint32_t *words,
     size_t word_count,
-    const BifrostDlCache *dl_cache,
+    BifrostDlCache *dl_cache,
     BifrostTriVertex *out_tris,
     size_t max_tris_verts,
     BifrostDrawBatch *out_batches,

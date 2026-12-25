@@ -13,6 +13,7 @@ void bifrost_dl_cache_clear(BifrostDlCache *c) {
     c->active_count = 0u;
     c->gen++;
     c->evict_cursor = 0u;
+    c->access_tick = 0u;
 }
 
 static void dl_cache_recompute_active(BifrostDlCache *c) {
@@ -75,6 +76,7 @@ static int dl_cache_alloc_slot(BifrostDlCache *c, uint16_t dl_id, uint32_t total
         s->total_bytes = total_bytes;
         s->received_bytes = 0u;
         s->ready = 0u;
+        s->last_used = ++c->access_tick;
         return 0;
     }
 
@@ -82,24 +84,32 @@ static int dl_cache_alloc_slot(BifrostDlCache *c, uint16_t dl_id, uint32_t total
     s->cap_bytes = 0u;
     s->total_bytes = 0u;
     s->received_bytes = 0u;
+    s->last_used = 0u;
     s->ready = 0u;
 
     if (c->pool_used + total_bytes > BIFROST_DL_POOL_BYTES) {
         dl_cache_compact(c, dl_id);
         if (c->pool_used + total_bytes > BIFROST_DL_POOL_BYTES) {
+            /* Bounded true-LRU eviction (never drops actively CALL_DL'd meshes) */
             uint32_t live_bytes = c->pool_used;
-            uint32_t start = c->evict_cursor;
             for (uint32_t step = 0u;
                  step < BIFROST_DL_MAX_SLOTS && (live_bytes + total_bytes > BIFROST_DL_POOL_BYTES);
                  step++) {
-                uint32_t victim = (start + step) & (BIFROST_DL_MAX_SLOTS - 1u);
-                if (victim == dl_id) {
-                    continue;
+                uint32_t victim = BIFROST_DL_MAX_SLOTS;
+                uint32_t oldest = 0u;
+                for (uint32_t i = 0u; i < BIFROST_DL_MAX_SLOTS; i++) {
+                    if (i == dl_id) continue;
+                    const BifrostDlSlot *vs = &c->slots[i];
+                    if (vs->cap_bytes == 0u) continue;
+                    if (victim == BIFROST_DL_MAX_SLOTS || vs->last_used < oldest) {
+                        victim = i;
+                        oldest = vs->last_used;
+                    }
+                }
+                if (victim >= BIFROST_DL_MAX_SLOTS) {
+                    break;
                 }
                 BifrostDlSlot *vs = &c->slots[victim];
-                if (vs->cap_bytes == 0u) {
-                    continue;
-                }
                 uint32_t freed = (vs->total_bytes + 3u) & ~3u;
                 if (freed <= live_bytes) {
                     live_bytes -= freed;
@@ -110,8 +120,8 @@ static int dl_cache_alloc_slot(BifrostDlCache *c, uint16_t dl_id, uint32_t total
                 vs->total_bytes = 0u;
                 vs->received_bytes = 0u;
                 vs->cap_bytes = 0u;
+                vs->last_used = 0u;
                 vs->ready = 0u;
-                c->evict_cursor = (victim + 1u) & (BIFROST_DL_MAX_SLOTS - 1u);
             }
             dl_cache_compact(c, dl_id);
             if (c->pool_used + total_bytes > BIFROST_DL_POOL_BYTES) {
@@ -124,6 +134,7 @@ static int dl_cache_alloc_slot(BifrostDlCache *c, uint16_t dl_id, uint32_t total
     s->cap_bytes = total_bytes;
     s->total_bytes = total_bytes;
     s->received_bytes = 0u;
+    s->last_used = ++c->access_tick;
     s->ready = 0u;
     c->pool_used += total_bytes;
     return 0;
@@ -198,6 +209,7 @@ int bifrost_dl_cache_apply_packet(BifrostDlCache *c, const void *payload, size_t
         }
 
         memcpy(c->pool + s->offset + hdr.chunk_offset, bytes + off, hdr.chunk_bytes);
+        s->last_used = ++c->access_tick;
         off += (size_t)hdr.chunk_bytes;
 
         /* Advance contiguous watermark (idempotent for exact re-sends at offset 0) */

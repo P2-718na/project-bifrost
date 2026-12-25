@@ -837,7 +837,47 @@ static int test_dl_cache_and_call_dl(void) {
     ASSERT_TRUE(vp != NULL && wc == 2u && vp[0] == 0x11223344u && vp[1] == 0x55667788u,
                 "Trailing valid DL after orphan chunk must apply intact");
 
-    printf("  [PASS] DL cache (multi-chunk, BUNDLE/CALL_DL parity, recursion guard, CLEAR_ALL, eviction, orphan skip)\n");
+    /* 7. Explicit LRU touch test: CALL_DL keeps slot 0 hot while slot 1 is evicted */
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, &hc, sizeof(hc)) == 1,
+                "CLEAR_ALL before LRU test");
+    for (uint16_t slot = 0u; slot < 12u; slot++) {
+        memset(big_words, 0, sizeof(big_words));
+        big_words[0] = 0xB0000000u | (uint32_t)slot;
+        BifrostDlDefHeader hb = {
+            slot, 0u, BIFROST_DL_MAX_BYTES, 0u, (uint16_t)BIFROST_DL_MAX_BYTES, 0u
+        };
+        memcpy(big_pkt, &hb, sizeof(hb));
+        memcpy(big_pkt + sizeof(hb), big_words, BIFROST_DL_MAX_BYTES);
+        ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, big_pkt, sizeof(big_pkt)) == 1,
+                    "Fill 384 KB pool for LRU touch test");
+    }
+    /* Touch slot 0 via CALL_DL so its last_used exceeds slots 1..11 */
+    bifrost_gxw_init(&fw, frame_words, 16);
+    uint32_t touch_id = 0u;
+    bifrost_gxw_cmd(&fw, GX_CMD_BIFROST_CALL_DL, &touch_id, 1);
+    bifrost_gxw_flush_pack(&fw);
+    bifrost_gx_init(&gx_cached);
+    (void)bifrost_gx_execute_batched_cached(
+        &gx_cached, frame_words, fw.len, &cache, t_ca, 8, b_ca, 4, &nb_ca
+    );
+    /* Now upload slot 12 -> must evict slot 1 (LRU), NOT slot 0! */
+    memset(big_words, 0, sizeof(big_words));
+    big_words[0] = 0xB000000Cu;
+    BifrostDlDefHeader h12 = {
+        12u, 0u, BIFROST_DL_MAX_BYTES, 0u, (uint16_t)BIFROST_DL_MAX_BYTES, 0u
+    };
+    memcpy(big_pkt, &h12, sizeof(h12));
+    memcpy(big_pkt + sizeof(h12), big_words, BIFROST_DL_MAX_BYTES);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, big_pkt, sizeof(big_pkt)) == 1,
+                "Upload slot 12 in LRU touch test");
+    ASSERT_TRUE(bifrost_dl_cache_lookup(&cache, 0u, &wc) != NULL,
+                "Recently CALL_DL'd slot 0 must stay retained under LRU");
+    ASSERT_TRUE(bifrost_dl_cache_lookup(&cache, 1u, &wc) == NULL,
+                "Least-recently-used slot 1 must be evicted under LRU");
+    ASSERT_TRUE(bifrost_dl_cache_lookup(&cache, 12u, &wc) != NULL,
+                "Newly uploaded slot 12 must be ready");
+
+    printf("  [PASS] DL cache (multi-chunk, BUNDLE/CALL_DL parity, recursion guard, CLEAR_ALL, LRU eviction, orphan skip)\n");
     return 0;
 }
 
@@ -852,29 +892,35 @@ static int test_pica16_morton_swizzle(void) {
     uint8_t p_11[4] = { 255, 255, 255, 128 };
     uint8_t p_20[4] = {   0, 255, 255, 255 };
     uint8_t p_80[4] = { 240,  16, 128, 192 };
+    /* (0,7) bottom-left sky-blue -> must land at Morton index 0 after PICA200 V-flip */
+    uint8_t p_07[4] = {   0, 128, 255, 255 };
     memcpy(src + ((0 * 16 + 0) * 4), p_00, 4);
     memcpy(src + ((0 * 16 + 1) * 4), p_10, 4);
     memcpy(src + ((1 * 16 + 0) * 4), p_01, 4);
     memcpy(src + ((1 * 16 + 1) * 4), p_11, 4);
     memcpy(src + ((0 * 16 + 2) * 4), p_20, 4);
     memcpy(src + ((0 * 16 + 8) * 4), p_80, 4);
+    memcpy(src + ((7 * 16 + 0) * 4), p_07, 4);
 
     uint16_t out5551[16 * 8];
     uint16_t out4444[16 * 8];
     ASSERT_TRUE(bifrost_tex_swizzle_pica16(src, 16u, 8u, false, out5551), "RGBA5551 swizzle must succeed");
     ASSERT_TRUE(bifrost_tex_swizzle_pica16(src, 16u, 8u, true,  out4444), "RGBA4 swizzle must succeed");
 
-    ASSERT_TRUE(out5551[0]  == 0xF801u, "RGBA5551 (0,0) red opaque");
-    ASSERT_TRUE(out5551[1]  == 0x07C1u, "RGBA5551 (1,0) green opaque");
-    ASSERT_TRUE(out5551[2]  == 0x003Eu, "RGBA5551 (0,1) blue transparent");
-    ASSERT_TRUE(out5551[3]  == 0xFFFFu, "RGBA5551 (1,1) white a>=128");
-    ASSERT_TRUE(out5551[4]  == 0x07FFu, "RGBA5551 (2,0) cyan opaque");
-    ASSERT_TRUE(out5551[64] == ((30u << 11) | (2u << 6) | (16u << 1) | 1u), "RGBA5551 tile1 (8,0)");
+    /* V-flipped Morton indices: y=0 -> dy=7 (my=42), y=1 -> dy=6 (my=40), y=7 -> dy=0 (my=0) */
+    ASSERT_TRUE(out5551[0]   == 0x043Fu, "RGBA5551 bottom-left (0,7) flips to index 0");
+    ASSERT_TRUE(out5551[42]  == 0xF801u, "RGBA5551 (0,0) red opaque");
+    ASSERT_TRUE(out5551[43]  == 0x07C1u, "RGBA5551 (1,0) green opaque");
+    ASSERT_TRUE(out5551[40]  == 0x003Eu, "RGBA5551 (0,1) blue transparent");
+    ASSERT_TRUE(out5551[41]  == 0xFFFFu, "RGBA5551 (1,1) white a>=128");
+    ASSERT_TRUE(out5551[46]  == 0x07FFu, "RGBA5551 (2,0) cyan opaque");
+    ASSERT_TRUE(out5551[106] == ((30u << 11) | (2u << 6) | (16u << 1) | 1u), "RGBA5551 tile1 (8,0)");
 
-    ASSERT_TRUE(out4444[0]  == 0xF00Fu, "RGBA4 (0,0) red opaque");
-    ASSERT_TRUE(out4444[2]  == 0x00F0u, "RGBA4 (0,1) blue transparent");
-    ASSERT_TRUE(out4444[3]  == 0xFFF8u, "RGBA4 (1,1) white half-alpha");
-    ASSERT_TRUE(out4444[64] == 0xF18Cu, "RGBA4 tile1 (8,0)");
+    ASSERT_TRUE(out4444[0]   == 0x08FFu, "RGBA4 bottom-left (0,7) flips to index 0");
+    ASSERT_TRUE(out4444[42]  == 0xF00Fu, "RGBA4 (0,0) red opaque");
+    ASSERT_TRUE(out4444[40]  == 0x00F0u, "RGBA4 (0,1) blue transparent");
+    ASSERT_TRUE(out4444[41]  == 0xFFF8u, "RGBA4 (1,1) white half-alpha");
+    ASSERT_TRUE(out4444[106] == 0xF18Cu, "RGBA4 tile1 (8,0)");
 
     /* 2. Reject invalid dims */
     ASSERT_TRUE(!bifrost_tex_swizzle_pica16(src, 4u, 8u, false, out5551), "Reject width < 8");

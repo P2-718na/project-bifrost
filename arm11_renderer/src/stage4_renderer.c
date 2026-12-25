@@ -27,10 +27,11 @@
  *       Depth Renderbuffer : 0x5DC00 B (375 KB, 240x400 D24S8 tiled; also
  *                            reused as 256 KB RGBA8 decode scratch pre-clear)
  *       Command List       : 0x10000 B (64 KB, steps down to 32 KB)
- *       Texture Pool       : 0x3C000 B (240 KB, steps down to 192/128/64 KB)
+ *       Texture Pool A     : 0x3C000 B (240 KB, steps down 192/128/64 KB)
  *     Bank B (0x0012BE10, ~853.5 KB free at boot):
- *       Primary VBO        : 0x80000 B (512 KB = 14,560 verts = 4,853 tris;
- *                            leaves ~341 KB officially free for HOME menu)
+ *       Primary VBO        : 0x80000 B (512 KB = 14,560 verts = 4,853 tris)
+ *       Texture Pool B     : 0x30000 B (192 KB spill pool; total 432 KB,
+ *                            leaves ~149.5 KB officially free for HOME menu)
  */
 
 #include <stdint.h>
@@ -80,7 +81,8 @@
 #define PICA_TEX_SLOT_NEED_RESET  0xFEu
 #define PICA_TEX_SCRATCH_MAX      (256u * 256u * 4u) /* 256 KB inside allocated depth_va */
 #define PICA_VBO_PREF_BYTES       0x00080000u /* 512 KB = 14,560 verts (4,853 tris) */
-#define PICA_TEX_PREF_BYTES       0x0003C000u /* 240 KB */
+#define PICA_TEX_PREF_BYTES       0x0003C000u /* 240 KB Bank A primary pool */
+#define PICA_TEX2_PREF_BYTES      0x00030000u /* 192 KB Bank B spill pool */
 
 _Static_assert(BATCH_BUF_VA + MAX_BATCHES * sizeof(BifrostDrawBatch) <= BATCH_TEX_SLOT_VA,
                "BATCH_BUF overlaps BATCH_TEX_SLOT");
@@ -256,10 +258,16 @@ typedef struct {
     uint32_t pool_base;
     uint32_t pool_size;
     uint32_t pool_used;
+    uint32_t pool2_base;
+    uint32_t pool2_size;
+    uint32_t pool2_used;
     uint32_t active_count;
     uint32_t next_evict;
     uint32_t frame_tick;
 } BifrostPicaTexCache;
+
+_Static_assert(PICA_TEX_CACHE_VA + sizeof(BifrostPicaTexCache) <= GX_STATE_VA,
+               "PICA_TEX_CACHE overlaps GX_STATE");
 
 typedef void (*twlbg_swap_fn_t)(
     uint32_t screen, uint32_t buf_idx, uint32_t left_fb, uint32_t right_fb,
@@ -621,9 +629,9 @@ static uint8_t lookup_or_upload_pica_tex(
         return PICA_TEX_SLOT_NONE;
     }
 
-    /* 2. Check pool capacity & free slot BEFORE decoding (never wipe live slots mid-frame!) */
+    /* 2. Check dual-bank pool capacity & free slot BEFORE decoding (never wipe live slots mid-frame!) */
     uint32_t tex_bytes = (pixels * 2u + 15u) & ~15u;
-    if (tc->pool_size == 0u || tex_bytes > tc->pool_size) {
+    if (tex_bytes > tc->pool_size && tex_bytes > tc->pool2_size) {
         return PICA_TEX_SLOT_NONE;
     }
     uint32_t slot_idx = PICA_TEX_CACHE_SLOTS;
@@ -633,7 +641,15 @@ static uint8_t lookup_or_upload_pica_tex(
             break;
         }
     }
-    if (tc->pool_used + tex_bytes > tc->pool_size || slot_idx >= PICA_TEX_CACHE_SLOTS) {
+    uint32_t use_pool2 = 0u;
+    uint32_t tex_va = 0u;
+    if (tc->pool_size > 0u && tc->pool_used + tex_bytes <= tc->pool_size) {
+        tex_va = tc->pool_base + tc->pool_used;
+    } else if (tc->pool2_size > 0u && tc->pool2_used + tex_bytes <= tc->pool2_size) {
+        use_pool2 = 1u;
+        tex_va = tc->pool2_base + tc->pool2_used;
+    }
+    if (tex_va == 0u || slot_idx >= PICA_TEX_CACHE_SLOTS) {
         return allow_reset ? PICA_TEX_SLOT_NEED_RESET : PICA_TEX_SLOT_NONE;
     }
 
@@ -644,7 +660,6 @@ static uint8_t lookup_or_upload_pica_tex(
         return PICA_TEX_SLOT_NONE;
     }
 
-    uint32_t tex_va = tc->pool_base + tc->pool_used;
     bool use_rgba4 = (info.format == BIFROST_TEX_FMT_A3I5 || info.format == BIFROST_TEX_FMT_A5I3);
     if (!bifrost_tex_swizzle_pica16(
             (const uint8_t *)scratch_va,
@@ -656,7 +671,11 @@ static uint8_t lookup_or_upload_pica_tex(
 
     ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(tex_va, tex_bytes);
     ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(scratch_va, pixels * 4u);
-    tc->pool_used += tex_bytes;
+    if (use_pool2) {
+        tc->pool2_used += tex_bytes;
+    } else {
+        tc->pool_used += tex_bytes;
+    }
 
     BifrostPicaTexSlot *dst = &tc->slots[slot_idx];
     dst->teximage_param = teximage_param;
@@ -750,6 +769,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                         if (slot == PICA_TEX_SLOT_NEED_RESET) {
                             memset(tc->slots, 0, sizeof(tc->slots));
                             tc->pool_used = 0u;
+                            tc->pool2_used = 0u;
                             tc->active_count = 0u;
                             tc->next_evict = 0u;
                             t->tex_pool_resets = t->tex_pool_resets + 1u;
@@ -776,7 +796,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
         t->batch_count = 0u;
     }
 
-    /* 3. Hardware clear Color (distinct tint in G0/G1; navy/black in G2/G3) + Depth=0 */
+    /* 3. Hardware clear Color (RGBA8: distinct tint in G0/G1; navy/black in G2/G3) + Depth=0 */
     mark_stage_postcode(3u);
     uint32_t inner_rgba = (gate == 0u) ? 0x0A2A2AFFu :
                           ((gate == 1u) ? 0x24102EFFu : 0x0C1224FFu);
@@ -801,7 +821,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
     /* G0 and G1 skip PICA200 3D command-list submission entirely */
     if (gate < 2u) {
         mark_stage_postcode(6u);
-        uint32_t dt_flags = ((format & 7u) << 12u);
+        uint32_t dt_flags = ((format & 7u) << 12u); /* IN=RGBA8 */
         ((twlbg_gx_disptrans_fn_t)TWLBG_GX_DISPTRANS_THUMB)(
             color_va, PICA_FB_W, PICA_FB_H,
             left_fb, PICA_FB_W, PICA_FB_H,
@@ -1098,7 +1118,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
 
     /* 5. Hardware DisplayTransfer from tiled RGBA8 renderbuffer -> linear Top LCD back buffer */
     mark_stage_postcode(6u);
-    uint32_t dt_flags = ((format & 7u) << 12u);
+    uint32_t dt_flags = ((format & 7u) << 12u); /* IN=RGBA8 */
     ((twlbg_gx_disptrans_fn_t)TWLBG_GX_DISPTRANS_THUMB)(
         color_va, PICA_FB_W, PICA_FB_H,
         left_fb, PICA_FB_W, PICA_FB_H,
@@ -1197,7 +1217,7 @@ void bifrost_swap_hook(
             BifrostPicaTexCache *tc = (BifrostPicaTexCache *)PICA_TEX_CACHE_VA;
             memset(tc, 0, sizeof(BifrostPicaTexCache));
 
-            /* Allocate Color RB, Depth RB, and Command List (64 KB pref, 32 KB fallback) from Bank A ExpHeap */
+            /* Allocate Color RB (RGBA8), Depth RB (D24S8), and Command List (64 KB pref, 32 KB fallback) from Bank A ExpHeap */
             uint32_t color_va = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_RB_SIZE);
             uint32_t depth_va = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_RB_SIZE);
             uint32_t cmd_va   = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_CMD_PREF_WORDS * sizeof(uint32_t));
@@ -1211,7 +1231,7 @@ void bifrost_swap_hook(
                 }
             }
 
-            /* Allocate Texture Pool from Bank A first (steps down gracefully) */
+            /* Allocate primary Texture Pool A from Bank A (steps down gracefully) */
             static const uint32_t k_tex_sizes_a[4] = {
                 PICA_TEX_PREF_BYTES, 0x00030000u, 0x00020000u, 0x00010000u
             };
@@ -1223,18 +1243,8 @@ void bifrost_swap_hook(
                     break;
                 }
             }
-            if (pool_base == 0u) {
-                static const uint32_t k_tex_sizes_b[2] = { 0x00020000u, 0x00010000u };
-                for (uint32_t i = 0u; i < 2u; i++) {
-                    pool_base = alloc_vram(TWLBG_BANK_B_WRAPPER_VA, k_tex_sizes_b[i]);
-                    if (pool_base != 0u) {
-                        pool_size = k_tex_sizes_b[i];
-                        break;
-                    }
-                }
-            }
 
-            /* Allocate VBO formally from Bank B ExpHeap (leaves ~341 KB free for HOME menu) */
+            /* Allocate VBO formally from Bank B ExpHeap first */
             static const uint32_t k_vbo_sizes_b[3] = {
                 PICA_VBO_PREF_BYTES, 0x00060000u, 0x00040000u
             };
@@ -1243,6 +1253,19 @@ void bifrost_swap_hook(
                 vbo_va = alloc_vram(TWLBG_BANK_B_WRAPPER_VA, k_vbo_sizes_b[i]);
                 if (vbo_va != 0u) {
                     vbo_bytes = k_vbo_sizes_b[i];
+                    break;
+                }
+            }
+
+            /* Allocate spill Texture Pool B from Bank B (240 + 192 = 432 KB; leaves ~149.5 KB free for HOME) */
+            static const uint32_t k_tex_sizes_b[4] = {
+                PICA_TEX2_PREF_BYTES, 0x00028000u, 0x00020000u, 0x00010000u
+            };
+            uint32_t pool2_base = 0u, pool2_size = 0u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                pool2_base = alloc_vram(TWLBG_BANK_B_WRAPPER_VA, k_tex_sizes_b[i]);
+                if (pool2_base != 0u) {
+                    pool2_size = k_tex_sizes_b[i];
                     break;
                 }
             }
@@ -1267,8 +1290,12 @@ void bifrost_swap_hook(
             t->vbo_max_verts = vbo_bytes / (uint32_t)sizeof(BifrostTriVertex);
             tc->pool_base    = pool_base;
             tc->pool_size    = pool_size;
+            tc->pool_used    = 0u;
+            tc->pool2_base   = pool2_base;
+            tc->pool2_size   = pool2_size;
+            tc->pool2_used   = 0u;
             t->tex_pool_va   = pool_base;
-            t->tex_pool_size = pool_size;
+            t->tex_pool_size = pool_size + pool2_size;
             t->stage_marker  = 0u;
             t->active_gate   = 0xFFu;
             t->diag_hold     = 0u;

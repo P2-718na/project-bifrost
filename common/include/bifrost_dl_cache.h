@@ -39,6 +39,7 @@ typedef struct {
     uint32_t total_bytes;
     uint32_t received_bytes;
     uint32_t cap_bytes;
+    uint32_t last_used;
     uint8_t  ready;
     uint8_t  pad[3];
 } BifrostDlSlot;
@@ -50,6 +51,7 @@ typedef struct {
     uint32_t      active_count;
     uint32_t      gen;
     uint32_t      evict_cursor;
+    uint32_t      access_tick;
 } BifrostDlCache;
 
 void bifrost_dl_cache_init(BifrostDlCache *c);

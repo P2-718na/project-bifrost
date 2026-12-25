@@ -744,7 +744,7 @@ static void execute_stream_internal(
     BifrostGxState *st,
     const uint32_t *words,
     size_t word_count,
-    const BifrostDlCache *dl_cache,
+    BifrostDlCache *dl_cache,
     BifrostTriVertex *out_tris,
     size_t max_tris_verts,
     size_t *out_count,
@@ -768,9 +768,10 @@ static void execute_stream_internal(
                 if (dl_cache != NULL && depth < 2) {
                     uint32_t dl_id = words[idx] & 0xFFFFu;
                     if (dl_id < BIFROST_DL_MAX_SLOTS) {
-                        const BifrostDlSlot *ds = &dl_cache->slots[dl_id];
+                        BifrostDlSlot *ds = &dl_cache->slots[dl_id];
                         if (ds->ready && ds->total_bytes >= 4u &&
                             ds->offset + ds->total_bytes <= BIFROST_DL_POOL_BYTES) {
+                            ds->last_used = ++dl_cache->access_tick;
                             const uint32_t *dl_words = (const uint32_t *)(dl_cache->pool + ds->offset);
                             execute_stream_internal(
                                 st, dl_words, (size_t)(ds->total_bytes >> 2u),
@@ -792,7 +793,7 @@ size_t bifrost_gx_execute_batched_cached(
     BifrostGxState *st,
     const uint32_t *words,
     size_t word_count,
-    const BifrostDlCache *dl_cache,
+    BifrostDlCache *dl_cache,
     BifrostTriVertex *out_tris,
     size_t max_tris_verts,
     BifrostDrawBatch *out_batches,

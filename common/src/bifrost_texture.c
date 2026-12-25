@@ -514,8 +514,10 @@ bool bifrost_tex_swizzle_pica16(
 
     const uint32_t tiles_x = width >> 3u;
     for (uint32_t y = 0u; y < height; y++) {
-        const uint32_t ty = y >> 3u;
-        const uint32_t my = (uint32_t)morton_x[y & 7u] << 1u;
+        /* Flip vertically to match PICA200 bottom-up V texture origin (v=0 is bottom row) */
+        const uint32_t dy = (height - 1u) - y;
+        const uint32_t ty = dy >> 3u;
+        const uint32_t my = (uint32_t)morton_x[dy & 7u] << 1u;
         const uint8_t *row = rgba8 + (size_t)y * (size_t)width * 4u;
         for (uint32_t x = 0u; x < width; x++) {
             const uint8_t *px = row + (size_t)x * 4u;

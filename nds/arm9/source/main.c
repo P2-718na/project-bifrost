@@ -7,6 +7,7 @@
  *   [Button A]    Stage 2: Connect & Ping embedded ARM11 RTCom plugin
  *   [Button X]    Stage 3/4: Toggle VRAM_A (MODE_FB0) -> LGYFB1 15-bit stream
  *   [Button Y]    Stage 4: Read-only TwlBg callsite signature check
+ *   [START]       Stage 4: Cycle ARM11 diagnostic Stage Gate (G0..G3)
  *   [SELECT]               Cycle & run live ARM11 PEEK32 memory reader
  *   [Button L/R]           Toggle Widescreen 15:9 (400x240) / 4:3 (320x240)
  *   [LEFT / RIGHT]         Cycle interactive 3D test scenes
@@ -47,7 +48,21 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x00202070u, /* 12: Stage 4 tri_count         */
     0x00202078u, /* 13: Stage 4c psc_spins        */
     0x0020207Cu, /* 14: Stage 4c p3d_spins        */
-    0x00202080u  /* 15: Stage 4c ppf_spins        */
+    0x00202080u, /* 15: Stage 4c ppf_spins        */
+    0x00202098u, /* 16: TwlBg ExpHeap A free VA   */
+    0x0020209Cu, /* 17: TwlBg ExpHeap A free size */
+    0x002020A0u, /* 18: TwlBg ExpHeap B free VA   */
+    0x002020A4u, /* 19: TwlBg ExpHeap B free size */
+    0x002020A8u  /* 20: Stage 4c stage_marker     */
+};
+
+static const char *const k_peek_labels[BIFROST_PEEK_PRESET_COUNT] = {
+    "VramHit ", "Bfr1Mag ", "HitRed  ", "HitGrn  ",
+    "HitP8   ", "SwapFrm ", "TopFbVa ", "TopStrd ",
+    "TopFmt  ", "Bfr1St  ", "Bfr1Frm ", "CrcOk   ",
+    "TriCnt  ", "PscSpin ", "P3dSpin ", "PpfSpin ",
+    "FreeA Va", "FreeA Sz", "FreeB Va", "FreeB Sz",
+    "StageMrk"
 };
 
 #define TELEM_POLL_COUNT 7u
@@ -95,6 +110,8 @@ static volatile uint8_t  s_telem_slot      = 0;
 static volatile uint32_t s_telem_val_lo    = 0;
 static volatile uint32_t s_telem_vals[TELEM_POLL_COUNT];
 static volatile bool     s_telem_has_data  = false;
+static volatile uint32_t s_telem_pair_seq  = 0;
+static uint32_t          s_last_fps_seq    = 0;
 static volatile bool     s_fps_seeded      = false;
 static volatile uint32_t s_prev_swap       = 0;
 static volatile uint32_t s_prev_crc        = 0;
@@ -173,6 +190,9 @@ static void arm9_pxi_cb(void *user, u32 val) {
                 uint32_t full = ((((uint32_t)aux) << 24) | (((uint32_t)res) << 16)) | s_telem_val_lo;
                 s_telem_vals[s_telem_slot] = full;
                 s_telem_has_data = true;
+                if (s_telem_slot == 1u) {
+                    s_telem_pair_seq++;
+                }
             }
             s_telem_slot = (uint8_t)((s_telem_slot + 1u) % TELEM_POLL_COUNT);
             break;
@@ -194,6 +214,7 @@ static void setup_local_ds_3d_mode(void) {
 
 static void setup_lgyfb1_vram_tunnel_mode(void) {
     vramSetBankA(VRAM_A_LCD);
+    dmaFillHalfWords(0, VRAM_A, 256u * 192u * 2u);
     videoSetMode(MODE_FB0);
 }
 
@@ -210,6 +231,15 @@ static const char *bfr1_status_label(uint32_t st) {
     }
 }
 
+static const char *stage_gate_label(uint8_t gate) {
+    switch (gate & 3u) {
+        case 0u: return "G0:CLR-ONLY";
+        case 1u: return "G1:CPU-ONLY";
+        case 2u: return "G2:3D-NOTEX";
+        default: return "G3:FULL-3D ";
+    }
+}
+
 int main(void) {
     defaultExceptionHandler();
 
@@ -222,17 +252,18 @@ int main(void) {
     TopOutputMode top_mode       = TOP_MODE_LOCAL_3D;
     BifrostDemoSceneId scene_id  = BIFROST_SCENE_CUBE_PYRAMID;
     bool widescreen_15_9         = true;
+    uint8_t stage_gate           = 0u; /* Starts at G0 (safe clear + transfer) */
     setup_local_ds_3d_mode();
 
     iprintf("\x1b[2J");
-    iprintf("\x1b[1;1H== PROJECT BIFROST (NDS->3DS) ==");
-    iprintf("\x1b[2;1H[A] ARM11  [X] Stream  [B] Local");
-    iprintf("\x1b[3;1H[L/R] Ratio  [</>] Scene");
-    iprintf("\x1b[4;1H[Y] TwlBg Sig   [SEL] Peek Next");
-    iprintf("\x1b[5;1H--------------------------------");
-    iprintf("\x1b[10;1H--------------------------------");
-    iprintf("\x1b[13;1H--------------------------------");
-    iprintf("\x1b[18;1H--------------------------------");
+    iprintf("\x1b[0;0H== PROJECT BIFROST (NDS->3DS) ==");
+    iprintf("\x1b[1;0H[A] ARM11  [X] Stream  [B] Local");
+    iprintf("\x1b[2;0H[L/R] Ratio  [</>] Scene        ");
+    iprintf("\x1b[3;0H[START] Gate [Y] Sig [SEL] Peek ");
+    iprintf("\x1b[4;0H--------------------------------");
+    iprintf("\x1b[9;0H--------------------------------");
+    iprintf("\x1b[12;0H--------------------------------");
+    iprintf("\x1b[17;0H--------------------------------");
 
     uint32_t frame = 0;
     uint32_t last_keys = 0;
@@ -286,6 +317,9 @@ int main(void) {
                 pxiSend(PxiChannel_User0, BIFROST_IPC_SET_DMPGL_HOOK | next_state);
             }
         }
+        if (kDown & KEY_START) {
+            stage_gate = (uint8_t)((stage_gate + 1u) & 3u);
+        }
         if (kDown & KEY_SELECT) {
             if (s_arm11_connected && !s_ipc_in_flight) {
                 uint8_t next_idx = s_peek_started
@@ -329,7 +363,9 @@ int main(void) {
             swiWaitForVBlank();
         } else {
             uint16_t flags = BIFROST_FLAG_FRAME_END |
-                (widescreen_15_9 ? BIFROST_FLAG_WIDESCREEN_15_9 : BIFROST_FLAG_PILLARBOX_4_3);
+                (widescreen_15_9 ? BIFROST_FLAG_WIDESCREEN_15_9 : BIFROST_FLAG_PILLARBOX_4_3) |
+                BIFROST_FLAG_DIAG_GATE_EN |
+                ((uint16_t)(stage_gate & 3u) << BIFROST_FLAG_DIAG_GATE_SHIFT);
 
             /* Encode into RAM staging buffer + flush cache BEFORE VBlank,
              * then DMA atomically into VRAM_A right at the start of VBlank. */
@@ -377,7 +413,12 @@ int main(void) {
             DC_FlushRange(s_vram_stage, copy_bytes);
 
             swiWaitForVBlank();
-            dmaCopyWords(3, s_vram_stage, VRAM_A, copy_bytes);
+            /* Invalidate sync bar first, DMA payload+header, then publish 8-px sync bar LAST */
+            ((volatile uint16_t *)VRAM_A)[0] = 0x0000u;
+            if (copy_bytes > 16u) {
+                dmaCopyWords(3, s_vram_stage + 8, (uint16_t *)VRAM_A + 8, copy_bytes - 16u);
+            }
+            dmaCopyWords(3, s_vram_stage, VRAM_A, 16u);
         }
 
         /* Auto-poll ARM11 telemetry round-robin every ~20 frames (3 words/sec) */
@@ -389,13 +430,14 @@ int main(void) {
 
         frame++;
 
-        /* Seed FPS/CRC baseline on first real swap_frames sample to avoid startup spike */
-        if (s_telem_has_data && !s_fps_seeded && s_telem_vals[0] > 0u) {
+        /* Seed FPS/CRC baseline on first fresh swap/crc pair to avoid 140/0 oscillation */
+        if (s_telem_pair_seq > 0u && !s_fps_seeded && s_telem_vals[0] > 0u) {
             s_prev_swap    = s_telem_vals[0];
             s_prev_crc     = s_telem_vals[1];
             s_prev_fps_frm = frame;
+            s_last_fps_seq = s_telem_pair_seq;
             s_fps_seeded   = true;
-        } else if (s_fps_seeded && (frame - s_prev_fps_frm) >= 60u) {
+        } else if (s_fps_seeded && s_telem_pair_seq != s_last_fps_seq) {
             uint32_t cur_swap = s_telem_vals[0];
             uint32_t cur_crc  = s_telem_vals[1];
             uint32_t dfrm     = frame - s_prev_fps_frm;
@@ -413,29 +455,33 @@ int main(void) {
             s_prev_swap    = cur_swap;
             s_prev_crc     = cur_crc;
             s_prev_fps_frm = frame;
+            s_last_fps_seq = s_telem_pair_seq;
         }
 
         if ((frame % 15u) == 0u || kDown != 0u || s_connect_step > 0u) {
-            iprintf("\x1b[6;1HMode : %-24s",
-                (top_mode == TOP_MODE_LOCAL_3D) ? "LOCAL DS 3D (256p)" : "LGYFB1 VRAM_A 15-bit");
-            iprintf("\x1b[7;1HRatio: %-24s",
+            if (top_mode == TOP_MODE_LOCAL_3D) {
+                iprintf("\x1b[5;0HMode : LOCAL DS 3D (%s)", stage_gate_label(stage_gate));
+            } else {
+                iprintf("\x1b[5;0HMode : LGYFB1 [%s]     ", stage_gate_label(stage_gate));
+            }
+            iprintf("\x1b[6;0HRatio: %-25s",
                 widescreen_15_9 ? "400x240 Widescreen" : "320x240 Exact 4:3");
-            iprintf("\x1b[8;1HScene: %d/%d %-20s",
+            iprintf("\x1b[7;0HScene: %d/%d %-21s",
                 (int)scene_id + 1, (int)BIFROST_SCENE_COUNT, bifrost_demo_scene_name(scene_id));
-            iprintf("\x1b[9;1HGX   : %3uw (%4uB) F=%-9lu",
+            iprintf("\x1b[8;0HGX   : %3uw (%4uB) F=%-9lu",
                 (unsigned)gx_words, (unsigned)gx_bytes, (unsigned long)frame);
 
             if (s_arm11_connected) {
-                iprintf("\x1b[11;1HRPC  :\x1b[32mON 0x%02X M%u #%-3u\x1b[39m          ",
+                iprintf("\x1b[10;0HRPC  :\x1b[32mON 0x%02X M%u #%-3u\x1b[39m          ",
                     (unsigned)s_last_ping_ack, (unsigned)s_rtc_mode, (unsigned)s_arm11_calls);
             } else if (s_connect_step > 0u) {
-                iprintf("\x1b[11;1HRPC  :\x1b[33mSTEP %u/2 M%u r%02X\x1b[39m         ",
+                iprintf("\x1b[10;0HRPC  :\x1b[33mSTEP %u/2 M%u r%02X\x1b[39m         ",
                     (unsigned)s_connect_step, (unsigned)s_rtc_mode, (unsigned)s_step_info);
             } else if (s_pxi_rx_cnt > 0u) {
-                iprintf("\x1b[11;1HRPC  :\x1b[31mERR %u s%02X r%02X\x1b[39m          ",
+                iprintf("\x1b[10;0HRPC  :\x1b[31mERR %u s%02X r%02X\x1b[39m          ",
                     s_rtcom_ok ? 1u : 0u, (unsigned)s_last_aux, (unsigned)s_last_res);
             } else {
-                iprintf("\x1b[11;1HRPC  :\x1b[33mWAIT / press [A]\x1b[39m         ");
+                iprintf("\x1b[10;0HRPC  :\x1b[33mWAIT / press [A]\x1b[39m         ");
             }
 
             const char *sig_label = "OFF ";
@@ -449,7 +495,7 @@ int main(void) {
                 sig_label = "\x1b[33m[A]?\x1b[39m";
             }
 
-            iprintf("\x1b[12;1HLGY  : S=%d T=%d B=%d Sig:%s rc%02X",
+            iprintf("\x1b[11;0HLGY  : S=%d T=%d B=%d %s r%02X    ",
                 (s_probe_mask & BIFROST_PROBE_FOUND_SYNC)   ? 1 : 0,
                 (s_probe_mask & BIFROST_PROBE_MORTON_TILED) ? 1 : 0,
                 (s_probe_mask & BIFROST_PROBE_FOUND_MAGIC)  ? 1 : 0,
@@ -458,39 +504,40 @@ int main(void) {
             if (s_telem_has_data) {
                 uint32_t fps_i = s_arm11_fps_x10 / 10u;
                 uint32_t fps_f = s_arm11_fps_x10 % 10u;
-                iprintf("\x1b[14;1HA11  : %2lu.%1lu fps  CRC:%3lu%%       ",
+                iprintf("\x1b[13;0HA11  : %2lu.%1lu fps  CRC:%3lu%%     ",
                     (unsigned long)fps_i, (unsigned long)fps_f,
                     (unsigned long)s_arm11_crc_pct);
-                iprintf("\x1b[15;1HGeo  : %3lu tri  St=%-2ld (%s)   ",
+                iprintf("\x1b[14;0HGeo  : %3lu tri  St=%-2ld (%s)   ",
                     (unsigned long)s_telem_vals[3],
                     (long)(int32_t)s_telem_vals[2],
                     bfr1_status_label(s_telem_vals[2]));
-                iprintf("\x1b[16;1HPSC  :%-6lu  P3D:%-6lu        ",
+                iprintf("\x1b[15;0HPSC  :%-6lu P3D:%-10lu   ",
                     (unsigned long)s_telem_vals[4],
                     (unsigned long)s_telem_vals[5]);
-                iprintf("\x1b[17;1HPPF  :%-6lu  Swp:%-8lu      ",
+                iprintf("\x1b[16;0HPPF  :%-6lu Swp:%-10lu   ",
                     (unsigned long)s_telem_vals[6],
                     (unsigned long)s_telem_vals[0]);
             } else {
-                iprintf("\x1b[14;1HA11  : --.- fps  CRC:---%%       ");
-                iprintf("\x1b[15;1HGeo  : --- tri  St=- (----)     ");
-                iprintf("\x1b[16;1HPSC  :------  P3D:------        ");
-                iprintf("\x1b[17;1HPPF  :------  Swp:--------      ");
+                iprintf("\x1b[13;0HA11  : --.- fps  CRC:---%%     ");
+                iprintf("\x1b[14;0HGeo  : --- tri  St=- (----)     ");
+                iprintf("\x1b[15;0HPSC  :------ P3D:----------   ");
+                iprintf("\x1b[16;0HPPF  :------ Swp:----------   ");
             }
 
             uint32_t peek_addr = k_peek_addrs[s_peek_idx];
+            const char *peek_lbl = k_peek_labels[s_peek_idx];
             if (s_peek_has_val && s_peek_ok) {
-                iprintf("\x1b[19;1HPeek : %08lX=%08lX        ",
-                    (unsigned long)(peek_addr & ~3u), (unsigned long)s_peek_val);
+                iprintf("\x1b[18;0H%s:%08lX=%08lX     ",
+                    peek_lbl, (unsigned long)(peek_addr & ~3u), (unsigned long)s_peek_val);
             } else if (s_peek_has_val) {
-                iprintf("\x1b[19;1HPeek :\x1b[31mERR r%02lX @%08lX\x1b[39m       ",
-                    (unsigned long)s_peek_val, (unsigned long)(peek_addr & ~3u));
+                iprintf("\x1b[18;0H%s:\x1b[31mERR r%02lX @%08lX\x1b[39m   ",
+                    peek_lbl, (unsigned long)s_peek_val, (unsigned long)(peek_addr & ~3u));
             } else {
-                iprintf("\x1b[19;1HPeek : %08lX [SEL]           ",
-                    (unsigned long)(peek_addr & ~3u));
+                iprintf("\x1b[18;0H%s: %08lX [SEL]      ",
+                    peek_lbl, (unsigned long)(peek_addr & ~3u));
             }
 
-            iprintf("\x1b[20;1HPXI  : rx=%-4lu e=%u k=%04lX      ",
+            iprintf("\x1b[19;0HPXI  : rx=%-5lu e=%u k=%04lX    ",
                 (unsigned long)s_pxi_rx_cnt, (unsigned)s_last_evt, (unsigned long)last_keys);
         }
     }

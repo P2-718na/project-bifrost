@@ -62,7 +62,10 @@ typedef struct {
 typedef enum {
     BIFROST_FLAG_FRAME_END       = (1u << 0), /* Triggers buffer swap on consumer */
     BIFROST_FLAG_WIDESCREEN_15_9 = (1u << 1), /* True 400x240 (0.8x proj[0][0])   */
-    BIFROST_FLAG_PILLARBOX_4_3   = (1u << 2)  /* Exact 320x240 4:3 centered       */
+    BIFROST_FLAG_PILLARBOX_4_3   = (1u << 2), /* Exact 320x240 4:3 centered       */
+    BIFROST_FLAG_DIAG_GATE_EN    = (1u << 7), /* Enables stage gate & LED overlay */
+    BIFROST_FLAG_DIAG_GATE_SHIFT = 8u,        /* Bits [9:8] = gate G0(0)..G3(3)   */
+    BIFROST_FLAG_DIAG_GATE_MASK  = (3u << 8)
 } BifrostPacketFlags;
 
 typedef struct {

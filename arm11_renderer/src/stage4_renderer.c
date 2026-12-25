@@ -9,25 +9,25 @@
  * right after glFlush + nngxWaitCmdlistDone and before PDC0/PDC1 buffer flip.
  *
  * Verified New 3DS Memory Layout (zero .data/.bss, zero TwlBg collisions):
- *   AXI WRAM (0x00202000..0x0022FFFF):
+ *   CPU-cached AXI WRAM (0x00202000..0x002FFFFF, boot-zeroed & unused by TwlBg):
  *     0x00202000 : RTCom + PEEK32 debugger (64 B, reserved)
- *     0x00202040 : BifrostStage4Telemetry (0x00202040..0x00202094)
+ *     0x00202040 : BifrostStage4Telemetry (0x00202040..0x002020B0)
  *     0x00202100 : BifrostPicaTexCache (128 slots, ~4 KB)
  *     0x00204000 : BifrostGxState (4,112 B)
- *     0x00206000 : BifrostDrawBatch batches[450] (~37 KB)
+ *     0x00206000 : BifrostDrawBatch batches[450] (37,800 B)
  *     0x0020F400 : uint8_t batch_tex_slot[450] (450 B)
  *     0x00210000 : BFR1_DECODE_TEMP_VA (64 KB)
  *     0x00220000 : BFR1_PAYLOAD_SCRATCH_VA (64 KB)
- *   VRAM Bank A Upper (0x1F120000..0x1F2FDC00, PA = VA - 0x07000000):
- *     0x1F120000 : PICA200 16-bit Morton Texture Pool (512 KB)
- *     0x1F1A0000 : PICA200 Command List (64 KB = 16,384 words)
- *     0x1F1B0000 : PICA200 Vertex Buffer (576 KB = 16,384 x 36 B BifrostTriVertex)
- *     0x1F240000 : PICA200 Color Renderbuffer (240x400 RGBA8 tiled, 384 KB)
- *     0x1F2A0000 : PICA200 Depth Renderbuffer (240x400 D24S8 tiled, 384 KB;
+ *     0x00230000 : BifrostTexMemory (622,620 B: 512 KB tex + 96 KB pltt)
+ *     0x002C9000 : BifrostDlCache   (201,740 B: 192 KB pool + 256 slots)
+ *   Proven-safe VRAM Bank A (0x1F200000..0x1F2E3FFF, PA = VA - 0x07000000):
+ *     0x1F200000 : PICA200 Color Renderbuffer (240x400 RGBA8 tiled, 384,000 B)
+ *     0x1F260000 : PICA200 Depth Renderbuffer (240x400 D24S8 tiled, 384,000 B;
  *                  also reused as 256 KB RGBA8 decode scratch BEFORE clear!)
- *   VRAM Bank B Free Top (0x1F500000..0x1F5FAFFF, above TwlBg 0x1F300000..0x1F4FD800):
- *     0x1F500000 : BifrostTexMemory (~608 KB: 512 KB tex + 96 KB pltt)
- *     0x1F599000 : BifrostDlCache   (~389 KB: 384 KB pool + 256 slots)
+ *     0x1F2C0000 : PICA200 Vertex Buffer      (97,200 B = 2,700 x 36 B BifrostTriVertex)
+ *     0x1F2D8000 : PICA200 16-bit Morton Texture Pool (32 KB)
+ *     0x1F2E0000 : PICA200 Command List       (16 KB = 4,096 words)
+ *   VRAM Bank B (0x1F300000..0x1F5FFFFF): ZERO bytes written (read-only ExpHeap probe).
  */
 
 #include <stdint.h>
@@ -38,41 +38,57 @@
 #include "bifrost_dl_cache.h"
 #include "vshader_pica.h"
 
-#define TWLBG_ORIG_SWAP_FN_THUMB  0x001088C1u
-#define TWLBG_FLUSH_DCACHE_THUMB  0x001093DDu
-#define TWLBG_GX_MEMFILL_THUMB    0x0010C2FDu
-#define TWLBG_GX_CMDLIST_THUMB    0x0010C339u
-#define TWLBG_GX_DISPTRANS_THUMB  0x0010C391u
+#define TWLBG_ORIG_SWAP_FN_THUMB       0x001088C1u
+#define TWLBG_FLUSH_DCACHE_THUMB       0x001093DDu
+#define TWLBG_INVALIDATE_DCACHE_THUMB  0x001127F9u /* svc 0x52: svcInvalidateProcessDataCache */
+#define TWLBG_GX_MEMFILL_THUMB         0x0010C2FDu
+#define TWLBG_GX_CMDLIST_THUMB         0x0010C339u
+#define TWLBG_GX_DISPTRANS_THUMB       0x0010C391u
 
 #define LGYFB1_ACTIVE_VA_PTR      0x0012A5FCu
 #define LGYFB1_FALLBACK_VA        0x1F3A8180u
 #define BFR1_PAYLOAD_MAX_BYTES    65535u
 #define BFR1_HOLD_FRAMES          6u
 
-/* Cached AXI WRAM allocations */
+/* Cached AXI WRAM allocations (0x00200000..0x002FFFFF, unused by TwlBg_n3ds) */
 #define PICA_TEX_CACHE_VA         0x00202100u
 #define GX_STATE_VA               0x00204000u
 #define BATCH_BUF_VA              0x00206000u
 #define BATCH_TEX_SLOT_VA         0x0020F400u
 #define BFR1_DECODE_TEMP_VA       0x00210000u
 #define BFR1_PAYLOAD_SCRATCH_VA   0x00220000u
+#define TEX_MEM_VA                0x00230000u
+#define DL_CACHE_VA               0x002C9000u
 
 #define MAX_BATCHES               450u
-#define MAX_TRI_VERTS             16384u
+#define MAX_TRI_VERTS             2700u
 
-/* VRAM Bank A allocations (PA = VA - 0x07000000) */
-#define PICA_TEX_POOL_VA          0x1F120000u
-#define PICA_TEX_POOL_SIZE        0x00080000u /* 512 KB */
-#define PICA_CMD_VA               0x1F1A0000u
-#define PICA_CMD_MAX_WORDS        16384u      /* 64 KB */
-#define PICA_VBO_VA               0x1F1B0000u /* 576 KB (16,384 x 36 B) */
-#define PICA_COLOR_VA             0x1F240000u
-#define PICA_DEPTH_VA             0x1F2A0000u
+/* TwlBg_n3ds nn::fnd::ExpHeap ('EXPH') base addresses (read-only free-list probe) */
+#define TWLBG_BANK_A_EXPHEAP_VA   0x0012BDD0u
+#define TWLBG_BANK_B_EXPHEAP_VA   0x0012BE28u
+
+/* Proven-safe VRAM Bank A allocations (0x1F200000..0x1F2E3FFF, PA = VA - 0x07000000) */
+#define PICA_COLOR_VA             0x1F200000u
+#define PICA_DEPTH_VA             0x1F260000u
+#define PICA_VBO_VA               0x1F2C0000u /* 96 KB: 2,700 x 36 B = 97,200 B */
+#define PICA_TEX_POOL_VA          0x1F2D8000u /* 32 KB */
+#define PICA_TEX_POOL_SIZE        0x00008000u
+#define PICA_CMD_VA               0x1F2E0000u /* 16 KB */
+#define PICA_CMD_MAX_WORDS        4096u
 #define PICA_TEX_SCRATCH_MAX      (256u * 256u * 4u) /* 256 KB inside PICA_DEPTH_VA */
 
-/* VRAM Bank B free top allocations */
-#define TEX_MEM_VA                0x1F500000u
-#define DL_CACHE_VA               0x1F599000u
+_Static_assert(BATCH_BUF_VA + MAX_BATCHES * sizeof(BifrostDrawBatch) <= BATCH_TEX_SLOT_VA,
+               "BATCH_BUF overlaps BATCH_TEX_SLOT");
+_Static_assert(TEX_MEM_VA + sizeof(BifrostTexMemory) <= DL_CACHE_VA,
+               "TEX_MEM overlaps DL_CACHE");
+_Static_assert(DL_CACHE_VA + sizeof(BifrostDlCache) <= 0x00300000u,
+               "DL_CACHE exceeds 1 MB AXI WRAM");
+_Static_assert(PICA_VBO_VA + MAX_TRI_VERTS * sizeof(BifrostTriVertex) <= PICA_TEX_POOL_VA,
+               "PICA_VBO overlaps PICA_TEX_POOL");
+_Static_assert(PICA_TEX_POOL_VA + PICA_TEX_POOL_SIZE <= PICA_CMD_VA,
+               "PICA_TEX_POOL overlaps PICA_CMD");
+_Static_assert(PICA_CMD_VA + PICA_CMD_MAX_WORDS * sizeof(uint32_t) <= 0x1F2E4000u,
+               "PICA_CMD exceeds proven-safe Bank A window");
 
 #define VRAM_VA_TO_PA(va)         ((uint32_t)(va) - 0x07000000u)
 #define PICA_COLOR_PA             VRAM_VA_TO_PA(PICA_COLOR_VA)
@@ -200,9 +216,23 @@ typedef struct {
     volatile uint32_t tex_cache_cnt;    /* 0x0020208C */
     volatile uint32_t dl_active_cnt;    /* 0x00202090 */
     volatile uint32_t last_pkt_type;    /* 0x00202094 */
+    volatile uint32_t bank_a_free_va;   /* 0x00202098 */
+    volatile uint32_t bank_a_free_sz;   /* 0x0020209C */
+    volatile uint32_t bank_b_free_va;   /* 0x002020A0 */
+    volatile uint32_t bank_b_free_sz;   /* 0x002020A4 */
+    volatile uint32_t stage_marker;     /* 0x002020A8 */
+    volatile uint32_t tex_pool_va;      /* 0x002020AC */
+    volatile uint32_t tex_pool_size;    /* 0x002020B0 */
+    volatile uint32_t active_gate;      /* 0x002020B4 */
+    volatile uint32_t diag_hold;        /* 0x002020B8 */
+    volatile uint32_t prev_left_fb;     /* 0x002020BC */
+    volatile uint32_t timeout_hits;     /* 0x002020C0 */
 } BifrostStage4Telemetry;
 
 #define TELEM ((BifrostStage4Telemetry *)0x00202040u)
+
+_Static_assert(0x00202040u + sizeof(BifrostStage4Telemetry) <= PICA_TEX_CACHE_VA,
+               "TELEM overlaps PICA_TEX_CACHE");
 
 #define PICA_TEX_CACHE_SLOTS 128u
 
@@ -221,6 +251,8 @@ typedef struct {
 
 typedef struct {
     BifrostPicaTexSlot slots[PICA_TEX_CACHE_SLOTS]; /* 4,096 B */
+    uint32_t pool_base;
+    uint32_t pool_size;
     uint32_t pool_used;
     uint32_t active_count;
     uint32_t next_evict;
@@ -400,7 +432,114 @@ static inline uint32_t wait_gx_bit_clear(uint32_t bit_mask) {
     uint32_t guard = HW_WAIT_TIMEOUT;
     while ((TWLBG_GX_BUSY_MASK & bit_mask) != 0u && --guard > 0u) {
     }
-    return HW_WAIT_TIMEOUT - guard;
+    uint32_t spins = HW_WAIT_TIMEOUT - guard;
+    if (guard == 0u) {
+        TELEM->timeout_hits = TELEM->timeout_hits + 1u;
+    }
+    return spins;
+}
+
+/*
+ * Draws an 8x8 diagnostic LED box directly into a linear 240x400 Top-Screen
+ * framebuffer (zero GSP calls; survives GPU hangs and raw VRAM_A fallback).
+ *   box_idx 0 : Stage Gate  (Cyan=G0, Magenta=G1, Yellow=G2, Green=G3)
+ *   box_idx 1 : BFR1 Link   (Green=OK, Yellow=Hold, Orange=NoSync, Red=CRC!)
+ *   box_idx 2 : GX Wait     (Green=<100k, Yellow=100k..499k, Red=TIMEOUT!)
+ *   box_idx 3 : Stage Code  (Blue=1, Purple=2, Cyan=3, Yellow=4, Orange=5, White=6, Green=7)
+ */
+static void draw_led_box(uint32_t fb_va, uint32_t stride, uint32_t format,
+                         uint32_t box_idx, uint32_t rgb24) {
+    if (fb_va < 0x1F000000u || fb_va >= 0x1F600000u || stride < 480u || stride > 1024u) {
+        return;
+    }
+    uint32_t bpp = (stride >= 960u) ? 4u : ((stride >= 720u) ? 3u : 2u);
+    (void)format;
+    uint8_t r = (uint8_t)((rgb24 >> 16u) & 0xFFu);
+    uint8_t g = (uint8_t)((rgb24 >>  8u) & 0xFFu);
+    uint8_t b = (uint8_t)(rgb24 & 0xFFu);
+    uint16_t rgb565 = (uint16_t)((((uint32_t)r >> 3u) << 11u) |
+                                 (((uint32_t)g >> 2u) <<  5u) |
+                                 ((uint32_t)b >> 3u));
+
+    uint32_t lx0 = 4u + box_idx * 10u;
+    for (uint32_t py = lx0; py < lx0 + 8u; py++) {
+        uint8_t *col = (uint8_t *)(fb_va + py * stride);
+        for (uint32_t px = 228u; px < 236u; px++) {
+            uint8_t *p = col + px * bpp;
+            if (bpp == 3u) {
+                p[0] = b;
+                p[1] = g;
+                p[2] = r;
+            } else if (bpp == 4u) {
+                p[0] = 0xFFu;
+                p[1] = b;
+                p[2] = g;
+                p[3] = r;
+            } else {
+                *(uint16_t *)p = rgb565;
+            }
+        }
+    }
+    ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(fb_va + lx0 * stride, 8u * stride);
+}
+
+static uint32_t stage_postcode_color(uint32_t stage) {
+    switch (stage) {
+        case 1u: return 0x2979FFu; /* Blue:   CPU GXFIFO */
+        case 2u: return 0xAA00FFu; /* Purple: CPU Tex Decode/Swizzle */
+        case 3u: return 0x00E5FFu; /* Cyan:   GX_MemoryFill Clear */
+        case 4u: return 0xFFD600u; /* Yellow: Build PICA CmdList */
+        case 5u: return 0xFF9100u; /* Orange: GX_ProcessCommandList (P3D) */
+        case 6u: return 0xFFFFFFu; /* White:  GX_DisplayTransfer (PPF) */
+        case 7u: return 0x00E676u; /* Green:  Frame Complete */
+        default: return 0x424242u;
+    }
+}
+
+static void mark_stage_postcode(uint32_t stage) {
+    BifrostStage4Telemetry *t = TELEM;
+    t->stage_marker = stage;
+    if (t->diag_hold > 0u && t->prev_left_fb != 0u && stage < 7u) {
+        draw_led_box(t->prev_left_fb, t->top_stride, t->top_format, 3u, stage_postcode_color(stage));
+    }
+}
+
+static void draw_diag_hud_leds(uint32_t fb_va, uint32_t stride, uint32_t format,
+                               int32_t st, uint32_t holding) {
+    BifrostStage4Telemetry *t = TELEM;
+    if (t->diag_hold == 0u) {
+        return;
+    }
+    static const uint32_t k_gate_colors[4] = {
+        0x00E5FFu, /* G0: Cyan */
+        0xE040FBu, /* G1: Magenta */
+        0xFFD600u, /* G2: Yellow */
+        0x00E676u  /* G3: Green */
+    };
+    uint32_t c_gate = k_gate_colors[t->active_gate & 3u];
+    uint32_t c_link = 0xFF6D00u; /* Orange: NO_SYNC / dropped */
+    if (st == BIFROST_OK) {
+        c_link = 0x00E676u;      /* Green: fresh valid packet */
+    } else if (st == BIFROST_ERR_CRC_MISMATCH) {
+        c_link = 0xFF1744u;      /* Red: CRC mismatch! */
+    } else if (holding) {
+        c_link = 0xFFD600u;      /* Yellow: 6-frame hold */
+    }
+
+    uint32_t peak = t->psc_spins;
+    if (t->p3d_spins > peak) peak = t->p3d_spins;
+    if (t->ppf_spins > peak) peak = t->ppf_spins;
+    uint32_t c_wait = 0x00E676u;
+    if (t->timeout_hits > 0u || peak >= HW_WAIT_TIMEOUT) {
+        c_wait = 0xFF1744u;      /* Red: GX wait timeout hit! */
+    } else if (peak >= 100000u) {
+        c_wait = 0xFFD600u;      /* Yellow: slow wait spike */
+    }
+
+    draw_led_box(fb_va, stride, format, 0u, c_gate);
+    draw_led_box(fb_va, stride, format, 1u, c_link);
+    draw_led_box(fb_va, stride, format, 2u, c_wait);
+    draw_led_box(fb_va, stride, format, 3u, stage_postcode_color(t->stage_marker));
 }
 
 static inline uint32_t pica_wrap_mode(bool repeat, bool flip) {
@@ -447,12 +586,12 @@ static uint8_t lookup_or_upload_pica_tex(
         return 0xFFu;
     }
 
-    /* 3. Allocate from contiguous 512 KB PICA texture pool (simple reset on full) */
+    /* 3. Allocate from contiguous PICA texture pool (simple reset on full) */
     uint32_t tex_bytes = (pixels * 2u + 15u) & ~15u;
-    if (tex_bytes > PICA_TEX_POOL_SIZE) {
+    if (tc->pool_size == 0u || tex_bytes > tc->pool_size) {
         return 0xFFu;
     }
-    if (tc->pool_used + tex_bytes > PICA_TEX_POOL_SIZE) {
+    if (tc->pool_used + tex_bytes > tc->pool_size) {
         memset(tc->slots, 0, sizeof(tc->slots));
         tc->pool_used = 0u;
         tc->active_count = 0u;
@@ -473,7 +612,7 @@ static uint8_t lookup_or_upload_pica_tex(
         slot_idx = 0u;
     }
 
-    uint32_t tex_va = PICA_TEX_POOL_VA + tc->pool_used;
+    uint32_t tex_va = tc->pool_base + tc->pool_used;
     bool use_rgba4 = (info.format == BIFROST_TEX_FMT_A3I5 || info.format == BIFROST_TEX_FMT_A5I3);
     if (!bifrost_tex_swizzle_pica16(
             (const uint8_t *)PICA_DEPTH_VA,
@@ -484,6 +623,7 @@ static uint8_t lookup_or_upload_pica_tex(
     }
 
     ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(tex_va, tex_bytes);
+    ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(PICA_DEPTH_VA, pixels * 4u);
     tc->pool_used += tex_bytes;
 
     BifrostPicaTexSlot *dst = &tc->slots[slot_idx];
@@ -505,6 +645,17 @@ static uint8_t lookup_or_upload_pica_tex(
 static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                                    uint16_t flags, uint32_t payload_len) {
     const uint32_t pillarbox = (flags & BIFROST_FLAG_PILLARBOX_4_3) ? 1u : 0u;
+    const uint32_t diag_en   = (flags & BIFROST_FLAG_DIAG_GATE_EN) ? 1u : 0u;
+    const uint32_t gate      = diag_en ? (((uint32_t)flags >> BIFROST_FLAG_DIAG_GATE_SHIFT) & 3u) : 3u;
+
+    BifrostStage4Telemetry *t = TELEM;
+    if (gate != t->active_gate) {
+        t->active_gate  = gate;
+        t->psc_spins    = 0u;
+        t->p3d_spins    = 0u;
+        t->ppf_spins    = 0u;
+        t->timeout_hits = 0u;
+    }
 
     BifrostGxState      *gx       = (BifrostGxState *)GX_STATE_VA;
     BifrostTriVertex    *vbo      = (BifrostTriVertex *)PICA_VBO_VA;
@@ -516,57 +667,95 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
     uint32_t            *cmd      = (uint32_t *)PICA_CMD_VA;
     const uint32_t      *words    = (const uint32_t *)BFR1_PAYLOAD_SCRATCH_VA;
 
-    /* 1. Execute DS GXFIFO stream (+ cached CALL_DL) directly into PICA_VBO_VA */
     size_t nbatches = 0u;
-    bifrost_gx_reset_frame(gx);
-    size_t nverts = bifrost_gx_execute_batched_cached(
-        gx, words, payload_len >> 2u, dl_cache,
-        vbo, MAX_TRI_VERTS, batches, MAX_BATCHES, &nbatches
-    );
-    TELEM->tri_count     = (uint32_t)(nverts / 3u);
-    TELEM->batch_count   = (uint32_t)nbatches;
-    TELEM->dl_active_cnt = dl_cache->active_count;
+    size_t nverts   = 0u;
 
-    if (nverts > 0u) {
-        ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(
-            PICA_VBO_VA, (uint32_t)(nverts * sizeof(BifrostTriVertex))
+    /* 1. Execute DS GXFIFO stream (+ cached CALL_DL) directly into PICA_VBO_VA (G1..G3) */
+    if (gate >= 1u) {
+        mark_stage_postcode(1u);
+        bifrost_gx_reset_frame(gx);
+        nverts = bifrost_gx_execute_batched_cached(
+            gx, words, payload_len >> 2u, dl_cache,
+            vbo, MAX_TRI_VERTS, batches, MAX_BATCHES, &nbatches
         );
-    }
+        t->tri_count     = (uint32_t)(nverts / 3u);
+        t->batch_count   = (uint32_t)nbatches;
+        t->dl_active_cnt = dl_cache->active_count;
 
-    /* 2. Pre-clear texture upload pass (uses PICA_DEPTH_VA as RGBA8 scratch BEFORE clear!) */
-    tc->frame_tick++;
-    for (size_t b = 0u; b < nbatches; b++) {
-        uint32_t attr = batches[b].polygon_attr;
-        uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
-        uint32_t fmt = (batches[b].teximage_param >> 26u) & 7u;
-        if (fmt != BIFROST_TEX_FMT_NONE && alpha5 != 0u && batches[b].vert_count >= 3u) {
-            tex_slot[b] = lookup_or_upload_pica_tex(
-                tc, tex_mem, batches[b].teximage_param, batches[b].pltt_base
+        if (nverts > 0u) {
+            ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(
+                PICA_VBO_VA, (uint32_t)(nverts * sizeof(BifrostTriVertex))
             );
-        } else {
-            tex_slot[b] = 0xFFu;
         }
-    }
-    TELEM->tex_cache_cnt = tc->active_count;
 
-    /* 3. Hardware clear Color (navy in 15:9, black in 4:3 pillarbox) + Depth=0 (GEQUAL) */
-    uint32_t clear_rgba = pillarbox ? 0x000000FFu : 0x0C1224FFu;
+        /* 2. Pre-clear texture upload pass (G1 & G3 run full decode/swizzle; G2 forces untextured) */
+        mark_stage_postcode(2u);
+        if (gate == 1u || gate == 3u) {
+            tc->frame_tick++;
+            for (size_t b = 0u; b < nbatches; b++) {
+                uint32_t attr = batches[b].polygon_attr;
+                uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
+                uint32_t fmt = (batches[b].teximage_param >> 26u) & 7u;
+                if (fmt != BIFROST_TEX_FMT_NONE && alpha5 != 0u && batches[b].vert_count >= 3u) {
+                    tex_slot[b] = lookup_or_upload_pica_tex(
+                        tc, tex_mem, batches[b].teximage_param, batches[b].pltt_base
+                    );
+                } else {
+                    tex_slot[b] = 0xFFu;
+                }
+            }
+        } else {
+            for (size_t b = 0u; b < nbatches; b++) {
+                tex_slot[b] = 0xFFu;
+            }
+        }
+        t->tex_cache_cnt = tc->active_count;
+    } else {
+        t->tri_count   = 0u;
+        t->batch_count = 0u;
+    }
+
+    /* 3. Hardware clear Color (distinct tint in G0/G1; navy/black in G2/G3) + Depth=0 */
+    mark_stage_postcode(3u);
+    uint32_t inner_rgba = (gate == 0u) ? 0x0A2A2AFFu :
+                          ((gate == 1u) ? 0x24102EFFu : 0x0C1224FFu);
+    uint32_t clear_rgba = pillarbox ? 0x000000FFu : inner_rgba;
     ((twlbg_gx_memfill_fn_t)TWLBG_GX_MEMFILL_THUMB)(
         PICA_COLOR_VA, PICA_COLOR_VA + PICA_RB_SIZE, clear_rgba, 0x0201u,
         PICA_DEPTH_VA, PICA_DEPTH_VA + PICA_RB_SIZE, 0x00000000u, 0x0201u
     );
     uint32_t psc_spins = wait_gx_bit_clear(GX_BUSY_PSC);
     if (pillarbox) {
-        /* Fill tile-row-aligned 320x240 inner viewport (y = 40..359) with navy */
+        /* Fill tile-row-aligned 320x240 inner viewport (y = 40..359) */
         ((twlbg_gx_memfill_fn_t)TWLBG_GX_MEMFILL_THUMB)(
-            PICA_COLOR_VA + 0x9600u, PICA_COLOR_VA + 0x54600u, 0x0C1224FFu, 0x0201u,
+            PICA_COLOR_VA + 0x9600u, PICA_COLOR_VA + 0x54600u, inner_rgba, 0x0201u,
             0u, 0u, 0u, 0u
         );
         psc_spins += wait_gx_bit_clear(GX_BUSY_PSC);
     }
-    TELEM->psc_spins = psc_spins;
+    if (psc_spins > t->psc_spins) {
+        t->psc_spins = psc_spins;
+    }
 
-    /* 4. Build PICA200 command list */
+    /* G0 and G1 skip PICA200 3D command-list submission entirely */
+    if (gate < 2u) {
+        mark_stage_postcode(6u);
+        uint32_t dt_flags = ((format & 7u) << 12u);
+        ((twlbg_gx_disptrans_fn_t)TWLBG_GX_DISPTRANS_THUMB)(
+            PICA_COLOR_VA, PICA_FB_W, PICA_FB_H,
+            left_fb, PICA_FB_W, PICA_FB_H,
+            dt_flags
+        );
+        uint32_t ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF);
+        if (ppf_spins > t->ppf_spins) {
+            t->ppf_spins = ppf_spins;
+        }
+        mark_stage_postcode(7u);
+        return;
+    }
+
+    /* 4. Build PICA200 command list (G2 = untextured 3D, G3 = full textured 3D) */
+    mark_stage_postcode(4u);
     BifrostAspectMode aspect = pillarbox
         ? BIFROST_ASPECT_PILLARBOX_320x240
         : BIFROST_ASPECT_WIDESCREEN_400x240;
@@ -580,7 +769,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
 
     /* Invalidate FB, disable TwlBg texture unit 0 / earlydepth / fragop clip */
     cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_INVALIDATE, 1u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x00011000u);
+    cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x00011000u); /* clear cache, disable all units */
     cmd_add_reg(cmd, &clen, 0x0062u, 0u);          /* EARLYDEPTH_TEST1: off */
     cmd_add_reg(cmd, &clen, 0x0047u, 0u);          /* FRAGOP_CLIP: off */
 
@@ -683,9 +872,8 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
             cmd_add_reg(cmd, &clen, r, 0u);
         }
 
-        cmd_add_masked(cmd, &clen, GPUREG_PRIMITIVE_CONFIG, 0x1u, 1u);
+        cmd_add_masked(cmd, &clen, GPUREG_PRIMITIVE_CONFIG, 0x1u, 2u); /* 3 outputs - 1 */
         cmd_add_masked(cmd, &clen, GPUREG_PRIMITIVE_CONFIG, 0x2u, 0u); /* GPU_TRIANGLES */
-        cmd_add_reg(cmd, &clen, GPUREG_PRIMITIVE_CONFIG,    2u);       /* 3 outputs - 1 */
         cmd_add_reg(cmd, &clen, GPUREG_INDEXBUFFER_CONFIG,  0x80000000u);
 
         /* Lazy state trackers across batches */
@@ -754,7 +942,9 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                         0u,
                         VRAM_VA_TO_PA(s->vram_va) >> 3u
                     };
-                    cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x00011001u);
+                    cmd_add_masked(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0xBu, 0x00001001u);
+                    cmd_add_masked(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x4u, 0x00010000u);
+                    cmd_add_reg(cmd, &clen, 0x008Bu, 0u); /* GPUREG_TEXUNIT0_SHADOW */
                     cmd_add_burst(cmd, &clen, GPUREG_TEXUNIT0_BORDER_COLOR, 5u, tex_regs, 1u);
                     cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT0_TYPE, (uint32_t)s->pica_fmt);
 
@@ -768,7 +958,7 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                         cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u, 0x00010001u);
                     }
                 } else {
-                    cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x00011000u);
+                    cmd_add_masked(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0xBu, 0x00001000u);
                     cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u, 0x00000000u);
                     cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
                     cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u, 0x00000000u);
@@ -798,6 +988,16 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
             cmd_add_masked(cmd, &clen, 0x0253u,                 0x1u, 0u);
             cmd_add_reg(cmd, &clen, 0x0231u,                    1u);
         }
+
+        /* Restore clean baseline PICA200 state before handing GPU back to TwlBg DMPGL */
+        cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG,       0x00011000u);
+        cmd_add_reg(cmd, &clen, GPUREG_FACECULLING_CONFIG,   0u);
+        cmd_add_reg(cmd, &clen, GPUREG_FRAGOP_ALPHA_TEST,    0u);
+        cmd_add_reg(cmd, &clen, GPUREG_COLOR_OPERATION,      0x00E40000u);
+        cmd_add_reg(cmd, &clen, GPUREG_DEPTH_COLOR_MASK,     0x00001F71u);
+        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u,  0x00000000u);
+        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u,  0x00000000u);
+        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u,  0x00000000u);
     }
 
     cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_FLUSH,      1u);
@@ -809,19 +1009,28 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
         cmd[clen++] = 0u;
     }
 
+    mark_stage_postcode(5u);
     ((twlbg_gx_cmdlist_fn_t)TWLBG_GX_CMDLIST_THUMB)(
         PICA_CMD_VA, clen * sizeof(uint32_t), 1u, 0u
     );
-    TELEM->p3d_spins = wait_gx_bit_clear(GX_BUSY_P3D);
+    uint32_t p3d_spins = wait_gx_bit_clear(GX_BUSY_P3D);
+    if (p3d_spins > t->p3d_spins) {
+        t->p3d_spins = p3d_spins;
+    }
 
     /* 5. Hardware DisplayTransfer from tiled RGBA8 renderbuffer -> linear Top LCD back buffer */
+    mark_stage_postcode(6u);
     uint32_t dt_flags = ((format & 7u) << 12u);
     ((twlbg_gx_disptrans_fn_t)TWLBG_GX_DISPTRANS_THUMB)(
         PICA_COLOR_VA, PICA_FB_W, PICA_FB_H,
         left_fb, PICA_FB_W, PICA_FB_H,
         dt_flags
     );
-    TELEM->ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF);
+    uint32_t ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF);
+    if (ppf_spins > t->ppf_spins) {
+        t->ppf_spins = ppf_spins;
+    }
+    mark_stage_postcode(7u);
 }
 
 static void process_incoming_packet(uint8_t pkt_type, const uint8_t *payload, size_t len,
@@ -852,6 +1061,36 @@ static void process_incoming_packet(uint8_t pkt_type, const uint8_t *payload, si
     }
 }
 
+/* Read-only bounded walk of TwlBg_n3ds nn::fnd::ExpHeap free list ('FR' blocks). */
+static void probe_expheap_largest_free(uint32_t heap_va, uint32_t *out_va, uint32_t *out_sz) {
+    *out_va = 0u;
+    *out_sz = 0u;
+    if (*(volatile uint32_t *)(heap_va + 0x00u) != 0x45585048u) { /* 'EXPH' */
+        return;
+    }
+    uint32_t heap_start = *(volatile uint32_t *)(heap_va + 0x18u);
+    uint32_t heap_end   = *(volatile uint32_t *)(heap_va + 0x1Cu);
+    uint32_t blk        = *(volatile uint32_t *)(heap_va + 0x24u);
+    for (uint32_t iter = 0u; iter < 16u; iter++) {
+        if (blk < heap_start || blk + 16u > heap_end || (blk & 3u) != 0u) {
+            break;
+        }
+        if (*(volatile uint16_t *)(blk + 0u) != 0x4652u) { /* 'FR' */
+            break;
+        }
+        uint32_t sz   = *(volatile uint32_t *)(blk + 4u);
+        uint32_t next = *(volatile uint32_t *)(blk + 12u);
+        if (sz > *out_sz) {
+            *out_va = blk + 16u;
+            *out_sz = sz;
+        }
+        if (next == blk) {
+            break;
+        }
+        blk = next;
+    }
+}
+
 __attribute__((section(".text.entry")))
 void bifrost_swap_hook(
     uint32_t screen,
@@ -870,8 +1109,28 @@ void bifrost_swap_hook(
             bifrost_gx_init((BifrostGxState *)GX_STATE_VA);
             bifrost_tex_mem_init((BifrostTexMemory *)TEX_MEM_VA);
             bifrost_dl_cache_init((BifrostDlCache *)DL_CACHE_VA);
-            memset((void *)PICA_TEX_CACHE_VA, 0, sizeof(BifrostPicaTexCache));
-            t->initialized = 1u;
+            BifrostPicaTexCache *tc = (BifrostPicaTexCache *)PICA_TEX_CACHE_VA;
+            memset(tc, 0, sizeof(BifrostPicaTexCache));
+
+            uint32_t free_a_va = 0u, free_a_sz = 0u;
+            uint32_t free_b_va = 0u, free_b_sz = 0u;
+            probe_expheap_largest_free(TWLBG_BANK_A_EXPHEAP_VA, &free_a_va, &free_a_sz);
+            probe_expheap_largest_free(TWLBG_BANK_B_EXPHEAP_VA, &free_b_va, &free_b_sz);
+            t->bank_a_free_va = free_a_va;
+            t->bank_a_free_sz = free_a_sz;
+            t->bank_b_free_va = free_b_va;
+            t->bank_b_free_sz = free_b_sz;
+
+            tc->pool_base    = PICA_TEX_POOL_VA;
+            tc->pool_size    = PICA_TEX_POOL_SIZE;
+            t->tex_pool_va   = PICA_TEX_POOL_VA;
+            t->tex_pool_size = PICA_TEX_POOL_SIZE;
+            t->stage_marker  = 0u;
+            t->active_gate   = 0xFFu;
+            t->diag_hold     = 0u;
+            t->prev_left_fb  = 0u;
+            t->timeout_hits  = 0u;
+            t->initialized   = 1u;
         }
 
         t->swap_frames = t->swap_frames + 1u;
@@ -879,12 +1138,17 @@ void bifrost_swap_hook(
         t->top_stride  = stride;
         t->top_format  = format;
 
-        /* Read TwlBg's active completed Top-Screen LGYFB1 double-buffer VA */
+        /* Read TwlBg's active completed Top-Screen LGYFB1 double-buffer VA.
+         * Do NOT fall back to LGYFB1_FALLBACK_VA when lgy_va is valid, as the
+         * other double-buffer is actively being DMA-written by LGYFB1 hardware! */
         uint32_t lgy_va = *(volatile uint32_t *)LGYFB1_ACTIVE_VA_PTR;
         if (lgy_va < 0x1F300000u || lgy_va >= 0x1F600000u) {
             lgy_va = LGYFB1_FALLBACK_VA;
         }
         t->last_lgy_va = lgy_va;
+
+        /* Invalidate ARM11 L1 D-cache over LGYFB1 DMA capture buffer before CPU read */
+        ((twlbg_flush_dcache_fn_t)TWLBG_INVALIDATE_DCACHE_THUMB)(lgy_va, 0x30000u);
 
         BifrostPacketHeader hdr;
         BifrostStatus st = bifrost_decode_morton_rgba8_frame(
@@ -893,16 +1157,9 @@ void bifrost_swap_hook(
             (void *)BFR1_DECODE_TEMP_VA,
             BFR1_PAYLOAD_MAX_BYTES
         );
-        if (st != BIFROST_OK && lgy_va != LGYFB1_FALLBACK_VA) {
-            st = bifrost_decode_morton_rgba8_frame(
-                (const uint32_t *)LGYFB1_FALLBACK_VA,
-                &hdr,
-                (void *)BFR1_DECODE_TEMP_VA,
-                BFR1_PAYLOAD_MAX_BYTES
-            );
-        }
         t->bfr1_status = (uint32_t)st;
 
+        uint32_t holding = 0u;
         if (st == BIFROST_OK &&
             (hdr.pkt_type == BIFROST_PKT_GXFIFO ||
              hdr.pkt_type == BIFROST_PKT_TEX_DELTA ||
@@ -919,16 +1176,33 @@ void bifrost_swap_hook(
             t->last_frame_id   = hdr.frame_id;
             t->last_flags      = (uint32_t)hdr.flags;
             t->last_pkt_type   = (uint32_t)hdr.pkt_type;
+            if (hdr.flags & BIFROST_FLAG_DIAG_GATE_EN) {
+                t->diag_hold = 30u;
+            } else {
+                t->diag_hold = 0u;
+            }
 
             if (gx_pending || t->last_payload_len >= 4u) {
                 render_stage4c_pica200(left_fb, format, hdr.flags, t->last_payload_len);
             }
-        } else if (t->bfr1_hold > 0u && t->last_payload_len >= 4u) {
-            t->bfr1_hold = t->bfr1_hold - 1u;
-            render_stage4c_pica200(
-                left_fb, format, (uint16_t)t->last_flags, t->last_payload_len
-            );
+        } else {
+            if (t->bfr1_hold > 0u && t->last_payload_len >= 4u) {
+                t->bfr1_hold = t->bfr1_hold - 1u;
+                holding = 1u;
+                render_stage4c_pica200(
+                    left_fb, format, (uint16_t)t->last_flags, t->last_payload_len
+                );
+            }
+            /* Keep diagnostic LED bar visible on CRC errors; fade out cleanly after [B] NO_SYNC */
+            if (st == BIFROST_ERR_CRC_MISMATCH && t->diag_hold > 0u) {
+                t->diag_hold = 30u;
+            } else if (t->diag_hold > 0u) {
+                t->diag_hold = t->diag_hold - 1u;
+            }
         }
+
+        draw_diag_hud_leds(left_fb, stride, format, (int32_t)st, holding);
+        t->prev_left_fb = left_fb;
     }
 
     ((twlbg_swap_fn_t)TWLBG_ORIG_SWAP_FN_THUMB)(

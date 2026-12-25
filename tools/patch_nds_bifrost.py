@@ -625,7 +625,9 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
     # Mark ModuleParams.comp_end = 0 (uncompressed static ARM9)
     put_u32(arm9, info["mp_off"] + 20, 0)
 
-    # 1. Expand ALL CP15 MPU Region 1 literals (4 MB 0x0200002B / 8 MB 0x0200002D) -> 16 MB (0x0200002F)
+    # 1. Expand ALL CP15 MPU Region 1 literals (4 MB 0x0200002B / 8 MB 0x0200002D) -> 8 MB (0x0200002D)
+    # Using 0x0200002D (8 MB: 0x02000000..0x027FFFFF) satisfies melonDS AND matches
+    # nds-bootstrap v2.4.2's primary mpuInitRegion1Data1 signature so it expands Region 1 to 32 MB.
     mpu_lits = syms.get("mpu_region1_lits") or []
     if not mpu_lits:
         raise RuntimeError("No CP15 MPU Region 1 literals found!")
@@ -634,7 +636,7 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
         old_val = u32(arm9, moff)
         if old_val not in (0x0200002B, 0x0200002D):
             raise RuntimeError(f"Unexpected MPU Region 1 literal {old_val:#x} at {mva:#x}")
-        put_u32(arm9, moff, 0x0200002F)
+        put_u32(arm9, moff, 0x0200002D)
 
     # 2. Prepare capture runtime + trampoline pool
     cap = bytearray(runtime_bin)
@@ -775,7 +777,7 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
     print(f"[+] Patched {out_path} ({len(rom):,} bytes)")
     print(f"    ARM9 relocated : {new_arm9_off:#x} ({len(arm9):,} bytes, uncompressed)")
     print(f"    Header CRC-16  : {hdr_crc:#06x}")
-    print(f"    MPU Region 1   : {[hex(x) for x in mpu_lits]} -> 0x0200002F (16 MB)")
+    print(f"    MPU Region 1   : {[hex(x) for x in mpu_lits]} -> 0x0200002D (8 MB, nds-bootstrap compatible)")
     print(f"    Boot stub      : {stub_va:#x} ({len(boot_stub)} B), cap={len(cap)} B, tramp={len(tramp)}/{CAP_TRAMP_MAX} B")
     print(f"    Hooks installed: SendDL={syms['NNS_G3dGeSendDL']:#x}, BufOP_N={syms['NNS_G3dGeBufferOP_N']:#x}, "
           f"CpuSend32={syms['MI_CpuSend32']:#x}, G3Mtx={g3_hooked}/4")

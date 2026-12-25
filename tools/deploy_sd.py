@@ -606,6 +606,11 @@ def main() -> int:
         help="Skip copying dumps/mkds_bifrost.nds even if present.",
     )
     parser.add_argument(
+        "--no-twlbg",
+        action="store_true",
+        help="Skip updating <SD>/luma/sysmodules/TwlBg.cxi.",
+    )
+    parser.add_argument(
         "--extra-nds",
         type=Path,
         action="append",
@@ -662,18 +667,26 @@ def main() -> int:
         extra_resolved = extra_path.resolve()
         copy_verified(extra_resolved, sd_root / "roms" / "nds" / extra_resolved.name)
 
-    # Optionally install TwlBg.cxi (backing up any different existing file)
+    # Install TwlBg.cxi (defaults to New 3DS Bifrost TwlBg when present unless --no-twlbg)
     twlbg_src: Optional[Path] = None
-    if args.twlbg_n3ds:
-        raw_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi"
-        bifrost_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"
-        twlbg_src = ensure_bifrost_twlbg_cxi(bifrost_n3ds if bifrost_n3ds.is_file() else raw_n3ds, bifrost_n3ds)
-    elif args.twlbg_o3ds:
-        raw_o3ds = REPO_ROOT / "dumps" / "TwlBg.cxi"
-        bifrost_o3ds = REPO_ROOT / "dumps" / "TwlBg_bifrost.cxi"
-        twlbg_src = ensure_bifrost_twlbg_cxi(bifrost_o3ds if bifrost_o3ds.is_file() else raw_o3ds, bifrost_o3ds)
-    elif args.twlbg:
-        twlbg_src = args.twlbg.resolve()
+    if not args.no_twlbg:
+        if args.twlbg_n3ds:
+            raw_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi"
+            bifrost_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"
+            twlbg_src = ensure_bifrost_twlbg_cxi(bifrost_n3ds if bifrost_n3ds.is_file() else raw_n3ds, bifrost_n3ds)
+        elif args.twlbg_o3ds:
+            raw_o3ds = REPO_ROOT / "dumps" / "TwlBg.cxi"
+            bifrost_o3ds = REPO_ROOT / "dumps" / "TwlBg_bifrost.cxi"
+            twlbg_src = ensure_bifrost_twlbg_cxi(bifrost_o3ds if bifrost_o3ds.is_file() else raw_o3ds, bifrost_o3ds)
+        elif args.twlbg:
+            twlbg_src = args.twlbg.resolve()
+        else:
+            raw_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds.cxi"
+            bifrost_n3ds = REPO_ROOT / "dumps" / "TwlBg_n3ds_bifrost.cxi"
+            if bifrost_n3ds.is_file() or raw_n3ds.is_file():
+                twlbg_src = ensure_bifrost_twlbg_cxi(
+                    bifrost_n3ds if bifrost_n3ds.is_file() else raw_n3ds, bifrost_n3ds
+                )
 
     twlbg_dst = sd_root / "luma" / "sysmodules" / "TwlBg.cxi"
     if twlbg_src is not None:

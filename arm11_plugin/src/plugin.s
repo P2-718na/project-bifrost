@@ -82,7 +82,13 @@ _plugin_start:
     strb    r0, [r4, r2]
     bne     .L_ret
     ldr     r2, [r4, #OFF_PEEK_ADDR]
-    ldr     r2, [r2]                /* ARM7 sends 4-byte aligned addr (& ~3u) */
+    lsrs    r3, r2, #12
+    lsrs    r1, r4, #12             /* r4 == DATA_BASE (0x00202000); r1 dead, r0 preserved */
+    cmp     r3, r1
+    bne     .L_err
+    movs    r3, #3
+    bics    r2, r3                  /* force 4-byte alignment */
+    ldr     r2, [r2]                /* guarded read strictly inside 0x00202000..0x00202FFF */
     str     r2, [r4, #OFF_PEEK_VAL]
     pop     {r4-r7, pc}
 .L_peek_rd:

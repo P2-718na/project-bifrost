@@ -33,7 +33,12 @@
 #define BIFROST_PEEK_PSC_SPINS      13u /* 0x00202078 (Stage 4c psc_spins)            */
 #define BIFROST_PEEK_P3D_SPINS      14u /* 0x0020207C (Stage 4c p3d_spins)            */
 #define BIFROST_PEEK_PPF_SPINS      15u /* 0x00202080 (Stage 4c ppf_spins)            */
-#define BIFROST_PEEK_PRESET_COUNT   16u
+#define BIFROST_PEEK_FREE_A_VA      16u /* 0x00202098 (TwlBg ExpHeap A free VA)       */
+#define BIFROST_PEEK_FREE_A_SZ      17u /* 0x0020209C (TwlBg ExpHeap A free size)     */
+#define BIFROST_PEEK_FREE_B_VA      18u /* 0x002020A0 (TwlBg ExpHeap B free VA)       */
+#define BIFROST_PEEK_FREE_B_SZ      19u /* 0x002020A4 (TwlBg ExpHeap B free size)     */
+#define BIFROST_PEEK_STAGE_MARK     20u /* 0x002020A8 (Stage 4c stage_marker)         */
+#define BIFROST_PEEK_PRESET_COUNT   21u
 
 /* ARM7 -> ARM9 reply packet packed into 24 bits (fits in PXI imm26):
  *   [23:20] = 4-bit event tag (1=upload/connect, 2=ping, 3=probe, 4=hook,

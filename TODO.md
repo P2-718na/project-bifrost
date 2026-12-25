@@ -5,7 +5,7 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 > **New Agent / Future Session Quick-Start:**
 > 1. Read **[docs/FINDINGS.md](docs/FINDINGS.md)** (especially **Section 8: Real New 3DS Hardware Bring-Up Findings**) for all verified virtual addresses, `RTCom` ABI, `LGYFB1` VRAM layout, and boot-time embedding rules.
 > 2. Run `make all` in WSL (`/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin`) to run host tests, assemble `arm11_plugin.bin`, generate `dumps/TwlBg_n3ds_bifrost.cxi`, and build `nds/project-bifrost.nds` + `ctr_harness/ctr_harness.3dsx`.
-> 3. Deploy to SD card with `python tools/deploy_sd.py --twlbg-n3ds` (full 2.64 GB backup already exists in gitignored `dumps/sd_backup/`; script auto-verifies SHA-256 and safely ejects via Win32 IOCTL).
+> 3. Deploy to SD card with `python tools/deploy_sd.py` (deploys `dumps/TwlBg_n3ds_bifrost.cxi` by default when present; use `--no-twlbg` to skip; full 2.64 GB backup already exists in gitignored `dumps/sd_backup/`; script auto-verifies SHA-256 and safely ejects via Win32 IOCTL).
 > 4. **Critical Guardrails (Hardware-Verified — Do Not Repeat Past Bugs):**
 >    * Never patch `TwlBg`'s `.code` while BLZ-compressed; always use `tools/twlbg_tool.py`.
 >    * **`0x00300000` is unmapped at runtime** after `TwlBg` boots into DS mode! The live executable segment is **`0x00100000 .. 0x001281CC`** (copied from file `0x0031F040 .. 0x0034720C` at `0x00300150` before `svc 0x7A`).
@@ -51,10 +51,21 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Auto-polled Bottom-Screen ARM11 telemetry dashboard (`A11 FPS`, `CRC %`, `tri_count`, `bfr1_status`, `swap_frames`, and per-stage `PSC`/`P3D`/`PPF` GPU wait spin counts at `0x00202078..0x00202080`).
   - Interactive D-Pad test scene switcher (`[LEFT/RIGHT]`): `Cube+Pyramid`, `3x3 Stress Grid`, and `Aspect Framing` (4:3 vs 15:9 corner markers).
   - Custom 32×32 4bpp transparent NDS banner icon (`nds/icon.bmp`) generated from frame 0 of `docs/assets/bifrost.gif` via `tools/gen_nds_icon.py`.
-1. **Diagnose & Fix Remaining Stage 4c Polish Items (Using Live Telemetry)**:
-   - Identify & eliminate the returning `LGYFB1` data-page flicker (check `CRC %` and `bfr1_status` live).
-   - Measure & optimize framerate (check `PSC`/`P3D`/`PPF` spin counts live) to hit locked 60 FPS before Phase 3.
-2. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
+- [x] **Diagnose & Fix Stage 4c Flicker, Crash & Texture Support on Physical New 3DS**:
+  - Verified all 5 scenes (including all 7 DS texture formats on Scene 4 `Textured Gallery` and Scene 5 `Lit Showcase`) in Azahar (`ctr_harness.3dsx`) and on **physical New 3DS** inside `TwlBg_n3ds_bifrost.cxi` (`PSC=5266`, `P3D=8273`, `PPF=7259`, all 4 LEDs green).
+  - Eliminated the `RTCom` `PEEK32` (`0xEEEEEEEE`) ARM11 crash with a 12-byte bounds + alignment guard in `arm11_plugin/src/plugin.s` (`252 / 252 B` exact fit) and strict step-4 echo verification in `nds/arm7/source/main.c` (zero crashes past `rx=1550+`).
+  - Eliminated `LGYFB1` raw-data flickering and raised `CRC` from `56–72%` → **`97–100%`** (Scenes 1 & 4) / **`91–99%`** (Scene 5) by calling `TwlBg_n3ds`'s built-in `svc 0x52` (`svcInvalidateProcessDataCache` at `0x001127F9`) before decoding `BFR1`.
+  - Measured exact `TwlBg_n3ds` `ExpHeap` free bounds on hardware: **Bank A `0x1F1F5A10..0x1F300000` (`1,065.5 KB`)**, **Bank B `0x1F428210..0x1F4FD800` (`853.5 KB`)**.
+  - Added `[START]` `G0..G3` stage gate, 4 Top-Screen LEDs, peak spin telemetry, atomic sync-bar-last `VRAM_A` DMA, 0-indexed HUD wrapping fix, and made `TwlBg_n3ds_bifrost.cxi` the default in `tools/deploy_sd.py`.
+1. **Next — Step 1: Optimize `svc 0x52` & Expand VRAM for *Mario Kart DS***:
+   - Two-step exact-size `svc 0x52` invalidation (`0x2000` header band + exact payload bands) to recover `59–60 fps` on small packets.
+   - Move MKDS-scale VBO (`15,360` verts = `5,120` tris) + Morton texture pool (`304 KB`) into measured free VRAM Bank B (`0x1F42A000..0x1F4FCFFF`, dynamically guarded by `ExpHeap`), with `32 KB` command list in Bank A (`0x1F2F8000`).
+2. **Next — Step 2: Unblock `mkds_bifrost.nds` White-Screen Boot Hang**:
+   - First test TWiLight Menu++ per-game **`DMA reading: Off`** and **`Async reading: Off`** (keeping `Run in: DSi mode` + `ARM9 CPU Speed: 133 MHz`).
+3. **Known Issues / Deferred Hardware Bugs**:
+   - **Random non-fatal Top-Screen freeze / stuck `CRC_MISMATCH` on rapid scene switching + `[SELECT]`**: Hard to reproduce; Top-Screen LEDs display `Green, Red, Green, Green` (GX wait healthy, `BFR1` stuck in `CRC_MISMATCH`), then immediately switch to a black screen with a single row of `VRAM_A` data/junk pixels; recovers immediately on pressing `HOME` and resuming. Suspected `LGYFB1` / `VRAM_A` VBlank phase lock or `RTCom` stall interfering with `LGYFB1` read timing — deferred until after MKDS bring-up.
+   - **Occasional bottom-screen text wrap on rapid `[SELECT]`** (recovers in <1s).
+4. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
    - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS (deferred until after MKDS bring-up).
 
 ---
@@ -96,8 +107,8 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 - [x] **Port Phase 3 + Phase 4b into New 3DS `arm11_renderer` & `ctr_harness`**:
   - Added freestanding `bifrost_tex_swizzle_pica16()` (`GPU_RGBA5551` & `GPU_RGBA4` 8×8 Morton Z-order) in `common/src/bifrost_texture.c`, upgraded `ctr_harness/source/vshader.v.pica` to 3 attributes (`pos`, `color`, `texcoord0`) and `ctr_harness` to `BifrostTriVertex` directly.
   - Upgraded `arm11_renderer/src/stage4_renderer.c` (**`19,980 / 32,768 B`**, `12,788 B` spare, `.text`-only, zero `.data`/`.bss`/undef) with 64 KB packet buffers, 16,384-vert zero-copy VRAM VBO (`5,461` tris), `BifrostTexMemory` + 384 KB `BifrostDlCache` in free VRAM Bank B top (`0x1F500000..0x1F5FAFFF`), 512 KB 16-bit Morton PICA200 texture pool in Bank A (`0x1F120000`), pre-clear decode scratch reusing `PICA_DEPTH_VA`, `BUNDLE`/`TEX_DELTA`/`DL_DEF` decoding, lazy per-batch projection + `POLYGON_ATTR` (culling, depth func/write, alpha test, blend) + `TEXUNIT0` + `TexEnv0` (`MODULATE`/`DECAL`).
-  - Rebuilt & BLZ-verified `dumps/TwlBg_n3ds_bifrost.cxi` (`1,307,648 B`); **not yet deployed to SD card or hardware-tested** (ready to test after checking `nds-bootstrap` Extended RAM placement!).
-  - *(Remaining Phase 3/4 items: `ctr_harness` emulator sanity check if desired, real New 3DS hardware verification of textured MKDS, and `BIFROST_PKT_OAM_HUD` 2D HUD overlay — deferred/community-friendly.)*
+  - Rebuilt, BLZ-verified, deployed, and **hardware-verified on physical New 3DS** across all 5 scenes (`G0..G3`, all 7 DS texture formats, `97–100%` CRC, zero crashes).
+  - *(Remaining Phase 3/4 items: MKDS-scale Bank B VRAM expansion + two-step `svc 0x52`, real New 3DS hardware bring-up of `mkds_bifrost.nds`, and `BIFROST_PKT_OAM_HUD` 2D HUD overlay — deferred/community-friendly.)*
 - [ ] **Phase 4c — Remaining MKDS & Real-Hardware Integration**:
   - [x] Verified `nds-bootstrap v2.4.2` DSi-mode RAM map (`retail/common/include/locations.h`, `hook_arm9.c`, `main.arm7.c`): relocated `nds_capture` from `0x02800000` → **`0x02400000..0x025C2000`** (760 KB clear of `0x02680000..0x027FFFFF` cardengine/tables and clear of `0x0C800000` / `0x02800000+` ROM cache; verified `478/480` VBlanks, `6,432 B` median, `30/30` CRC-16 OK). *Requires TWiLight Menu++ per-game `Run in: DSi mode` + `ARM9 CPU Speed: 133 MHz (TWL)`.*
   - [ ] **Dynamic `nds-bootstrap` Integration (Clean Patch/Fork + CI Rebase)**: Maintain the NitroSDK signature scanner + `bifrost_capture.bin` loader as a small, clean patchset/fork on top of upstream `DS-Homebrew/nds-bootstrap` (with CI auto-rebasing on upstream releases, explicit `0x02400000` reservation in `locations.h`, and a `BIFROST = 1` toggle in `nds-bootstrap.ini` / TWiLight Menu++) so commercial `.nds` ROMs work on-the-fly without PC pre-patching.

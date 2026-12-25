@@ -16,9 +16,11 @@ MAX_BYTES := 32768
 
 CFLAGS := -mcpu=mpcore -mthumb -mfloat-abi=soft -Os -ffreestanding -nostdlib -fno-builtin \
           -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+          -DBIFROST_DL_POOL_BYTES=196608u \
           -I../common/include
 CFLAGS_FAST := -mcpu=mpcore -mthumb -mfloat-abi=soft -O2 -ffreestanding -nostdlib -fno-builtin \
                -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+               -DBIFROST_DL_POOL_BYTES=196608u \
                -I../common/include -I$(BUILD_DIR)
 
 .PHONY: all clean disasm

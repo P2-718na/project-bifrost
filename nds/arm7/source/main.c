@@ -50,7 +50,12 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x00202070u, /* 12: Stage 4 tri_count         */
     0x00202078u, /* 13: Stage 4c psc_spins        */
     0x0020207Cu, /* 14: Stage 4c p3d_spins        */
-    0x00202080u  /* 15: Stage 4c ppf_spins        */
+    0x00202080u, /* 15: Stage 4c ppf_spins        */
+    0x00202098u, /* 16: TwlBg ExpHeap A free VA   */
+    0x0020209Cu, /* 17: TwlBg ExpHeap A free size */
+    0x002020A0u, /* 18: TwlBg ExpHeap B free VA   */
+    0x002020A4u, /* 19: TwlBg ExpHeap B free size */
+    0x002020A8u  /* 20: Stage 4c stage_marker     */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {
@@ -140,8 +145,8 @@ static bool rtcom_peek32(uint32_t addr, uint32_t *out_val) {
             rtcom_end_transaction();
             return false;
         }
-        /* Steps 0..2 echo the address byte before step 3 dereferences it on ARM11 */
-        if (i < 3 && rep != b) {
+        /* Verify echoed address byte on ALL 4 steps (0..3) so .L_err (0xEE) aborts immediately */
+        if (rep != b) {
             rtcom_end_transaction();
             return false;
         }

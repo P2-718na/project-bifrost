@@ -61,11 +61,12 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Added `bifrost_peek_morton_rgba8_header()` and two-step exact-size `svc 0x52` invalidation (`0x2000` header band + exact payload bands); hardware confirmed `CRC` mostly locked at `100%` (`97–100%`) across Scenes `1`, `4`, and `5`.
   - Replaced hardcoded VRAM VAs with formal one-time `TwlBg_n3ds` `ExpHeap::Alloc` (`0x0011045D`, `align = 0x80`) calls: **Bank A** (`375 KB` Color RB, `375 KB` Depth RB, `32 KB` CmdList, `240 KB` TexPool stepping down to `192/128/64 KB`) and **Bank B** (`512 KB` VBO = `14,560` verts / **`4,853` tris** stepping down to `384/256 KB`, leaving **`~341 KB` officially free for `HOME` menu**).
   - Hardware-verified `HOME` open/resume works repeatedly with zero freezes (`arm11_renderer.bin` = **`20,876 / 32,768 B`**, `.text`-only, zero `.data`/`.bss`/undef).
-1. **Next — Step 2: Unblock `loki.nds` (Patched *Mario Kart DS*) White-Screen Boot Hang**:
-   - Concrete leads found in `nds-bootstrap v2.4.2` (`retail/bootloaderi/source/arm7/main.arm7.c` & `patch_arm9.c`):
-     1. **Stale `patchOffsetCache`**: Previous `mkds_bifrost.nds` runs may have cached patch offsets from the old `0x0200002F` MPU layout (bypassed automatically by deploying as `loki.nds`).
-     2. **`findMpuDataOffsetAlt()` literal mismatch**: `patch_arm9.c` specifically searches for `0x0200002B` (`OS_Init` at `0x0200F208`), whereas `patch_nds_bifrost.py` currently rewrites both `0x0200002D` and `0x0200002B` to `0x0200002D`.
-     3. **Boot-stage log visibility**: Enable `LOGGING = 1` in `sd:/_nds/nds-bootstrap.ini` to capture `sd:/NDSBTSRP.LOG` if `loki.nds` still hangs white (zero blind guessing).
+- [x] **Step 2 — Unblock `loki.nds` (Patched *Mario Kart DS*) White-Screen Boot Hang & ARM9 Heap Collision**:
+  - `Hi-Heap guard` (`0x0200F148`: `0x023E0000` → `0x023DF000` in `tools/patch_nds_bifrost.py`) prevented `nds-bootstrap v2.4.2`'s `patchHiHeapPointer()` from expanding MKDS's main heap over `0x02400000..0x025C2000`.
+  - Hardware-verified on physical New 3DS (DSi mode + 133 MHz TWL): zero ARM9 crash; `loki.nds` boots into the MKDS demo race at native 3DS 240p with moving 3D kart shadows.
+1. **Next — Fix `loki.nds` ARM11 PICA200 Freeze & `LGYFB1` Texture/DL Sync on Physical New 3DS**:
+   - Fix ARM11 PICA200 mid-frame `BifrostPicaTexCache` reset (`vram_va = 0` → `PA = 0xF9000000`) and command-list truncation dropping `GPUREG_FINALIZE (0x0010)` in `arm11_renderer/src/stage4_renderer.c`, plus bounded eviction in `common/src/bifrost_dl_cache.c`.
+   - Fix real-hardware `LGYFB1` tunnel hazards in `nds_capture/src/capture.c` (`REG_MASTER_BRIGHT_A` / Forced Blank clearing, VBlank/scanline-safe `vram_stage` writes, 2-VBlank hold on burst frames, and palette/texture trickle) and enable Top-Screen diagnostic LEDs on `loki.nds`.
 2. **Known Issues / Deferred Hardware Bugs**:
    - **Random non-fatal Top-Screen freeze / stuck `CRC_MISMATCH` on rapid scene switching + `[SELECT]`**: Hard to reproduce; Top-Screen LEDs display `Green, Red, Green, Green` (GX wait healthy, `BFR1` stuck in `CRC_MISMATCH`), then immediately switch to a black screen with a single row of `VRAM_A` data/junk pixels; recovers immediately on pressing `HOME` and resuming. Suspected `LGYFB1` / `VRAM_A` VBlank phase lock or `RTCom` stall interfering with `LGYFB1` read timing — deferred until after `loki.nds` bring-up.
    - **Occasional bottom-screen text wrap on rapid `[SELECT]`** (recovers in <1s).

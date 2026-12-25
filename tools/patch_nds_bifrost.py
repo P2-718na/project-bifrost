@@ -336,6 +336,10 @@ def analyze_rom(info: dict) -> dict:
     syms["mpu_region1_lit"] = r1_lits[0] if r1_lits else None
     syms["mpu_region1_lits"] = r1_lits
 
+    # 1b. OS_InitArena hi-heap literal (0x023E0000 -> patched to 0x023DF000 so nds-bootstrap
+    # patchHiHeapPointer() does not grow main heap into 0x02400000..0x027C0000)
+    syms["hi_heap_lits"] = find_words(arm9, base, [0x023E0000], start=0, end=static_end_off)
+
     # 2. _start NitroStartUp BL (second BL in the 3-BL sequence right before ldr r1, =NitroMain; ldr lr, =0xFFFF0000; bx r1)
     syms["startup_bl_va"] = None
     syms["startup_orig_target"] = None
@@ -638,6 +642,14 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
             raise RuntimeError(f"Unexpected MPU Region 1 literal {old_val:#x} at {mva:#x}")
         put_u32(arm9, moff, 0x0200002D)
 
+    # 1b. Guard OS_InitArena hi-heap literal (0x023E0000 -> 0x023DF000) so nds-bootstrap's
+    # patchHiHeapPointer() does not grow MKDS's heap to 0x027C0000 over 0x02400000!
+    hi_heap_lits = syms.get("hi_heap_lits") or []
+    for hva in hi_heap_lits:
+        hoff = hva - base
+        if u32(arm9, hoff) == 0x023E0000:
+            put_u32(arm9, hoff, 0x023DF000)
+
     # 2. Prepare capture runtime + trampoline pool
     cap = bytearray(runtime_bin)
     if (len(cap) & 3) != 0:
@@ -778,6 +790,7 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
     print(f"    ARM9 relocated : {new_arm9_off:#x} ({len(arm9):,} bytes, uncompressed)")
     print(f"    Header CRC-16  : {hdr_crc:#06x}")
     print(f"    MPU Region 1   : {[hex(x) for x in mpu_lits]} -> 0x0200002D (8 MB, nds-bootstrap compatible)")
+    print(f"    Hi-Heap guard  : {[hex(x) for x in hi_heap_lits]} -> 0x023DF000 (protects 0x02400000)")
     print(f"    Boot stub      : {stub_va:#x} ({len(boot_stub)} B), cap={len(cap)} B, tramp={len(tramp)}/{CAP_TRAMP_MAX} B")
     print(f"    Hooks installed: SendDL={syms['NNS_G3dGeSendDL']:#x}, BufOP_N={syms['NNS_G3dGeBufferOP_N']:#x}, "
           f"CpuSend32={syms['MI_CpuSend32']:#x}, G3Mtx={g3_hooked}/4")

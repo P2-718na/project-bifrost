@@ -14,14 +14,18 @@ VSH_HDR   := $(BUILD_DIR)/vshader_pica.h
 OBJS      := $(BUILD_DIR)/stage4_renderer.o $(BUILD_DIR)/bifrost_protocol.o $(BUILD_DIR)/bifrost_gxfifo.o $(BUILD_DIR)/bifrost_texture.o $(BUILD_DIR)/bifrost_dl_cache.o
 MAX_BYTES := 32768
 
-CFLAGS := -mcpu=mpcore -mthumb -mfloat-abi=soft -Os -ffreestanding -nostdlib -fno-builtin \
-          -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
-          -DBIFROST_DL_POOL_BYTES=196608u \
-          -I../common/include
-CFLAGS_FAST := -mcpu=mpcore -mthumb -mfloat-abi=soft -O2 -ffreestanding -nostdlib -fno-builtin \
-               -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
-               -DBIFROST_DL_POOL_BYTES=196608u \
-               -I../common/include -I$(BUILD_DIR)
+CFLAGS_THUMB_OS := -mcpu=mpcore -mthumb -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -Os -ffreestanding -nostdlib -fno-builtin \
+                   -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+                   -DBIFROST_DL_POOL_BYTES=196608u \
+                   -I../common/include
+CFLAGS_THUMB_O2 := -mcpu=mpcore -mthumb -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -O2 -ffreestanding -nostdlib -fno-builtin \
+                   -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+                   -DBIFROST_DL_POOL_BYTES=196608u \
+                   -I../common/include -I$(BUILD_DIR)
+CFLAGS_ARM_VFP  := -mcpu=mpcore -marm -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -O2 -ffreestanding -nostdlib -fno-builtin \
+                   -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+                   -DBIFROST_DL_POOL_BYTES=196608u \
+                   -I../common/include
 
 .PHONY: all clean disasm
 
@@ -37,22 +41,22 @@ $(VSH_HDR): $(VSH_BIN) tools/gen_vshader_h.py
 	python3 tools/gen_vshader_h.py $(VSH_BIN) $@
 
 $(BUILD_DIR)/stage4_renderer.o: src/stage4_renderer.c $(VSH_HDR) ../common/include/bifrost_protocol.h ../common/include/bifrost_gxfifo.h ../common/include/bifrost_texture.h ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS_FAST) -c -o $@ $<
+	$(CC) $(CFLAGS_THUMB_O2) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_protocol.o: ../common/src/bifrost_protocol.c ../common/include/bifrost_protocol.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS_ARM_VFP) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_gxfifo.o: ../common/src/bifrost_gxfifo.c ../common/include/bifrost_gxfifo.h ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS_ARM_VFP) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_texture.o: ../common/src/bifrost_texture.c ../common/include/bifrost_texture.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS_ARM_VFP) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_dl_cache.o: ../common/src/bifrost_dl_cache.c ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS_THUMB_OS) -c -o $@ $<
 
 $(ELF): $(OBJS) linker.ld
-	$(CC) -mcpu=mpcore -mthumb -mfloat-abi=soft -nostdlib -Wl,-T,linker.ld -Wl,--gc-sections -o $@ $(OBJS) -lgcc
+	$(CC) -mcpu=mpcore -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -nostdlib -Wl,-T,linker.ld -Wl,--gc-sections -o $@ $(OBJS) -lgcc
 
 $(TARGET): $(ELF)
 	$(OBJCOPY) -O binary $< $@

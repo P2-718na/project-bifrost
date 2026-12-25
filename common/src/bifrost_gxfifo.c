@@ -118,49 +118,55 @@ void bifrost_gx_reset_frame(BifrostGxState *st) {
     st->prim_vtx_count = 0;
 }
 
+static const uint8_t k_gx_cmd_param_lut[256] = {
+    [GX_CMD_NOP]             = 0u,
+    [GX_CMD_MTX_MODE]        = 1u,
+    [GX_CMD_MTX_PUSH]        = 0u,
+    [GX_CMD_MTX_POP]         = 1u,
+    [GX_CMD_MTX_STORE]       = 1u,
+    [GX_CMD_MTX_RESTORE]     = 1u,
+    [GX_CMD_MTX_IDENTITY]    = 0u,
+    [GX_CMD_MTX_LOAD_4x4]    = 16u,
+    [GX_CMD_MTX_LOAD_4x3]    = 12u,
+    [GX_CMD_MTX_MULT_4x4]    = 16u,
+    [GX_CMD_MTX_MULT_4x3]    = 12u,
+    [GX_CMD_MTX_MULT_3x3]    = 9u,
+    [GX_CMD_MTX_SCALE]       = 3u,
+    [GX_CMD_MTX_TRANS]       = 3u,
+    [GX_CMD_COLOR]           = 1u,
+    [GX_CMD_NORMAL]          = 1u,
+    [GX_CMD_TEXCOORD]        = 1u,
+    [GX_CMD_VTX_16]          = 2u,
+    [GX_CMD_VTX_10]          = 1u,
+    [GX_CMD_VTX_XY]          = 1u,
+    [GX_CMD_VTX_XZ]          = 1u,
+    [GX_CMD_VTX_YZ]          = 1u,
+    [GX_CMD_VTX_DIFF]        = 1u,
+    [GX_CMD_POLYGON_ATTR]    = 1u,
+    [GX_CMD_TEXIMAGE_PARAM]  = 1u,
+    [GX_CMD_PLTT_BASE]       = 1u,
+    [GX_CMD_DIF_AMB]         = 1u,
+    [GX_CMD_SPE_EMI]         = 1u,
+    [GX_CMD_LIGHT_VECTOR]    = 1u,
+    [GX_CMD_LIGHT_COLOR]     = 1u,
+    [GX_CMD_SHININESS]       = 32u,
+    [GX_CMD_BEGIN_VTXS]      = 1u,
+    [GX_CMD_END_VTXS]        = 0u,
+    [GX_CMD_SWAP_BUFFERS]    = 1u,
+    [GX_CMD_VIEWPORT]        = 1u,
+    [GX_CMD_BOX_TEST]        = 3u,
+    [GX_CMD_POS_TEST]        = 2u,
+    [GX_CMD_VEC_TEST]        = 1u,
+    [GX_CMD_BIFROST_CALL_DL] = 1u
+};
+
+static const float k_inv_tex_dim[8] = {
+    1.0f / 8.0f,   1.0f / 16.0f,  1.0f / 32.0f,  1.0f / 64.0f,
+    1.0f / 128.0f, 1.0f / 256.0f, 1.0f / 512.0f, 1.0f / 1024.0f
+};
+
 size_t bifrost_gx_cmd_param_words(uint8_t cmd) {
-    switch (cmd) {
-        case GX_CMD_NOP:            return 0;
-        case GX_CMD_MTX_MODE:       return 1;
-        case GX_CMD_MTX_PUSH:       return 0;
-        case GX_CMD_MTX_POP:        return 1;
-        case GX_CMD_MTX_STORE:      return 1;
-        case GX_CMD_MTX_RESTORE:    return 1;
-        case GX_CMD_MTX_IDENTITY:   return 0;
-        case GX_CMD_MTX_LOAD_4x4:   return 16;
-        case GX_CMD_MTX_LOAD_4x3:   return 12;
-        case GX_CMD_MTX_MULT_4x4:   return 16;
-        case GX_CMD_MTX_MULT_4x3:   return 12;
-        case GX_CMD_MTX_MULT_3x3:   return 9;
-        case GX_CMD_MTX_SCALE:      return 3;
-        case GX_CMD_MTX_TRANS:      return 3;
-        case GX_CMD_COLOR:          return 1;
-        case GX_CMD_NORMAL:         return 1;
-        case GX_CMD_TEXCOORD:       return 1;
-        case GX_CMD_VTX_16:         return 2;
-        case GX_CMD_VTX_10:         return 1;
-        case GX_CMD_VTX_XY:         return 1;
-        case GX_CMD_VTX_XZ:         return 1;
-        case GX_CMD_VTX_YZ:         return 1;
-        case GX_CMD_VTX_DIFF:       return 1;
-        case GX_CMD_POLYGON_ATTR:   return 1;
-        case GX_CMD_TEXIMAGE_PARAM: return 1;
-        case GX_CMD_PLTT_BASE:      return 1;
-        case GX_CMD_DIF_AMB:        return 1;
-        case GX_CMD_SPE_EMI:        return 1;
-        case GX_CMD_LIGHT_VECTOR:   return 1;
-        case GX_CMD_LIGHT_COLOR:    return 1;
-        case GX_CMD_SHININESS:      return 32;
-        case GX_CMD_BEGIN_VTXS:     return 1;
-        case GX_CMD_END_VTXS:       return 0;
-        case GX_CMD_SWAP_BUFFERS:   return 1;
-        case GX_CMD_VIEWPORT:       return 1;
-        case GX_CMD_BOX_TEST:       return 3;
-        case GX_CMD_POS_TEST:       return 2;
-        case GX_CMD_VEC_TEST:       return 1;
-        case GX_CMD_BIFROST_CALL_DL: return 1;
-        default:                    return 0;
-    }
+    return (size_t)k_gx_cmd_param_lut[cmd];
 }
 
 typedef struct {
@@ -237,8 +243,6 @@ static void submit_current_vertex(
     float v_out = st->cur_v;
     uint32_t tex_fmt = (st->teximage_param >> 26u) & 7u;
     if (tex_fmt != 0u) {
-        uint32_t tex_w = 8u << ((st->teximage_param >> 20u) & 7u);
-        uint32_t tex_h = 8u << ((st->teximage_param >> 23u) & 7u);
         uint32_t coord_mode = (st->teximage_param >> 30u) & 3u;
         float u_tx = st->cur_u;
         float v_tx = st->cur_v;
@@ -251,8 +255,8 @@ static void submit_current_vertex(
             u_tx = st->raw_u + (lx * tm[0] + ly * tm[4] + lz * tm[8]) * (1.0f / 16.0f);
             v_tx = st->raw_v + (lx * tm[1] + ly * tm[5] + lz * tm[9]) * (1.0f / 16.0f);
         }
-        u_out = u_tx / (float)tex_w;
-        v_out = v_tx / (float)tex_h;
+        u_out = u_tx * k_inv_tex_dim[(st->teximage_param >> 20u) & 7u];
+        v_out = v_tx * k_inv_tex_dim[(st->teximage_param >> 23u) & 7u];
     }
 
     BifrostTriVertex tv;
@@ -270,15 +274,18 @@ static void submit_current_vertex(
 
     switch (st->prim_type & 3u) {
         case GX_PRIM_TRIANGLES: {
-            uint32_t slot = n % 3u;
-            st->staging[slot] = tv;
-            if (slot == 2u) {
+            if (n < 2u) {
+                st->staging[n] = tv;
+            } else {
+                st->staging[2] = tv;
                 emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[1], &st->staging[2]);
+                st->prim_vtx_count = 0u;
+                return;
             }
             break;
         }
         case GX_PRIM_QUADS: {
-            uint32_t slot = n % 4u;
+            uint32_t slot = n & 3u;
             st->staging[slot] = tv;
             if (slot == 3u) {
                 emit_tri(st, out_tris, max_verts, out_count, sink, &st->staging[0], &st->staging[1], &st->staging[2]);
@@ -754,13 +761,14 @@ static void execute_stream_internal(
     size_t idx = 0;
 
     while (idx < word_count) {
-        uint32_t pack = words[idx++];
-        for (int slot = 0; slot < 4; slot++) {
-            uint8_t cmd = (uint8_t)((pack >> (slot * 8)) & 0xFFu);
+        uint32_t rem = words[idx++];
+        while (rem != 0u) {
+            uint8_t cmd = (uint8_t)(rem & 0xFFu);
+            rem >>= 8u;
             if (cmd == GX_CMD_NOP) {
                 continue;
             }
-            size_t nparams = bifrost_gx_cmd_param_words(cmd);
+            size_t nparams = (size_t)k_gx_cmd_param_lut[cmd];
             if (idx + nparams > word_count) {
                 return; /* Truncated stream guard */
             }

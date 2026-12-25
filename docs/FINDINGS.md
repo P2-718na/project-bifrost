@@ -432,6 +432,10 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
     * Upgraded `BifrostDlCache` eviction from blind FIFO to true LRU (`last_used` / `access_tick` updated on allocation, chunk write, and every `GX_CMD_BIFROST_CALL_DL` hit).
     * **Hardware regression avoided (`RGB565` RB)**: Switching Color RB from `RGBA8` → `RGB565` stalled `GX_BUSY_PPF` (`LED 2 = RED`, raw noise on `left_fb`) on `TwlBg_n3ds`'s `GX_DisplayTransfer` (`IN=RGB565 -> OUT=RGB8`). Restored proven `RGBA8` Color RB (`375 KB`) and instead reached **`432 KB`** via a dual-bank `ExpHeap::Alloc` pool: **`240 KB` Bank A + `192 KB` Bank B spill pool** (leaving `~149.5 KB` free in Bank B).
     * **Hardware result**: Small MKDS course renders right-side up with properly oriented textures and stable visuals (`LED 0, 1, 2, 4, 5` solid green), and **`HOME` menu open/resume works cleanly** with `~149.5 KB` Bank B headroom. Larger courses still exceed `432 KB` (slow/incomplete streaming and some shaded-white fallbacks — deferred until after Stage D performance work).
+  * **Stage D.1 — ARM32 Hardware VFPv2 & `GXFIFO` Hot-Loop Cleanup (Hardware-Verified on Physical New 3DS)**:
+    * Replaced per-vertex `fdiv` UV normalization with an 8-entry reciprocal LUT (`k_inv_tex_dim[8]`), removed software `n % 3u` (`__aeabi_uidivmod`), replaced the 40-case `bifrost_gx_cmd_param_words()` switch with a 256-byte `.rodata` LUT, and added NOP early-break in `execute_stream_internal()`.
+    * Switched `bifrost_gxfifo.o`, `bifrost_protocol.o`, and `bifrost_texture.o` to **ARM32 + Hardware VFPv2 (`-marm -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -O2`)**, keeping `stage4_renderer.o` (`0x0012F000` entry) and `bifrost_dl_cache.o` in Thumb-1 (`210` VFPv2 compute insns, zero `__aeabi_f*`/`__aeabi_uidivmod` in `bifrost_gxfifo.o`, `25,468 / 32,768 B`).
+    * **Hardware result**: Noticeably smoother Top Screen with zero crashes, still `< 30 FPS` and `LED 3` still mostly Blue (Stage 1 CPU vertex transform / VBO write bandwidth bound).
 
 
 

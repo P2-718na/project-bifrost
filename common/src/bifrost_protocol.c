@@ -305,6 +305,50 @@ static inline uint16_t read_morton_rgba8_rgb555(const uint32_t *vram_morton_rgba
     return (uint16_t)(r5 | (g5 << 5u) | (b5 << 10u));
 }
 
+BifrostStatus bifrost_peek_morton_rgba8_header(
+    const uint32_t *vram_morton_rgba8,
+    BifrostPacketHeader *out_hdr
+) {
+    if (vram_morton_rgba8 == NULL || out_hdr == NULL) {
+        return BIFROST_ERR_NULL_ARG;
+    }
+
+    for (size_t i = 0; i < BIFROST_SYNC_PIXELS; i++) {
+        if (read_morton_rgba8_rgb555(vram_morton_rgba8, i) != s_sync_pattern[i]) {
+            return BIFROST_ERR_NO_SYNC;
+        }
+    }
+
+    BifrostPacketHeader hdr;
+    uint8_t *hdr_bytes = (uint8_t *)&hdr;
+    uint32_t bitbuf = 0;
+    unsigned int bitcnt = 0;
+    size_t px_idx = BIFROST_SYNC_PIXELS;
+
+    for (size_t i = 0; i < sizeof(hdr); i++) {
+        while (bitcnt < 8u) {
+            bitbuf |= ((uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++)) << bitcnt;
+            bitcnt += 15u;
+        }
+        hdr_bytes[i] = (uint8_t)(bitbuf & 0xFFu);
+        bitbuf >>= 8u;
+        bitcnt -= 8u;
+    }
+
+    if (hdr.magic != BIFROST_PACKET_MAGIC) {
+        return BIFROST_ERR_BAD_MAGIC;
+    }
+    if (hdr.version != BIFROST_PROTOCOL_VERSION) {
+        return BIFROST_ERR_BAD_VERSION;
+    }
+    if ((sizeof(hdr) + (size_t)hdr.payload_len) > BIFROST_MAX_FRAME_BYTES) {
+        return BIFROST_ERR_TOO_LARGE;
+    }
+
+    *out_hdr = hdr;
+    return BIFROST_OK;
+}
+
 BifrostStatus bifrost_decode_morton_rgba8_frame(
     const uint32_t *vram_morton_rgba8,
     BifrostPacketHeader *out_hdr,

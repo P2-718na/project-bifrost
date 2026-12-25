@@ -257,6 +257,15 @@ static int test_morton_rgba8_codec(void) {
         }
 
         memset(rx, 0, sizeof(rx));
+        BifrostPacketHeader peek_hdr;
+        st = bifrost_peek_morton_rgba8_header(morton_buf, &peek_hdr);
+        ASSERT_TRUE(st == BIFROST_OK, "bifrost_peek_morton_rgba8_header must succeed");
+        ASSERT_TRUE(peek_hdr.magic == BIFROST_PACKET_MAGIC, "peek magic mismatch");
+        ASSERT_TRUE(peek_hdr.pkt_type == BIFROST_PKT_GXFIFO, "peek pkt_type mismatch");
+        ASSERT_TRUE(peek_hdr.flags == (BIFROST_FLAG_FRAME_END | BIFROST_FLAG_PILLARBOX_4_3), "peek flags mismatch");
+        ASSERT_TRUE(peek_hdr.frame_id == 5000u + (uint32_t)t, "peek frame_id mismatch");
+        ASSERT_TRUE(peek_hdr.payload_len == len, "peek payload_len mismatch");
+
         st = bifrost_decode_morton_rgba8_frame(morton_buf, &hdr, rx, sizeof(rx));
         ASSERT_TRUE(st == BIFROST_OK, "bifrost_decode_morton_rgba8_frame must succeed");
         ASSERT_TRUE(hdr.frame_id == 5000u + (uint32_t)t, "Morton frame_id mismatch");

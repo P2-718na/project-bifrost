@@ -412,6 +412,12 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
     * **Bank A free**: **`0x1F1F5A10 .. 0x1F300000`** (`0x0010A5F0` = **`1,065.5 KB`**) — confirms our earlier `0x1F1A0000` layout overlapped live `TwlBg` Bank A allocations.
     * **Bank B free**: **`0x1F428210 .. 0x1F4FD800`** (`0x000D55F0` = **`853.5 KB`**) — completely untouched and available for MKDS-scale VBO + Morton texture pool.
   * **Deferred minor quirk**: Rapid scene switching + `[SELECT]` polling can rarely trigger a non-fatal Top-Screen freeze (`LEDs = Green, Red, Green, Green` → black screen with single row of `VRAM_A` pixels; recovers immediately via `HOME` + resume). Tracked in `TODO.md`.
+  * **MKDS-scale expansion, two-step `svc 0x52` & formal `ExpHeap::Alloc` (hardware-verified on physical New 3DS)**:
+    * Added `bifrost_peek_morton_rgba8_header()` in `common/src/bifrost_protocol.c` so `bifrost_swap_hook()` invalidates only the first `0x2000` B (8 KB) Morton band to peek the 16-byte header, then invalidates only the exact Morton bands spanned by `hdr.payload_len` (cutting `svc 0x52` work 12×–24× on small frames). Hardware confirmed `CRC` spends most time at `100%` (range `97–100%`) across Scenes `1`, `4`, and `5`.
+    * **Formal `ExpHeap::Alloc` VRAM reservation (fixed `HOME` menu freeze)**: Writing directly to unallocated Bank B free space (`0x1F42A000..0x1F4FCFFF`) collided with `TwlBg`'s `HOME` menu allocation. Replaced all hardcoded Bank A/B VAs with formal one-time calls to `TwlBg_n3ds`'s `ExpHeap::Alloc` wrapper at **`0x0011045D`** (`align = 0x80`, Bank A `0x0012BDB8`: `375 KB` Color RB, `375 KB` Depth RB, `32 KB` CmdList, `240 KB` TexPool stepping down to `192/128/64 KB`; Bank B `0x0012BE10`: `512 KB` VBO = `14,560` verts / `4,853` tris stepping down to `384/256 KB`, leaving **`~341 KB` officially free in Bank B `ExpHeap` for `HOME` menu**). `FreeA/B Va/Sz` now report remaining free space after allocation.
+    * **Hardware verified**: `HOME` menu open/resume works repeatedly with zero freezes across Scenes `1`, `4`, and `5`. *(The rare black-screen + single-row-of-pixels state triggered by rapid scene+`[SELECT]` switching still recovers cleanly via `HOME` and remains deferred in `TODO.md`.)*
+    * **Codename**: The patched *Mario Kart DS* test ROM is now codenamed **`loki.nds`** (deployed via `tools/deploy_sd.py` to `<SD>/roms/nds/loki.nds`).
+
 
 
 

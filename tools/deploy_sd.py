@@ -601,9 +601,11 @@ def main() -> int:
         help="Do not safely eject the SD card after deployment.",
     )
     parser.add_argument(
+        "--no-loki",
         "--no-mkds",
+        dest="no_loki",
         action="store_true",
-        help="Skip copying dumps/mkds_bifrost.nds even if present.",
+        help="Skip copying dumps/loki.nds (patched MKDS) even if present.",
     )
     parser.add_argument(
         "--no-twlbg",
@@ -659,9 +661,11 @@ def main() -> int:
         sd_root / "3ds" / "ctr_harness.3dsx",
     )
 
-    mkds_rom = REPO_ROOT / "dumps" / "mkds_bifrost.nds"
-    if not args.no_mkds and mkds_rom.is_file():
-        copy_verified(mkds_rom, sd_root / "roms" / "nds" / "mkds_bifrost.nds")
+    loki_rom = REPO_ROOT / "dumps" / "loki.nds"
+    if not loki_rom.is_file():
+        loki_rom = REPO_ROOT / "dumps" / "mkds_bifrost.nds"
+    if not args.no_loki and loki_rom.is_file():
+        copy_verified(loki_rom, sd_root / "roms" / "nds" / "loki.nds")
 
     for extra_path in args.extra_nds:
         extra_resolved = extra_path.resolve()

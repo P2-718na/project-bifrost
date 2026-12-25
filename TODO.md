@@ -57,16 +57,20 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Eliminated `LGYFB1` raw-data flickering and raised `CRC` from `56–72%` → **`97–100%`** (Scenes 1 & 4) / **`91–99%`** (Scene 5) by calling `TwlBg_n3ds`'s built-in `svc 0x52` (`svcInvalidateProcessDataCache` at `0x001127F9`) before decoding `BFR1`.
   - Measured exact `TwlBg_n3ds` `ExpHeap` free bounds on hardware: **Bank A `0x1F1F5A10..0x1F300000` (`1,065.5 KB`)**, **Bank B `0x1F428210..0x1F4FD800` (`853.5 KB`)**.
   - Added `[START]` `G0..G3` stage gate, 4 Top-Screen LEDs, peak spin telemetry, atomic sync-bar-last `VRAM_A` DMA, 0-indexed HUD wrapping fix, and made `TwlBg_n3ds_bifrost.cxi` the default in `tools/deploy_sd.py`.
-1. **Next — Step 1: Optimize `svc 0x52` & Expand VRAM for *Mario Kart DS***:
-   - Two-step exact-size `svc 0x52` invalidation (`0x2000` header band + exact payload bands) to recover `59–60 fps` on small packets.
-   - Move MKDS-scale VBO (`15,360` verts = `5,120` tris) + Morton texture pool (`304 KB`) into measured free VRAM Bank B (`0x1F42A000..0x1F4FCFFF`, dynamically guarded by `ExpHeap`), with `32 KB` command list in Bank A (`0x1F2F8000`).
-2. **Next — Step 2: Unblock `mkds_bifrost.nds` White-Screen Boot Hang**:
-   - First test TWiLight Menu++ per-game **`DMA reading: Off`** and **`Async reading: Off`** (keeping `Run in: DSi mode` + `ARM9 CPU Speed: 133 MHz`).
-3. **Known Issues / Deferred Hardware Bugs**:
-   - **Random non-fatal Top-Screen freeze / stuck `CRC_MISMATCH` on rapid scene switching + `[SELECT]`**: Hard to reproduce; Top-Screen LEDs display `Green, Red, Green, Green` (GX wait healthy, `BFR1` stuck in `CRC_MISMATCH`), then immediately switch to a black screen with a single row of `VRAM_A` data/junk pixels; recovers immediately on pressing `HOME` and resuming. Suspected `LGYFB1` / `VRAM_A` VBlank phase lock or `RTCom` stall interfering with `LGYFB1` read timing — deferred until after MKDS bring-up.
+- [x] **Step 1 — Optimize `svc 0x52` & Formally Reserve MKDS-Scale VRAM (`ExpHeap::Alloc`)**:
+  - Added `bifrost_peek_morton_rgba8_header()` and two-step exact-size `svc 0x52` invalidation (`0x2000` header band + exact payload bands); hardware confirmed `CRC` mostly locked at `100%` (`97–100%`) across Scenes `1`, `4`, and `5`.
+  - Replaced hardcoded VRAM VAs with formal one-time `TwlBg_n3ds` `ExpHeap::Alloc` (`0x0011045D`, `align = 0x80`) calls: **Bank A** (`375 KB` Color RB, `375 KB` Depth RB, `32 KB` CmdList, `240 KB` TexPool stepping down to `192/128/64 KB`) and **Bank B** (`512 KB` VBO = `14,560` verts / **`4,853` tris** stepping down to `384/256 KB`, leaving **`~341 KB` officially free for `HOME` menu**).
+  - Hardware-verified `HOME` open/resume works repeatedly with zero freezes (`arm11_renderer.bin` = **`20,876 / 32,768 B`**, `.text`-only, zero `.data`/`.bss`/undef).
+1. **Next — Step 2: Unblock `loki.nds` (Patched *Mario Kart DS*) White-Screen Boot Hang**:
+   - Concrete leads found in `nds-bootstrap v2.4.2` (`retail/bootloaderi/source/arm7/main.arm7.c` & `patch_arm9.c`):
+     1. **Stale `patchOffsetCache`**: Previous `mkds_bifrost.nds` runs may have cached patch offsets from the old `0x0200002F` MPU layout (bypassed automatically by deploying as `loki.nds`).
+     2. **`findMpuDataOffsetAlt()` literal mismatch**: `patch_arm9.c` specifically searches for `0x0200002B` (`OS_Init` at `0x0200F208`), whereas `patch_nds_bifrost.py` currently rewrites both `0x0200002D` and `0x0200002B` to `0x0200002D`.
+     3. **Boot-stage log visibility**: Enable `LOGGING = 1` in `sd:/_nds/nds-bootstrap.ini` to capture `sd:/NDSBTSRP.LOG` if `loki.nds` still hangs white (zero blind guessing).
+2. **Known Issues / Deferred Hardware Bugs**:
+   - **Random non-fatal Top-Screen freeze / stuck `CRC_MISMATCH` on rapid scene switching + `[SELECT]`**: Hard to reproduce; Top-Screen LEDs display `Green, Red, Green, Green` (GX wait healthy, `BFR1` stuck in `CRC_MISMATCH`), then immediately switch to a black screen with a single row of `VRAM_A` data/junk pixels; recovers immediately on pressing `HOME` and resuming. Suspected `LGYFB1` / `VRAM_A` VBlank phase lock or `RTCom` stall interfering with `LGYFB1` read timing — deferred until after `loki.nds` bring-up.
    - **Occasional bottom-screen text wrap on rapid `[SELECT]`** (recovers in <1s).
-4. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
-   - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS (deferred until after MKDS bring-up).
+3. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
+   - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS (deferred until after `loki.nds` bring-up).
 
 ---
 
@@ -108,7 +112,7 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Added freestanding `bifrost_tex_swizzle_pica16()` (`GPU_RGBA5551` & `GPU_RGBA4` 8×8 Morton Z-order) in `common/src/bifrost_texture.c`, upgraded `ctr_harness/source/vshader.v.pica` to 3 attributes (`pos`, `color`, `texcoord0`) and `ctr_harness` to `BifrostTriVertex` directly.
   - Upgraded `arm11_renderer/src/stage4_renderer.c` (**`19,980 / 32,768 B`**, `12,788 B` spare, `.text`-only, zero `.data`/`.bss`/undef) with 64 KB packet buffers, 16,384-vert zero-copy VRAM VBO (`5,461` tris), `BifrostTexMemory` + 384 KB `BifrostDlCache` in free VRAM Bank B top (`0x1F500000..0x1F5FAFFF`), 512 KB 16-bit Morton PICA200 texture pool in Bank A (`0x1F120000`), pre-clear decode scratch reusing `PICA_DEPTH_VA`, `BUNDLE`/`TEX_DELTA`/`DL_DEF` decoding, lazy per-batch projection + `POLYGON_ATTR` (culling, depth func/write, alpha test, blend) + `TEXUNIT0` + `TexEnv0` (`MODULATE`/`DECAL`).
   - Rebuilt, BLZ-verified, deployed, and **hardware-verified on physical New 3DS** across all 5 scenes (`G0..G3`, all 7 DS texture formats, `97–100%` CRC, zero crashes).
-  - *(Remaining Phase 3/4 items: MKDS-scale Bank B VRAM expansion + two-step `svc 0x52`, real New 3DS hardware bring-up of `mkds_bifrost.nds`, and `BIFROST_PKT_OAM_HUD` 2D HUD overlay — deferred/community-friendly.)*
+  - *(Remaining Phase 3/4 items: real New 3DS hardware bring-up of `loki.nds` / MKDS, and `BIFROST_PKT_OAM_HUD` 2D HUD overlay — deferred/community-friendly.)*
 - [ ] **Phase 4c — Remaining MKDS & Real-Hardware Integration**:
   - [x] Verified `nds-bootstrap v2.4.2` DSi-mode RAM map (`retail/common/include/locations.h`, `hook_arm9.c`, `main.arm7.c`): relocated `nds_capture` from `0x02800000` → **`0x02400000..0x025C2000`** (760 KB clear of `0x02680000..0x027FFFFF` cardengine/tables and clear of `0x0C800000` / `0x02800000+` ROM cache; verified `478/480` VBlanks, `6,432 B` median, `30/30` CRC-16 OK). *Requires TWiLight Menu++ per-game `Run in: DSi mode` + `ARM9 CPU Speed: 133 MHz (TWL)`.*
   - [ ] **Dynamic `nds-bootstrap` Integration (Clean Patch/Fork + CI Rebase)**: Maintain the NitroSDK signature scanner + `bifrost_capture.bin` loader as a small, clean patchset/fork on top of upstream `DS-Homebrew/nds-bootstrap` (with CI auto-rebasing on upstream releases, explicit `0x02400000` reservation in `locations.h`, and a `BIFROST = 1` toggle in `nds-bootstrap.ini` / TWiLight Menu++) so commercial `.nds` ROMs work on-the-fly without PC pre-patching.

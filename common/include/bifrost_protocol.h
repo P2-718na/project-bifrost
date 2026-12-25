@@ -163,6 +163,12 @@ BifrostStatus bifrost_decode_vram_frame(
     size_t max_payload_len
 );
 
+/* Validates sync bar + 16-byte header only (reads first 17 pixels inside band 0) */
+BifrostStatus bifrost_peek_morton_rgba8_header(
+    const uint32_t *vram_morton_rgba8,
+    BifrostPacketHeader *out_hdr
+);
+
 /* Decodes a 256x192 8x8 Morton Z-order RGBA8 capture buffer (3DS LGYFB1 @ 0x1F3A8180) */
 BifrostStatus bifrost_decode_morton_rgba8_frame(
     const uint32_t *vram_morton_rgba8,

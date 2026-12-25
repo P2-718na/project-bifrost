@@ -428,9 +428,10 @@ static void load_pica_tilted_projection(uint32_t out_u32[4][4], const float gl_r
         float ry = gl_rows[1][col];
         float rz = gl_rows[2][col];
         float rw = gl_rows[3][col];
-        /* PICA200 float uniform order is (w, z, y, x) */
-        out_u32[0][3 - col] = f32_bits(-ry);
-        out_u32[1][3 - col] = f32_bits(rx);
+        /* PICA200 float uniform order is (w, z, y, x).
+         * Matches official citro3d Mtx_PerspTilt (GX_TRANSFER_FLIP_VERT(0), det +1). */
+        out_u32[0][3 - col] = f32_bits(ry);
+        out_u32[1][3 - col] = f32_bits(-rx);
         out_u32[2][3 - col] = f32_bits(0.5f * rz - 0.5f * rw);
         out_u32[3][3 - col] = f32_bits(rw);
     }
@@ -1325,16 +1326,22 @@ void bifrost_swap_hook(
              hdr.pkt_type == BIFROST_PKT_DL_DEF ||
              hdr.pkt_type == BIFROST_PKT_BUNDLE)) {
             uint32_t gx_pending = 0u;
-            process_incoming_packet(
-                hdr.pkt_type, (const uint8_t *)BFR1_DECODE_TEMP_VA, hdr.payload_len, &gx_pending
-            );
-            t->bfr1_frame_id   = hdr.frame_id;
-            t->bfr1_flags_len  = ((uint32_t)hdr.flags << 16u) | (uint32_t)hdr.payload_len;
-            t->bfr1_crc_ok_cnt = t->bfr1_crc_ok_cnt + 1u;
-            t->bfr1_hold       = BFR1_HOLD_FRAMES;
-            t->last_frame_id   = hdr.frame_id;
-            t->last_flags      = (uint32_t)hdr.flags;
-            t->last_pkt_type   = (uint32_t)hdr.pkt_type;
+            int is_dup = (t->bfr1_crc_ok_cnt > 0u &&
+                          hdr.frame_id == t->bfr1_frame_id &&
+                          (uint32_t)hdr.pkt_type == t->last_pkt_type &&
+                          (uint32_t)hdr.payload_len == (t->bfr1_flags_len & 0xFFFFu));
+            if (!is_dup) {
+                process_incoming_packet(
+                    hdr.pkt_type, (const uint8_t *)BFR1_DECODE_TEMP_VA, hdr.payload_len, &gx_pending
+                );
+                t->bfr1_frame_id   = hdr.frame_id;
+                t->bfr1_flags_len  = ((uint32_t)hdr.flags << 16u) | (uint32_t)hdr.payload_len;
+                t->bfr1_crc_ok_cnt = t->bfr1_crc_ok_cnt + 1u;
+                t->last_frame_id   = hdr.frame_id;
+                t->last_flags      = (uint32_t)hdr.flags;
+                t->last_pkt_type   = (uint32_t)hdr.pkt_type;
+            }
+            t->bfr1_hold = BFR1_HOLD_FRAMES;
             if (hdr.flags & BIFROST_FLAG_DIAG_GATE_EN) {
                 t->diag_hold = 120u;
             } else {

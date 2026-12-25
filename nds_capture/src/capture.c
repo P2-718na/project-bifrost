@@ -8,16 +8,22 @@
 
 #include "bifrost_capture.h"
 
-#define REG_DISPCNT_A  (*(volatile uint32_t *)0x04000000u)
-#define REG_VRAMCNT_A  (*(volatile uint8_t  *)0x04000240u)
-#define REG_GXFIFO     (*(volatile uint32_t *)0x04000400u)
-#define VRAM_A_LCD_PTR ((volatile uint32_t *)0x06800000u)
+#define REG_DISPCNT_A         (*(volatile uint32_t *)0x04000000u)
+#define REG_VCOUNT            (*(volatile uint16_t *)0x04000006u)
+#define REG_MASTER_BRIGHT_A   (*(volatile uint16_t *)0x0400006Cu)
+#define REG_VRAMCNT_A         (*(volatile uint8_t  *)0x04000240u)
+#define REG_GXFIFO            (*(volatile uint32_t *)0x04000400u)
+#define VRAM_A_LCD_PTR        ((volatile uint32_t *)0x06800000u)
 
-#define VRAM_A_LCD_VAL 0x80u
-#define DISPCNT_MODE_MASK  0x000F0000u
-#define DISPCNT_MODE_FB0   0x00020000u
+#define VRAM_A_LCD_VAL        0x80u
+#define DISPCNT_FORCED_BLANK  (1u << 7u)
+#define DISPCNT_MODE_MASK     0x000F0000u
+#define DISPCNT_MODE_FB0      0x00020000u
 
 #define BIFROST_BUNDLE_MAX_PAYLOAD 65000u
+
+_Static_assert(BIFROST_CAP_STATE_BASE + sizeof(BifrostCapState) <= 0x02660000u,
+               "BifrostCapState exceeds safe DSi-mode ExtRAM headroom below 0x02680000");
 
 /* Minimal freestanding memory primitives required by bifrost_protocol/texture */
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -350,7 +356,7 @@ static size_t cap_emit_trickle_dl(BifrostCapState *st, uint8_t *dst, size_t cap)
         uint32_t idx = (st->dl_trickle_cursor + step) & (BIFROST_DL_MAX_SLOTS - 1u);
         const BifrostCapDlEntry *e = &st->dl_slots[idx];
         if (e->state != BIFROST_CAP_DL_SYNCED) continue;
-        if (e->byte_len > 8192u) continue;
+        if (e->byte_len > BIFROST_DL_MAX_BYTES) continue;
         if ((uint32_t)(st->frame_id - e->last_used_frame) > 60u) continue;
         if (sizeof(BifrostDlDefHeader) + e->byte_len > cap) continue;
         if (fast_dl_hash((const void *)(uintptr_t)e->src_addr, e->byte_len) != e->hash) {
@@ -372,6 +378,110 @@ static size_t cap_emit_trickle_dl(BifrostCapState *st, uint8_t *dst, size_t cap)
         return sizeof(hdr) + e->byte_len;
     }
     return 0u;
+}
+
+static size_t cap_emit_trickle_tex_block(
+    uint8_t *dst,
+    size_t cap,
+    uint8_t bank,
+    const uint8_t *live,
+    uint32_t *cursor,
+    uint32_t max_blocks
+) {
+    const size_t chunk_sz = sizeof(BifrostTexDeltaChunk) + BIFROST_TEX_BLOCK_SIZE;
+    if (cap < chunk_sz || max_blocks == 0u) {
+        return 0u;
+    }
+    uint32_t start = *cursor;
+    if (start >= max_blocks) {
+        start = 0u;
+    }
+    for (uint32_t step = 0u; step < max_blocks; step++) {
+        uint32_t idx = start + step;
+        if (idx >= max_blocks) {
+            idx -= max_blocks;
+        }
+        uint32_t byte_off = idx * BIFROST_TEX_BLOCK_SIZE;
+        const uint32_t *l32 = (const uint32_t *)(live + byte_off);
+        uint32_t nonzero = 0u;
+        for (uint32_t i = 0u; i < (BIFROST_TEX_BLOCK_SIZE / 4u); i++) {
+            nonzero |= l32[i];
+        }
+        if (nonzero == 0u) {
+            continue;
+        }
+        BifrostTexDeltaChunk *ch = (BifrostTexDeltaChunk *)dst;
+        ch->dst_offset = byte_off;
+        ch->byte_len   = (uint16_t)BIFROST_TEX_BLOCK_SIZE;
+        ch->bank       = bank;
+        ch->flags      = 0u;
+        memcpy(dst + sizeof(BifrostTexDeltaChunk), live + byte_off, BIFROST_TEX_BLOCK_SIZE);
+        uint32_t next = idx + 1u;
+        if (next >= max_blocks) {
+            next = 0u;
+        }
+        *cursor = next;
+        return chunk_sz;
+    }
+    return 0u;
+}
+
+static void wait_vcount_range(uint32_t lo, uint32_t hi) {
+    for (uint32_t guard = 0u; guard < 600000u; guard++) {
+        uint32_t v = (uint32_t)REG_VCOUNT;
+        if (v >= lo && v <= hi) {
+            return;
+        }
+    }
+}
+
+static void force_fb0_output(void) {
+    REG_MASTER_BRIGHT_A = 0u;
+    REG_VRAMCNT_A = VRAM_A_LCD_VAL;
+    REG_DISPCNT_A = (REG_DISPCNT_A & ~(DISPCNT_MODE_MASK | DISPCNT_FORCED_BLANK)) | DISPCNT_MODE_FB0;
+}
+
+static void publish_vram_stage(const uint16_t *stage, uint32_t total_px, int clear_tail) {
+    uint32_t copy_words = (total_px * 2u + 3u) >> 2u;
+    if (copy_words > (BIFROST_VRAM_PIXELS / 2u)) {
+        copy_words = BIFROST_VRAM_PIXELS / 2u;
+    }
+    const uint32_t *src32 = (const uint32_t *)stage;
+    volatile uint32_t *dst32 = VRAM_A_LCD_PTR;
+
+    REG_VRAMCNT_A = VRAM_A_LCD_VAL;
+    /* Invalidate sync bar pixel 0 first so LGYFB1 never sees a half-written frame */
+    ((volatile uint16_t *)0x06800000u)[0] = 0x0000u;
+    __asm__ volatile("" ::: "memory");
+
+    uint32_t i = 4u;
+    while (i + 4u <= copy_words) {
+        uint32_t v0 = src32[i + 0u];
+        uint32_t v1 = src32[i + 1u];
+        uint32_t v2 = src32[i + 2u];
+        uint32_t v3 = src32[i + 3u];
+        dst32[i + 0u] = v0;
+        dst32[i + 1u] = v1;
+        dst32[i + 2u] = v2;
+        dst32[i + 3u] = v3;
+        i += 4u;
+    }
+    while (i < copy_words) {
+        dst32[i] = src32[i];
+        i++;
+    }
+    if (clear_tail) {
+        for (uint32_t j = copy_words; j < (BIFROST_VRAM_PIXELS / 2u); j++) {
+            dst32[j] = 0u;
+        }
+    }
+    __asm__ volatile("" ::: "memory");
+    /* Publish 8-pixel sync bar LAST (pixel 0 committed very last) */
+    dst32[3] = src32[3];
+    dst32[2] = src32[2];
+    dst32[1] = src32[1];
+    dst32[0] = src32[0];
+    force_fb0_output();
 }
 
 static inline void mark_dirty_range(uint32_t *mask_words, uint32_t max_blocks, uint32_t off, uint32_t len) {
@@ -665,9 +775,11 @@ void bifrost_cap_on_swap_buffers(uint32_t swap_flags) {
     /* Pure 2D screen with no geometry, dirty textures, or pending DLs -> restore native display */
     if (!st->has_geometry && dirty_blocks == 0u && pending_dl_count == 0u) {
         if (st->streaming_active) {
-            REG_VRAMCNT_A = (uint8_t)st->saved_vramcnt_a;
-            REG_DISPCNT_A = st->saved_dispcnt_a;
+            REG_VRAMCNT_A       = (uint8_t)st->saved_vramcnt_a;
+            REG_DISPCNT_A       = st->saved_dispcnt_a;
+            REG_MASTER_BRIGHT_A = (uint16_t)st->saved_master_bright_a;
             st->streaming_active = 0u;
+            st->last_tx_rows     = 0u;
         }
         cap_gxw_init(st);
         return;
@@ -775,13 +887,15 @@ void bifrost_cap_on_swap_buffers(uint32_t swap_flags) {
                 st->dl_stage_used = 0u;
             }
         }
-    } else if (!tex_burst && boff == 0u && ((st->frame_id & 7u) == 0u) && gx_bytes < 20000u) {
-        /* 3b. Steady-state trickle (1 recently used DL every 8 frames) */
-        size_t dl_budget = BIFROST_BUNDLE_MAX_PAYLOAD - gx_bytes - 64u;
-        if (dl_budget >= sizeof(BifrostDlDefHeader) + 24u &&
-            sizeof(BifrostSubPacketHeader) + dl_budget <= sizeof(st->bundle_buf)) {
+    } else if (!tex_burst && boff == 0u && gx_bytes < 20000u) {
+        /* 3b. Steady-state rotating trickle: DL -> Palette 4KB -> Texture 4KB -> fast GXFIFO */
+        uint32_t phase = st->frame_id & 3u;
+        size_t budget = BIFROST_BUNDLE_MAX_PAYLOAD - gx_bytes - 64u;
+        if (phase == 0u &&
+            budget >= sizeof(BifrostDlDefHeader) + 24u &&
+            sizeof(BifrostSubPacketHeader) + budget <= sizeof(st->bundle_buf)) {
             uint8_t *dst = st->bundle_buf + sizeof(BifrostSubPacketHeader);
-            size_t dl_len = cap_emit_trickle_dl(st, dst, dl_budget);
+            size_t dl_len = cap_emit_trickle_dl(st, dst, budget);
             if (dl_len > 0u) {
                 size_t padded = (dl_len + 3u) & ~3u;
                 for (size_t i = dl_len; i < padded; i++) dst[i] = 0u;
@@ -790,6 +904,29 @@ void bifrost_cap_on_swap_buffers(uint32_t swap_flags) {
                 sh->flags    = 0u;
                 sh->len      = (uint16_t)dl_len;
                 boff = sizeof(BifrostSubPacketHeader) + padded;
+            }
+        } else if ((phase == 1u || phase == 2u) &&
+                   budget >= sizeof(BifrostTexDeltaChunk) + BIFROST_TEX_BLOCK_SIZE &&
+                   sizeof(BifrostSubPacketHeader) + budget <= sizeof(st->bundle_buf)) {
+            uint8_t *dst = st->bundle_buf + sizeof(BifrostSubPacketHeader);
+            size_t tlen = (phase == 1u)
+                ? cap_emit_trickle_tex_block(
+                    dst, budget, BIFROST_TEX_BANK_PLTT,
+                    st->pltt_live, &st->pltt_trickle_cursor, BIFROST_PLTT_VRAM_BLOCKS
+                  )
+                : cap_emit_trickle_tex_block(
+                    dst, budget, BIFROST_TEX_BANK_VRAM,
+                    st->tex_live, &st->tex_trickle_cursor, BIFROST_TEX_VRAM_BLOCKS
+                  );
+            if (tlen > 0u) {
+                size_t padded = (tlen + 3u) & ~3u;
+                for (size_t i = tlen; i < padded; i++) dst[i] = 0u;
+                BifrostSubPacketHeader *sh = (BifrostSubPacketHeader *)st->bundle_buf;
+                sh->pkt_type = BIFROST_PKT_TEX_DELTA;
+                sh->flags    = 0u;
+                sh->len      = (uint16_t)tlen;
+                boff = sizeof(BifrostSubPacketHeader) + padded;
+                total_tex_bytes += (uint32_t)tlen;
             }
         }
     }
@@ -829,39 +966,47 @@ void bifrost_cap_on_swap_buffers(uint32_t swap_flags) {
 
         int first_stream_frame = !st->streaming_active;
         if (first_stream_frame) {
-            st->saved_dispcnt_a  = REG_DISPCNT_A;
-            st->saved_vramcnt_a  = REG_VRAMCNT_A;
-            st->streaming_active = 1u;
+            st->saved_dispcnt_a       = REG_DISPCNT_A;
+            st->saved_vramcnt_a       = REG_VRAMCNT_A;
+            st->saved_master_bright_a = REG_MASTER_BRIGHT_A;
+            st->streaming_active      = 1u;
         }
 
-        REG_VRAMCNT_A = VRAM_A_LCD_VAL;
-        __asm__ volatile("" ::: "memory");
-
-        /* Tear-free direct-to-VRAM_A encode (sync bar is written last inside encoder) */
+        /* Encode into cached RAM staging buffer (never touch live VRAM_A mid-scanout!) */
         BifrostStatus rc = bifrost_encode_vram_frame(
-            (uint16_t *)0x06800000u,
+            st->vram_stage,
             tx_pkt_type,
             flags,
             st->frame_id++,
             tx_ptr,
             (uint16_t)tx_len
         );
-        __asm__ volatile("" ::: "memory");
 
         if (rc == BIFROST_OK) {
-            if (first_stream_frame) {
-                uint32_t total_px = BIFROST_SYNC_PIXELS +
-                    (((16u + tx_len) * 8u + 14u) / 15u);
-                uint32_t copy_words = (total_px * 2u + 3u) >> 2u;
-                if (copy_words > (BIFROST_VRAM_PIXELS / 2u)) {
-                    copy_words = BIFROST_VRAM_PIXELS / 2u;
-                }
-                volatile uint32_t *dst32 = VRAM_A_LCD_PTR;
-                for (uint32_t i = copy_words; i < (BIFROST_VRAM_PIXELS / 2u); i++) {
-                    dst32[i] = 0u;
-                }
+            uint32_t total_px = BIFROST_SYNC_PIXELS +
+                (((16u + tx_len) * 8u + 14u) / 15u);
+            uint32_t curr_rows = (total_px + 255u) >> 8u;
+            int is_stateful_burst = (tex_burst || dl_burst || first_stream_frame);
+            uint32_t safe_row = ((st->last_tx_rows > curr_rows) ? st->last_tx_rows : curr_rows) + 4u;
+
+            if (is_stateful_burst ||
+                safe_row >= 190u ||
+                REG_MASTER_BRIGHT_A != 0u ||
+                (REG_DISPCNT_A & DISPCNT_FORCED_BLANK) != 0u) {
+                wait_vcount_range(195u, 240u); /* VBlank after MKDS's VBlank IRQ */
+            } else {
+                wait_vcount_range(safe_row, 252u); /* Instant whenever already past safe_row */
             }
-            REG_DISPCNT_A = (REG_DISPCNT_A & ~DISPCNT_MODE_MASK) | DISPCNT_MODE_FB0;
+
+            publish_vram_stage(st->vram_stage, total_px, first_stream_frame);
+            st->last_tx_rows = curr_rows;
+
+            if (tex_burst || dl_burst) {
+                /* Hold burst frame across a 2nd VBlank so ~56 Hz TwlBg never skips it */
+                wait_vcount_range(0u, 191u);
+                wait_vcount_range(195u, 240u);
+                force_fb0_output();
+            }
 
             st->dbg_packets_sent++;
             st->dbg_last_gx_bytes     = gx_bytes;

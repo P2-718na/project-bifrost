@@ -69,10 +69,15 @@ typedef struct {
     uint32_t gx_words[BIFROST_CAP_MAX_GX_WORDS];   /*  64 KB */
     uint8_t  bundle_buf[BIFROST_CAP_BUNDLE_CAP];   /*  64 KB */
     uint8_t  dl_stage_buf[BIFROST_CAP_DL_STAGE_BYTES]; /* 384 KB */
+    uint16_t vram_stage[BIFROST_VRAM_PIXELS];          /*  96 KB cached VRAM_A staging */
 
     BifrostCapDlEntry dl_slots[BIFROST_DL_MAX_SLOTS];
     uint32_t          dl_stage_used;
     uint32_t          dl_trickle_cursor;
+    uint32_t          pltt_trickle_cursor;
+    uint32_t          tex_trickle_cursor;
+    uint32_t          last_tx_rows;
+    uint32_t          saved_master_bright_a;
 
     BifrostGxWriter gxw;
 

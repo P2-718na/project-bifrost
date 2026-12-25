@@ -64,13 +64,24 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 - [x] **Step 2 — Unblock `loki.nds` (Patched *Mario Kart DS*) White-Screen Boot Hang & ARM9 Heap Collision**:
   - `Hi-Heap guard` (`0x0200F148`: `0x023E0000` → `0x023DF000` in `tools/patch_nds_bifrost.py`) prevented `nds-bootstrap v2.4.2`'s `patchHiHeapPointer()` from expanding MKDS's main heap over `0x02400000..0x025C2000`.
   - Hardware-verified on physical New 3DS (DSi mode + 133 MHz TWL): zero ARM9 crash; `loki.nds` boots into the MKDS demo race at native 3DS 240p with moving 3D kart shadows.
-1. **Next — Fix `loki.nds` ARM11 PICA200 Freeze & `LGYFB1` Texture/DL Sync on Physical New 3DS**:
-   - Fix ARM11 PICA200 mid-frame `BifrostPicaTexCache` reset (`vram_va = 0` → `PA = 0xF9000000`) and command-list truncation dropping `GPUREG_FINALIZE (0x0010)` in `arm11_renderer/src/stage4_renderer.c`, plus bounded eviction in `common/src/bifrost_dl_cache.c`.
-   - Fix real-hardware `LGYFB1` tunnel hazards in `nds_capture/src/capture.c` (`REG_MASTER_BRIGHT_A` / Forced Blank clearing, VBlank/scanline-safe `vram_stage` writes, 2-VBlank hold on burst frames, and palette/texture trickle) and enable Top-Screen diagnostic LEDs on `loki.nds`.
-2. **Known Issues / Deferred Hardware Bugs**:
+- [x] **Stage A — ARM11 PICA200 Freeze Fix & 6-LED Diagnostics (`16a2cfc`)**:
+  - Fixed mid-frame `BifrostPicaTexCache` reset (`vram_va = 0` → `PA = 0xF9000000`), expanded command list to `64 KB` (`16,384` words, guaranteed `GPUREG_FINALIZE`), added bounded eviction + orphan-chunk skip in `BifrostDlCache`, and enabled the 6-LED overlay on `loki.nds`. Hardware-verified: **10+ min zero crashes** on physical New 3DS.
+- [x] **Stage B — 180° Projection Orientation Fix & `LGYFB1` Tunnel Integrity**:
+  - Fixed `load_pica_tilted_projection()` (`+ry, -rx`, matching `citro3d` `<Mtx_PerspTilt>`), added consecutive `frame_id` dedup, cached `96 KB` `vram_stage` in `nds_capture`, `REG_MASTER_BRIGHT_A`/Forced-Blank clearing, VBlank/scanline-safe publication, 2-VBlank burst hold, and rotating DL/Palette/Texture trickle.
+  - Hardware-verified on physical New 3DS: **first right-side-up, full-color textured *Mario Kart DS* at native 400×240 (`LED 0, 1, 2, 4, 5` solid green from race start)**.
+1. **Next — Stage C (Texture Orientation, Expanded Bank A TexPool & LRU DL Cache)**:
+   - Flip `dy = (height - 1u) - y` in `bifrost_tex_swizzle_pica16()` (fixes upside-down textures/faces).
+   - Switch PICA200 Color RB from `RGBA8` (`375 KB`) → `RGB565` (`187.5 KB`) to expand Bank A TexPool from `240 KB` → `432 KB` (stops per-frame thrash & white untextured meshes).
+   - Upgrade `BifrostDlCache` eviction from blind FIFO to true LRU (`last_used` updated on `CALL_DL`).
+2. **Next — Stage D (ARM11 Performance: VFPv2 FPU & Static `NSBMD` VBO Caching)**:
+   - Benchmark & enable hardware VFPv2 (`-mfpu=vfp -mfloat-abi=softfp -marm -O2`) on `project-bifrost.nds` first, then `loki.nds` to eliminate the soft-float Stage 1 CPU bottleneck (`LED 3` mostly blue).
+   - Longer-term: cache static `NSBMD` DLs as local-space VRAM VBOs so the PICA200 vertex shader performs ModelView transforms.
+3. **Known Issues / Deferred Hardware Bugs**:
+   - **Low FPS (~10–15 FPS on `loki.nds`)**: Soft-float Thumb-1 Stage 1 (`~14k` verts/frame) + per-frame `240 KB` texture pool thrash; Stage C expands the texture pool, Stage D enables VFPv2 / GPU-side MV caching.
+   - **Sleep mode (closing lid) stays black on wake (`loki.nds`)**: Deferred until after core MKDS visual & FPS milestones.
    - **Random non-fatal Top-Screen freeze / stuck `CRC_MISMATCH` on rapid scene switching + `[SELECT]`**: Hard to reproduce; Top-Screen LEDs display `Green, Red, Green, Green` (GX wait healthy, `BFR1` stuck in `CRC_MISMATCH`), then immediately switch to a black screen with a single row of `VRAM_A` data/junk pixels; recovers immediately on pressing `HOME` and resuming. Suspected `LGYFB1` / `VRAM_A` VBlank phase lock or `RTCom` stall interfering with `LGYFB1` read timing — deferred until after `loki.nds` bring-up.
    - **Occasional bottom-screen text wrap on rapid `[SELECT]`** (recovers in <1s).
-3. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
+4. **Port Confirmed Inner Hook to Old 3DS (`dumps/TwlBg.cxi`)**:
    - Match the equivalent `RTCom` (`0x0031F328`), boot helper, and `nngxSwapBuffers` Top-Screen hook offsets in O3DS (deferred until after `loki.nds` bring-up).
 
 ---
@@ -139,3 +150,13 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Render the decoded `GXFIFO` scene twice per frame on PICA200 (zero extra NDS → 3DS bandwidth) using asymmetric off-axis frustum shifts (`±d` view-space X offset + `∓d / z_conv` projection shift).
   - Detect orthographic `PROJECTION` matrices to automatically keep 3D-rendered menus/skyboxes flat at screen depth, and composite 2D `BIFROST_PKT_OAM_HUD` overlays at zero parallax.
   - Add per-game `eye_separation` and `convergence` presets (note: New 3DS runs in classic sweet-spot 3D since `TWL_FIRM` does not run CTR `qtm` face tracking).
+
+---
+
+## Public Release / Open-Source Readiness
+
+Checklist before flipping the repository from private to public:
+
+- [ ] **Top-level `README.md` refresh**: Add current hardware-verified status summary, real New 3DS screenshots/GIFs (*Mario Kart DS* + 5-scene demo), architecture diagram, clear "what works / what's WIP" table, and step-by-step build / patch / deploy quick-start so visitors can understand the project at a glance and try it out.
+- [ ] **Contributor onboarding & licensing**: Add `LICENSE`, `CONTRIBUTING.md`, GitHub issue templates, and curated "Good First Issues" (e.g., O3DS `TwlBg.cxi` hook port, `BIFROST_PKT_OAM_HUD` 2D overlay, DS stencil shadow volumes, additional commercial game profiles).
+- [ ] **Pre-public repo hygiene & legal audit**: Verify git history and tracked files contain zero copyrighted ROMs, `TwlBg.cxi` dumps, BIOS/NAND images, or stray untracked files; clearly document BYO-ROM and BYO-`TwlBg.cxi` requirements.

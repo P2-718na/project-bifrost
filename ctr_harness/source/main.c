@@ -75,8 +75,8 @@ static void load_pica_tilted_projection(C3D_Mtx *out_mtx, const float gl_rows[4]
         /* C3D_Mtx row.x/y/z/w stores (w, z, y, x) in PICA uniform order.
          * With DEPTHMAP_SCALE = -1, DEPTHMAP_OFFSET = 0, and GPU_GEQUAL,
          * +0.5*rz - 0.5*rw maps Near (-rw) -> depth 1.0 and Far (+rw) -> depth 0.0. */
-        out_mtx->r[0].c[3 - col] = -ry;
-        out_mtx->r[1].c[3 - col] =  rx;
+        out_mtx->r[0].c[3 - col] =  ry;
+        out_mtx->r[1].c[3 - col] = -rx;
         out_mtx->r[2].c[3 - col] =  0.5f * rz - 0.5f * rw;
         out_mtx->r[3].c[3 - col] =  rw;
     }

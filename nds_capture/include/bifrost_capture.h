@@ -27,6 +27,7 @@ extern "C" {
 
 #define BIFROST_CAP_CONFIG_MAGIC     0x43524642u /* ASCII 'BFRC'                */
 #define BIFROST_CAP_CFG_FLAG_WIDE    (1u << 0u)  /* 1 = 15:9, 0 = 4:3           */
+#define BIFROST_CAP_CFG_FLAG_DIAG    (1u << 1u)  /* 1 = enable Top-Screen LEDs  */
 
 #define BIFROST_CAP_MAX_GX_WORDS     16000u      /* 64,000 B <= uint16_t 65535  */
 #define BIFROST_CAP_BUNDLE_CAP       65536u

@@ -780,7 +780,64 @@ static int test_dl_cache_and_call_dl(void) {
     ASSERT_TRUE(cache.active_count == 0u && cache.pool_used == 0u,
                 "CLEAR_ALL must empty DL cache arena");
 
-    printf("  [PASS] DL cache (multi-chunk, BUNDLE/CALL_DL parity, recursion guard, CLEAR_ALL)\n");
+    /* 5. Bounded FIFO/clock eviction stress test (16 x 32 KB = 512 KB > 384 KB pool) */
+    static uint8_t big_pkt[sizeof(BifrostDlDefHeader) + BIFROST_DL_MAX_BYTES];
+    static uint32_t big_words[BIFROST_DL_MAX_BYTES / 4u];
+    for (uint16_t slot = 0u; slot < 16u; slot++) {
+        for (size_t i = 0u; i < BIFROST_DL_MAX_BYTES / 4u; i++) {
+            big_words[i] = 0xA5000000u | ((uint32_t)slot << 16u) | (uint32_t)i;
+        }
+        BifrostDlDefHeader hb = {
+            slot, 0u, BIFROST_DL_MAX_BYTES, 0u, (uint16_t)BIFROST_DL_MAX_BYTES, 0u
+        };
+        memcpy(big_pkt, &hb, sizeof(hb));
+        memcpy(big_pkt + sizeof(hb), big_words, BIFROST_DL_MAX_BYTES);
+        ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, big_pkt, sizeof(big_pkt)) == 1,
+                    "Eviction stress upload must succeed");
+        ASSERT_TRUE(cache.pool_used <= BIFROST_DL_POOL_BYTES,
+                    "DL cache pool_used must never exceed pool capacity");
+    }
+    uint32_t live_cnt = 0u;
+    for (uint16_t slot = 0u; slot < 256u; slot++) {
+        size_t wcnt = 0u;
+        const uint32_t *ptr = bifrost_dl_cache_lookup(&cache, slot, &wcnt);
+        if (ptr != NULL) {
+            live_cnt++;
+        }
+        if (slot >= 4u && slot <= 15u) {
+            ASSERT_TRUE(ptr != NULL && wcnt == (BIFROST_DL_MAX_BYTES / 4u),
+                        "Newest 12 evicted-pool slots (4..15, 384 KB exact) must remain ready");
+            for (size_t i = 0u; i < wcnt; i++) {
+                uint32_t exp = 0xA5000000u | ((uint32_t)slot << 16u) | (uint32_t)i;
+                ASSERT_TRUE(ptr[i] == exp, "Retained slot data integrity check");
+            }
+        } else if (slot < 4u) {
+            ASSERT_TRUE(ptr == NULL, "Oldest evicted slots (0..3) must return NULL");
+        }
+    }
+    ASSERT_TRUE(live_cnt == cache.active_count,
+                "active_count must match exact count of ready DL slots");
+
+    /* 6. Orphan continuation chunk must be skipped without aborting trailing valid DL */
+    uint8_t multi_pkt[256];
+    uint32_t orphan_data[2] = { 0xDEADBEEFu, 0xCAFEBABEu };
+    uint32_t valid_data[2]  = { 0x11223344u, 0x55667788u };
+    BifrostDlDefHeader ho = { 42u, 0u, 16u, 8u, 8u, 0u }; /* orphan continuation */
+    BifrostDlDefHeader hv = { 43u, 0u, 8u,  0u, 8u, 0u }; /* valid new DL */
+    size_t mo = 0u;
+    memcpy(multi_pkt + mo, &ho, sizeof(ho)); mo += sizeof(ho);
+    memcpy(multi_pkt + mo, orphan_data, sizeof(orphan_data)); mo += sizeof(orphan_data);
+    memcpy(multi_pkt + mo, &hv, sizeof(hv)); mo += sizeof(hv);
+    memcpy(multi_pkt + mo, valid_data, sizeof(valid_data)); mo += sizeof(valid_data);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, multi_pkt, mo) == 1,
+                "Orphan continuation must be skipped while trailing valid DL applies");
+    ASSERT_TRUE(bifrost_dl_cache_lookup(&cache, 42u, &wc) == NULL,
+                "Orphan continuation slot must not become ready");
+    const uint32_t *vp = bifrost_dl_cache_lookup(&cache, 43u, &wc);
+    ASSERT_TRUE(vp != NULL && wc == 2u && vp[0] == 0x11223344u && vp[1] == 0x55667788u,
+                "Trailing valid DL after orphan chunk must apply intact");
+
+    printf("  [PASS] DL cache (multi-chunk, BUNDLE/CALL_DL parity, recursion guard, CLEAR_ALL, eviction, orphan skip)\n");
     return 0;
 }
 

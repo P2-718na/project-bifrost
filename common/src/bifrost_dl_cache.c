@@ -12,6 +12,7 @@ void bifrost_dl_cache_clear(BifrostDlCache *c) {
     c->pool_used = 0u;
     c->active_count = 0u;
     c->gen++;
+    c->evict_cursor = 0u;
 }
 
 static void dl_cache_recompute_active(BifrostDlCache *c) {
@@ -63,6 +64,10 @@ static void dl_cache_compact(BifrostDlCache *c, uint16_t exclude_id) {
 }
 
 static int dl_cache_alloc_slot(BifrostDlCache *c, uint16_t dl_id, uint32_t total_bytes) {
+    if (total_bytes == 0u || total_bytes > BIFROST_DL_POOL_BYTES) {
+        return -1;
+    }
+
     BifrostDlSlot *s = &c->slots[dl_id];
 
     /* Fast path: reuse existing allocation in place if large enough */
@@ -82,7 +87,36 @@ static int dl_cache_alloc_slot(BifrostDlCache *c, uint16_t dl_id, uint32_t total
     if (c->pool_used + total_bytes > BIFROST_DL_POOL_BYTES) {
         dl_cache_compact(c, dl_id);
         if (c->pool_used + total_bytes > BIFROST_DL_POOL_BYTES) {
-            return -1;
+            uint32_t live_bytes = c->pool_used;
+            uint32_t start = c->evict_cursor;
+            for (uint32_t step = 0u;
+                 step < BIFROST_DL_MAX_SLOTS && (live_bytes + total_bytes > BIFROST_DL_POOL_BYTES);
+                 step++) {
+                uint32_t victim = (start + step) & (BIFROST_DL_MAX_SLOTS - 1u);
+                if (victim == dl_id) {
+                    continue;
+                }
+                BifrostDlSlot *vs = &c->slots[victim];
+                if (vs->cap_bytes == 0u) {
+                    continue;
+                }
+                uint32_t freed = (vs->total_bytes + 3u) & ~3u;
+                if (freed <= live_bytes) {
+                    live_bytes -= freed;
+                } else {
+                    live_bytes = 0u;
+                }
+                vs->offset = 0u;
+                vs->total_bytes = 0u;
+                vs->received_bytes = 0u;
+                vs->cap_bytes = 0u;
+                vs->ready = 0u;
+                c->evict_cursor = (victim + 1u) & (BIFROST_DL_MAX_SLOTS - 1u);
+            }
+            dl_cache_compact(c, dl_id);
+            if (c->pool_used + total_bytes > BIFROST_DL_POOL_BYTES) {
+                return -1;
+            }
         }
     }
 
@@ -106,6 +140,7 @@ int bifrost_dl_cache_apply_packet(BifrostDlCache *c, const void *payload, size_t
 
     while (off < len) {
         if (off + sizeof(BifrostDlDefHeader) > len) {
+            dl_cache_recompute_active(c);
             return -1;
         }
 
@@ -124,34 +159,41 @@ int bifrost_dl_cache_apply_packet(BifrostDlCache *c, const void *payload, size_t
         }
 
         if (hdr.dl_id >= BIFROST_DL_MAX_SLOTS) {
+            dl_cache_recompute_active(c);
             return -1;
         }
         if (hdr.total_bytes == 0u || hdr.total_bytes > BIFROST_DL_MAX_BYTES ||
             (hdr.total_bytes & 3u) != 0u) {
+            dl_cache_recompute_active(c);
             return -1;
         }
         if (hdr.chunk_bytes == 0u || (hdr.chunk_bytes & 3u) != 0u ||
             (hdr.chunk_offset & 3u) != 0u) {
+            dl_cache_recompute_active(c);
             return -1;
         }
         if (hdr.chunk_offset > hdr.total_bytes ||
             (uint32_t)hdr.chunk_bytes > (hdr.total_bytes - hdr.chunk_offset)) {
+            dl_cache_recompute_active(c);
             return -1;
         }
         if (off + (size_t)hdr.chunk_bytes > len) {
+            dl_cache_recompute_active(c);
             return -1;
         }
 
         BifrostDlSlot *s = &c->slots[hdr.dl_id];
         if (hdr.chunk_offset == 0u) {
             if (dl_cache_alloc_slot(c, hdr.dl_id, hdr.total_bytes) != 0) {
-                return -1;
+                off += (size_t)hdr.chunk_bytes;
+                continue;
             }
         } else {
             /* Continuation chunk must match an active in-progress definition */
             if (s->cap_bytes < hdr.total_bytes || s->total_bytes != hdr.total_bytes ||
                 s->offset + hdr.total_bytes > BIFROST_DL_POOL_BYTES) {
-                return -1;
+                off += (size_t)hdr.chunk_bytes;
+                continue;
             }
         }
 

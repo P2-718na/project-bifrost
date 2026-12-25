@@ -604,7 +604,8 @@ def make_boot_stub(stub_va: int, cap_src_va: int, cap_len: int, tramp_src_va: in
     return struct.pack(f"<{len(code)}I", *code)
 
 
-def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.Path, wide: bool = True) -> None:
+def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.Path,
+              wide: bool = True, diag: bool = True) -> None:
     if not info["secure_decrypted"]:
         raise RuntimeError("ARM9 secure area (0x4000..0x4800) appears Blowfish-encrypted! Decrypt first.")
 
@@ -703,6 +704,7 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
         g3_hooked += 1
 
     # Populate BifrostCapConfig at +0x40 inside bifrost_capture.bin
+    cfg_flags = (1 if wide else 0) | (2 if diag else 0)
     struct.pack_into(
         "<8I", cap, 0x40,
         orig_send_dl,
@@ -711,7 +713,7 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
         orig_load_tex,
         orig_load_pltt,
         orig_end_tex,
-        1 if wide else 0,
+        cfg_flags,
         CAP_CONFIG_MAGIC,
     )
 
@@ -797,6 +799,7 @@ def patch_rom(info: dict, analysis: dict, runtime_bin: bytes, out_path: pathlib.
     print(f"    Tex hooks      : LoadTex={syms['GX_LoadTex']:#x}, LoadPltt={syms['GX_LoadTexPltt']:#x}, EndTex={syms['GX_EndLoadTex']:#x}")
     print(f"    Inline GX STRs : {inline_patched} patched (0x04000400..0x0400057C)")
     print(f"    Aspect mode    : {'15:9 widescreen (400x240)' if wide else '4:3 pillarbox (320x240)'}")
+    print(f"    Diag LEDs      : {'ENABLED (G3 6-LED overlay)' if diag else 'DISABLED'}")
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
@@ -830,7 +833,8 @@ def cmd_patch(args: argparse.Namespace) -> int:
     info = parse_rom(pathlib.Path(args.rom))
     analysis = analyze_rom(info)
     runtime_bin = pathlib.Path(args.runtime).read_bytes()
-    patch_rom(info, analysis, runtime_bin, pathlib.Path(args.out), wide=(not args.pillarbox))
+    patch_rom(info, analysis, runtime_bin, pathlib.Path(args.out),
+              wide=(not args.pillarbox), diag=(not args.no_diag))
     return 0
 
 
@@ -848,6 +852,7 @@ def main() -> int:
     p_pa.add_argument("--runtime", default=str(SCRIPT_DIR.parent / "nds_capture" / "build" / "bifrost_capture.bin"),
                       help="Path to flat bifrost_capture.bin")
     p_pa.add_argument("--pillarbox", action="store_true", help="Flag packets for 4:3 (320x240) instead of 15:9")
+    p_pa.add_argument("--no-diag", action="store_true", help="Disable Top-Screen diagnostic LED overlay flag")
     p_pa.set_defaults(func=cmd_patch)
 
     args = ap.parse_args()

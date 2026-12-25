@@ -822,7 +822,10 @@ void bifrost_cap_on_swap_buffers(uint32_t swap_flags) {
         uint16_t flags = (uint16_t)(BIFROST_FLAG_FRAME_END |
             ((cfg->flags & BIFROST_CAP_CFG_FLAG_WIDE)
                 ? BIFROST_FLAG_WIDESCREEN_15_9
-                : BIFROST_FLAG_PILLARBOX_4_3));
+                : BIFROST_FLAG_PILLARBOX_4_3) |
+            ((cfg->flags & BIFROST_CAP_CFG_FLAG_DIAG)
+                ? (BIFROST_FLAG_DIAG_GATE_EN | (3u << BIFROST_FLAG_DIAG_GATE_SHIFT))
+                : 0u));
 
         int first_stream_frame = !st->streaming_active;
         if (first_stream_frame) {

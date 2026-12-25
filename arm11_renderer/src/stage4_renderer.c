@@ -26,7 +26,7 @@
  *       Color Renderbuffer : 0x5DC00 B (375 KB, 240x400 RGBA8 tiled)
  *       Depth Renderbuffer : 0x5DC00 B (375 KB, 240x400 D24S8 tiled; also
  *                            reused as 256 KB RGBA8 decode scratch pre-clear)
- *       Command List       : 0x08000 B (32 KB = 8,192 words)
+ *       Command List       : 0x10000 B (64 KB, steps down to 32 KB)
  *       Texture Pool       : 0x3C000 B (240 KB, steps down to 192/128/64 KB)
  *     Bank B (0x0012BE10, ~853.5 KB free at boot):
  *       Primary VBO        : 0x80000 B (512 KB = 14,560 verts = 4,853 tris;
@@ -74,7 +74,10 @@
 
 /* Dynamic ExpHeap::Alloc buffer sizes (PA = VA - 0x07000000) */
 #define PICA_RB_SIZE              0x0005DC00u /* 240 * 400 * 4 = 384,000 B exact */
-#define PICA_CMD_MAX_WORDS        8192u       /* 32 KB */
+#define PICA_CMD_PREF_WORDS       16384u      /* 64 KB */
+#define PICA_CMD_MIN_WORDS        8192u       /* 32 KB */
+#define PICA_TEX_SLOT_NONE        0xFFu
+#define PICA_TEX_SLOT_NEED_RESET  0xFEu
 #define PICA_TEX_SCRATCH_MAX      (256u * 256u * 4u) /* 256 KB inside allocated depth_va */
 #define PICA_VBO_PREF_BYTES       0x00080000u /* 512 KB = 14,560 verts (4,853 tris) */
 #define PICA_TEX_PREF_BYTES       0x0003C000u /* 240 KB */
@@ -223,6 +226,9 @@ typedef struct {
     volatile uint32_t color_va;         /* 0x002020CC */
     volatile uint32_t depth_va;         /* 0x002020D0 */
     volatile uint32_t cmd_va;           /* 0x002020D4 */
+    volatile uint32_t cmd_max_words;    /* 0x002020D8 */
+    volatile uint32_t cmd_trunc_hits;   /* 0x002020DC */
+    volatile uint32_t tex_pool_resets;  /* 0x002020E0 */
 } BifrostStage4Telemetry;
 
 #define TELEM ((BifrostStage4Telemetry *)0x00202040u)
@@ -375,25 +381,26 @@ static uint32_t f32_to_f31(float f) {
 }
 
 /* PICA200 command-list encoding: PARAM FIRST, HEADER SECOND, padded to even word count */
-static inline void cmd_add_masked(uint32_t *buf, uint32_t *len, uint32_t reg,
-                                  uint32_t mask, uint32_t val) {
+static inline void cmd_add_masked(uint32_t *buf, uint32_t *len, uint32_t max_words,
+                                  uint32_t reg, uint32_t mask, uint32_t val) {
     uint32_t i = *len;
-    if (i + 2u > PICA_CMD_MAX_WORDS) return;
+    if (i + 2u > max_words) return;
     buf[i + 0u] = val;
     buf[i + 1u] = ((mask & 0xFu) << 16u) | (reg & 0x3FFu);
     *len = i + 2u;
 }
 
-static inline void cmd_add_reg(uint32_t *buf, uint32_t *len, uint32_t reg, uint32_t val) {
-    cmd_add_masked(buf, len, reg, 0xFu, val);
+static inline void cmd_add_reg(uint32_t *buf, uint32_t *len, uint32_t max_words,
+                               uint32_t reg, uint32_t val) {
+    cmd_add_masked(buf, len, max_words, reg, 0xFu, val);
 }
 
-static void cmd_add_burst(uint32_t *buf, uint32_t *len, uint32_t reg,
-                          uint32_t count, const uint32_t *vals, uint32_t incr) {
+static void cmd_add_burst(uint32_t *buf, uint32_t *len, uint32_t max_words,
+                          uint32_t reg, uint32_t count, const uint32_t *vals, uint32_t incr) {
     if (count == 0u) return;
     uint32_t i = *len;
     uint32_t need = 1u + count + ((count & 1u) ? 0u : 1u);
-    if (i + need > PICA_CMD_MAX_WORDS) return;
+    if (i + need > max_words) return;
     buf[i + 0u] = vals[0];
     buf[i + 1u] = ((count - 1u) << 20u) | (0xFu << 16u) | (incr ? (1u << 31u) : 0u) | (reg & 0x3FFu);
     for (uint32_t k = 1u; k < count; k++) {
@@ -405,12 +412,13 @@ static void cmd_add_burst(uint32_t *buf, uint32_t *len, uint32_t reg,
     *len = i + need;
 }
 
-static void cmd_add_texenv_passthrough(uint32_t *buf, uint32_t *len, uint32_t base_reg) {
-    cmd_add_reg(buf, len, base_reg + 0u, 0x000F000Fu); /* SOURCE:   GPU_PREVIOUS */
-    cmd_add_reg(buf, len, base_reg + 1u, 0x00000000u); /* OPERAND:  SRC_COLOR/SRC_ALPHA */
-    cmd_add_reg(buf, len, base_reg + 2u, 0x00000000u); /* COMBINER: GPU_REPLACE */
-    cmd_add_reg(buf, len, base_reg + 3u, 0x00000000u); /* COLOR */
-    cmd_add_reg(buf, len, base_reg + 4u, 0x00000000u); /* SCALE:    1x */
+static void cmd_add_texenv_passthrough(uint32_t *buf, uint32_t *len, uint32_t max_words,
+                                       uint32_t base_reg) {
+    cmd_add_reg(buf, len, max_words, base_reg + 0u, 0x000F000Fu); /* SOURCE:   GPU_PREVIOUS */
+    cmd_add_reg(buf, len, max_words, base_reg + 1u, 0x00000000u); /* OPERAND:  SRC_COLOR/SRC_ALPHA */
+    cmd_add_reg(buf, len, max_words, base_reg + 2u, 0x00000000u); /* COMBINER: GPU_REPLACE */
+    cmd_add_reg(buf, len, max_words, base_reg + 3u, 0x00000000u); /* COLOR */
+    cmd_add_reg(buf, len, max_words, base_reg + 4u, 0x00000000u); /* SCALE:    1x */
 }
 
 /* Portrait 90-deg tilt + GPU_GEQUAL Z mapping ([-w, 0]), matching ctr_harness */
@@ -442,10 +450,12 @@ static inline uint32_t wait_gx_bit_clear(uint32_t bit_mask) {
 /*
  * Draws an 8x8 diagnostic LED box directly into a linear 240x400 Top-Screen
  * framebuffer (zero GSP calls; survives GPU hangs and raw VRAM_A fallback).
- *   box_idx 0 : Stage Gate  (Cyan=G0, Magenta=G1, Yellow=G2, Green=G3)
- *   box_idx 1 : BFR1 Link   (Green=OK, Yellow=Hold, Orange=NoSync, Red=CRC!)
- *   box_idx 2 : GX Wait     (Green=<100k, Yellow=100k..499k, Red=TIMEOUT!)
- *   box_idx 3 : Stage Code  (Blue=1, Purple=2, Cyan=3, Yellow=4, Orange=5, White=6, Green=7)
+ *   box_idx 0 : Stage Gate   (Cyan=G0, Magenta=G1, Yellow=G2, Green=G3)
+ *   box_idx 1 : BFR1 Link    (Green=OK, Yellow=Hold, Orange=NoSync, Red=CRC!)
+ *   box_idx 2 : GX Wait/Cmd  (Green=OK, Magenta=CmdTrunc, Yellow=Slow, Red=TIMEOUT!)
+ *   box_idx 3 : Stage Code   (Blue=1, Purple=2, Cyan=3, Yellow=4, Orange=5, White=6, Green=7)
+ *   box_idx 4 : DL Cache     (Gray=0, Yellow=1..15, Cyan=16..47, Green=48+)
+ *   box_idx 5 : Tex/Pltt     (Gray=none, Red=tex-only, Yellow=pltt-only, Cyan=synced/0-up, Green=active)
  */
 static void draw_led_box(uint32_t fb_va, uint32_t stride, uint32_t format,
                          uint32_t box_idx, uint32_t rgb24) {
@@ -534,12 +544,40 @@ static void draw_diag_hud_leds(uint32_t fb_va, uint32_t stride, uint32_t format,
         c_wait = 0xFF1744u;      /* Red: GX wait timeout hit! */
     } else if (peak >= 100000u) {
         c_wait = 0xFFD600u;      /* Yellow: slow wait spike */
+    } else if (t->cmd_trunc_hits > 0u) {
+        c_wait = 0xE040FBu;      /* Magenta: command list truncated cleanly */
+    }
+
+    const BifrostDlCache *dl_cache = (const BifrostDlCache *)DL_CACHE_VA;
+    uint32_t dl_cnt = dl_cache->active_count;
+    uint32_t c_dl = 0x424242u;   /* Dark Gray: 0 cached DLs */
+    if (dl_cnt >= 48u) {
+        c_dl = 0x00E676u;        /* Green: 48+ */
+    } else if (dl_cnt >= 16u) {
+        c_dl = 0x00E5FFu;        /* Cyan: 16..47 */
+    } else if (dl_cnt >= 1u) {
+        c_dl = 0xFFD600u;        /* Yellow: 1..15 */
+    }
+
+    const BifrostTexMemory *tex_mem = (const BifrostTexMemory *)TEX_MEM_VA;
+    const BifrostPicaTexCache *tc   = (const BifrostPicaTexCache *)PICA_TEX_CACHE_VA;
+    int has_tex  = (tex_mem->tex_gen > 1u);
+    int has_pltt = (tex_mem->pltt_gen > 1u);
+    uint32_t c_tex = 0x424242u;  /* Dark Gray: neither tex nor pltt */
+    if (has_tex && !has_pltt) {
+        c_tex = 0xFF1744u;       /* Red: textures only, palettes missing! */
+    } else if (!has_tex && has_pltt) {
+        c_tex = 0xFFD600u;       /* Yellow: palettes only, textures missing! */
+    } else if (has_tex && has_pltt) {
+        c_tex = (tc->active_count > 0u) ? 0x00E676u : 0x00E5FFu;
     }
 
     draw_led_box(fb_va, stride, format, 0u, c_gate);
     draw_led_box(fb_va, stride, format, 1u, c_link);
     draw_led_box(fb_va, stride, format, 2u, c_wait);
     draw_led_box(fb_va, stride, format, 3u, stage_postcode_color(t->stage_marker));
+    draw_led_box(fb_va, stride, format, 4u, c_dl);
+    draw_led_box(fb_va, stride, format, 5u, c_tex);
 }
 
 static inline uint32_t pica_wrap_mode(bool repeat, bool flip) {
@@ -547,19 +585,21 @@ static inline uint32_t pica_wrap_mode(bool repeat, bool flip) {
     return flip ? 3u : 2u;       /* GPU_MIRRORED_REPEAT : GPU_REPEAT */
 }
 
-/* Returns slot index 0..127 on success, or 0xFFu if untextured/unsupported.
+/* Returns slot index 0..127 on success, PICA_TEX_SLOT_NEED_RESET when caller
+ * should flush cache and retry pass from batch 0, or PICA_TEX_SLOT_NONE.
  * Uses allocated depth_va (scratch_va) as temporary 256 KB RGBA8 decode scratch (MUST run before GX_MemoryFill!). */
 static uint8_t lookup_or_upload_pica_tex(
     BifrostPicaTexCache *tc,
     const BifrostTexMemory *tex_mem,
     uint32_t scratch_va,
     uint32_t teximage_param,
-    uint32_t pltt_base
+    uint32_t pltt_base,
+    int allow_reset
 ) {
     BifrostTexInfo info;
     bifrost_tex_parse_param(teximage_param, &info);
     if (info.format == BIFROST_TEX_FMT_NONE) {
-        return 0xFFu;
+        return PICA_TEX_SLOT_NONE;
     }
 
     /* 1. Exact cache hit */
@@ -577,28 +617,14 @@ static uint8_t lookup_or_upload_pica_tex(
     uint32_t pixels = (uint32_t)info.width * (uint32_t)info.height;
     if (pixels == 0u || pixels > (PICA_TEX_SCRATCH_MAX / 4u) ||
         info.width < 8u || info.height < 8u) {
-        return 0xFFu;
+        return PICA_TEX_SLOT_NONE;
     }
 
-    /* 2. Decode DS texture into temporary RGBA8 scratch (reusing depth_va pre-clear) */
-    if (!bifrost_tex_decode_rgba8(
-            tex_mem, teximage_param, pltt_base,
-            (uint8_t *)scratch_va, PICA_TEX_SCRATCH_MAX)) {
-        return 0xFFu;
-    }
-
-    /* 3. Allocate from contiguous PICA texture pool (simple reset on full) */
+    /* 2. Check pool capacity & free slot BEFORE decoding (never wipe live slots mid-frame!) */
     uint32_t tex_bytes = (pixels * 2u + 15u) & ~15u;
     if (tc->pool_size == 0u || tex_bytes > tc->pool_size) {
-        return 0xFFu;
+        return PICA_TEX_SLOT_NONE;
     }
-    if (tc->pool_used + tex_bytes > tc->pool_size) {
-        memset(tc->slots, 0, sizeof(tc->slots));
-        tc->pool_used = 0u;
-        tc->active_count = 0u;
-        tc->next_evict = 0u;
-    }
-
     uint32_t slot_idx = PICA_TEX_CACHE_SLOTS;
     for (uint32_t i = 0u; i < PICA_TEX_CACHE_SLOTS; i++) {
         if (!tc->slots[i].used) {
@@ -606,11 +632,15 @@ static uint8_t lookup_or_upload_pica_tex(
             break;
         }
     }
-    if (slot_idx >= PICA_TEX_CACHE_SLOTS) {
-        memset(tc->slots, 0, sizeof(tc->slots));
-        tc->pool_used = 0u;
-        tc->active_count = 0u;
-        slot_idx = 0u;
+    if (tc->pool_used + tex_bytes > tc->pool_size || slot_idx >= PICA_TEX_CACHE_SLOTS) {
+        return allow_reset ? PICA_TEX_SLOT_NEED_RESET : PICA_TEX_SLOT_NONE;
+    }
+
+    /* 3. Decode DS texture into temporary RGBA8 scratch (reusing depth_va pre-clear) */
+    if (!bifrost_tex_decode_rgba8(
+            tex_mem, teximage_param, pltt_base,
+            (uint8_t *)scratch_va, PICA_TEX_SCRATCH_MAX)) {
+        return PICA_TEX_SLOT_NONE;
     }
 
     uint32_t tex_va = tc->pool_base + tc->pool_used;
@@ -620,7 +650,7 @@ static uint8_t lookup_or_upload_pica_tex(
             info.width, info.height,
             use_rgba4,
             (uint16_t *)tex_va)) {
-        return 0xFFu;
+        return PICA_TEX_SLOT_NONE;
     }
 
     ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(tex_va, tex_bytes);
@@ -651,19 +681,21 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
 
     BifrostStage4Telemetry *t = TELEM;
     if (gate != t->active_gate) {
-        t->active_gate  = gate;
-        t->psc_spins    = 0u;
-        t->p3d_spins    = 0u;
-        t->ppf_spins    = 0u;
-        t->timeout_hits = 0u;
+        t->active_gate    = gate;
+        t->psc_spins      = 0u;
+        t->p3d_spins      = 0u;
+        t->ppf_spins      = 0u;
+        t->timeout_hits   = 0u;
+        t->cmd_trunc_hits = 0u;
     }
 
-    uint32_t             color_va = t->color_va;
-    uint32_t             depth_va = t->depth_va;
-    uint32_t             cmd_va   = t->cmd_va;
-    uint32_t             vbo_va   = t->vbo_va;
-    uint32_t             vbo_max  = t->vbo_max_verts;
-    if (color_va == 0u || depth_va == 0u || cmd_va == 0u || vbo_va == 0u) {
+    uint32_t             color_va      = t->color_va;
+    uint32_t             depth_va      = t->depth_va;
+    uint32_t             cmd_va        = t->cmd_va;
+    uint32_t             cmd_max_words = t->cmd_max_words;
+    uint32_t             vbo_va        = t->vbo_va;
+    uint32_t             vbo_max       = t->vbo_max_verts;
+    if (color_va == 0u || depth_va == 0u || cmd_va == 0u || cmd_max_words < 256u || vbo_va == 0u) {
         return;
     }
     BifrostGxState      *gx       = (BifrostGxState *)GX_STATE_VA;
@@ -697,25 +729,44 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
             );
         }
 
-        /* 2. Pre-clear texture upload pass (G1 & G3 run full decode/swizzle; G2 forces untextured) */
+        /* 2. Pre-clear texture upload pass (bounded single reset+retry so earlier
+         *    batches never reference cleared slot metadata) */
         mark_stage_postcode(2u);
         if (gate == 1u || gate == 3u) {
             tc->frame_tick++;
-            for (size_t b = 0u; b < nbatches; b++) {
-                uint32_t attr = batches[b].polygon_attr;
-                uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
-                uint32_t fmt = (batches[b].teximage_param >> 26u) & 7u;
-                if (fmt != BIFROST_TEX_FMT_NONE && alpha5 != 0u && batches[b].vert_count >= 3u) {
-                    tex_slot[b] = lookup_or_upload_pica_tex(
-                        tc, tex_mem, depth_va, batches[b].teximage_param, batches[b].pltt_base
-                    );
-                } else {
-                    tex_slot[b] = 0xFFu;
+            for (int pass = 0; pass < 2; pass++) {
+                int allow_reset = (pass == 0);
+                int need_retry = 0;
+                for (size_t b = 0u; b < nbatches; b++) {
+                    uint32_t attr = batches[b].polygon_attr;
+                    uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
+                    uint32_t fmt = (batches[b].teximage_param >> 26u) & 7u;
+                    if (fmt != BIFROST_TEX_FMT_NONE && alpha5 != 0u && batches[b].vert_count >= 3u) {
+                        uint8_t slot = lookup_or_upload_pica_tex(
+                            tc, tex_mem, depth_va, batches[b].teximage_param,
+                            batches[b].pltt_base, allow_reset
+                        );
+                        if (slot == PICA_TEX_SLOT_NEED_RESET) {
+                            memset(tc->slots, 0, sizeof(tc->slots));
+                            tc->pool_used = 0u;
+                            tc->active_count = 0u;
+                            tc->next_evict = 0u;
+                            t->tex_pool_resets = t->tex_pool_resets + 1u;
+                            need_retry = 1;
+                            break;
+                        }
+                        tex_slot[b] = (slot < PICA_TEX_CACHE_SLOTS) ? slot : PICA_TEX_SLOT_NONE;
+                    } else {
+                        tex_slot[b] = PICA_TEX_SLOT_NONE;
+                    }
+                }
+                if (!need_retry) {
+                    break;
                 }
             }
         } else {
             for (size_t b = 0u; b < nbatches; b++) {
-                tex_slot[b] = 0xFFu;
+                tex_slot[b] = PICA_TEX_SLOT_NONE;
             }
         }
         t->tex_cache_cnt = tc->active_count;
@@ -777,113 +828,113 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
     uint32_t clen = 0u;
 
     /* Invalidate FB, disable TwlBg texture unit 0 / earlydepth / fragop clip */
-    cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_INVALIDATE, 1u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x00011000u); /* clear cache, disable all units */
-    cmd_add_reg(cmd, &clen, 0x0062u, 0u);          /* EARLYDEPTH_TEST1: off */
-    cmd_add_reg(cmd, &clen, 0x0047u, 0u);          /* FRAGOP_CLIP: off */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAMEBUFFER_INVALIDATE, 1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT_CONFIG, 0x00011000u); /* clear cache, disable all units */
+    cmd_add_reg(cmd, &clen, cmd_max_words, 0x0062u, 0u);          /* EARLYDEPTH_TEST1: off */
+    cmd_add_reg(cmd, &clen, cmd_max_words, 0x0047u, 0u);          /* FRAGOP_CLIP: off */
 
     /* Renderbuffer setup (240x400 RGBA8 + D24S8) */
-    cmd_add_reg(cmd, &clen, GPUREG_COLORBUFFER_LOC,    VRAM_VA_TO_PA(color_va) >> 3u);
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHBUFFER_LOC,    VRAM_VA_TO_PA(depth_va) >> 3u);
-    cmd_add_reg(cmd, &clen, GPUREG_COLORBUFFER_FORMAT, 0x00000002u); /* RGBA8 */
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHBUFFER_FORMAT, 0x00000003u); /* D24S8 */
-    cmd_add_reg(cmd, &clen, GPUREG_COLORBUFFER_READ,   0xFu);
-    cmd_add_reg(cmd, &clen, GPUREG_COLORBUFFER_WRITE,  0xFu);
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHBUFFER_READ,   0x3u);
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHBUFFER_WRITE,  0x3u);
-    cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_BLOCK32, 0u);
-    cmd_add_reg(cmd, &clen, GPUREG_EARLYDEPTH_TEST2,   0u);
-    cmd_add_reg(cmd, &clen, GPUREG_RENDERBUF_DIM,      (1u << 24u) | ((PICA_FB_H - 1u) << 12u) | PICA_FB_W);
-    cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_DIM,    (1u << 24u) | ((PICA_FB_H - 1u) << 12u) | PICA_FB_W);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLORBUFFER_LOC,    VRAM_VA_TO_PA(color_va) >> 3u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHBUFFER_LOC,    VRAM_VA_TO_PA(depth_va) >> 3u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLORBUFFER_FORMAT, 0x00000002u); /* RGBA8 */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHBUFFER_FORMAT, 0x00000003u); /* D24S8 */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLORBUFFER_READ,   0xFu);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLORBUFFER_WRITE,  0xFu);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHBUFFER_READ,   0x3u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHBUFFER_WRITE,  0x3u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAMEBUFFER_BLOCK32, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_EARLYDEPTH_TEST2,   0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_RENDERBUF_DIM,      (1u << 24u) | ((PICA_FB_H - 1u) << 12u) | PICA_FB_W);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAMEBUFFER_DIM,    (1u << 24u) | ((PICA_FB_H - 1u) << 12u) | PICA_FB_W);
 
     /* Viewport, scissor, depthmap & fragop defaults */
-    cmd_add_reg(cmd, &clen, GPUREG_VIEWPORT_XY,        (vp_y << 16u) | vp_x);
-    cmd_add_reg(cmd, &clen, GPUREG_VIEWPORT_WIDTH,     f32_to_f24((float)vp_w * 0.5f));
-    cmd_add_reg(cmd, &clen, GPUREG_VIEWPORT_INVW,      f32_to_f31(2.0f / (float)vp_w) << 1u);
-    cmd_add_reg(cmd, &clen, GPUREG_VIEWPORT_HEIGHT,    f32_to_f24((float)vp_h * 0.5f));
-    cmd_add_reg(cmd, &clen, GPUREG_VIEWPORT_INVH,      f32_to_f31(2.0f / (float)vp_h) << 1u);
-    cmd_add_reg(cmd, &clen, GPUREG_SCISSORTEST_MODE,   3u);
-    cmd_add_reg(cmd, &clen, GPUREG_SCISSORTEST_POS,    (vp_y << 16u) | vp_x);
-    cmd_add_reg(cmd, &clen, GPUREG_SCISSORTEST_DIM,    ((vp_y + vp_h - 1u) << 16u) | (vp_x + vp_w - 1u));
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHMAP_ENABLE,    1u);
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHMAP_SCALE,     f32_to_f24(-1.0f));
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTHMAP_OFFSET,    f32_to_f24(0.0f));
-    cmd_add_reg(cmd, &clen, GPUREG_FACECULLING_CONFIG, 0u);
-    cmd_add_reg(cmd, &clen, GPUREG_COLOR_OPERATION,    0x00E40000u);
-    cmd_add_reg(cmd, &clen, GPUREG_BLEND_FUNC,         0x76760000u); /* SRC_ALPHA / 1-SRC_ALPHA */
-    cmd_add_reg(cmd, &clen, GPUREG_LOGIC_OP,           3u);          /* GPU_LOGICOP_COPY */
-    cmd_add_reg(cmd, &clen, GPUREG_FRAGOP_ALPHA_TEST,  0u);
-    cmd_add_reg(cmd, &clen, GPUREG_STENCIL_TEST,       0u);
-    cmd_add_reg(cmd, &clen, GPUREG_DEPTH_COLOR_MASK,   0x00001F71u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VIEWPORT_XY,        (vp_y << 16u) | vp_x);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VIEWPORT_WIDTH,     f32_to_f24((float)vp_w * 0.5f));
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VIEWPORT_INVW,      f32_to_f31(2.0f / (float)vp_w) << 1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VIEWPORT_HEIGHT,    f32_to_f24((float)vp_h * 0.5f));
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VIEWPORT_INVH,      f32_to_f31(2.0f / (float)vp_h) << 1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SCISSORTEST_MODE,   3u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SCISSORTEST_POS,    (vp_y << 16u) | vp_x);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SCISSORTEST_DIM,    ((vp_y + vp_h - 1u) << 16u) | (vp_x + vp_w - 1u));
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHMAP_ENABLE,    1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHMAP_SCALE,     f32_to_f24(-1.0f));
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTHMAP_OFFSET,    f32_to_f24(0.0f));
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FACECULLING_CONFIG, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLOR_OPERATION,    0x00E40000u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_BLEND_FUNC,         0x76760000u); /* SRC_ALPHA / 1-SRC_ALPHA */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_LOGIC_OP,           3u);          /* GPU_LOGICOP_COPY */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAGOP_ALPHA_TEST,  0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_STENCIL_TEST,       0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTH_COLOR_MASK,   0x00001F71u);
 
     /* Lighting disabled on PICA (DS lighting computed in common/bifrost_gxfifo.c) */
-    cmd_add_reg(cmd, &clen, GPUREG_LIGHTING_ENABLE0, 0u);
-    cmd_add_reg(cmd, &clen, GPUREG_LIGHTING_ENABLE1, 0u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u, 0x00000000u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u, 0x00000000u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 3u, 0xFFFFFFFFu);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 4u, 0x00000000u);
-    cmd_add_texenv_passthrough(cmd, &clen, GPUREG_TEXENV1_SOURCE);
-    cmd_add_texenv_passthrough(cmd, &clen, GPUREG_TEXENV2_SOURCE);
-    cmd_add_texenv_passthrough(cmd, &clen, GPUREG_TEXENV3_SOURCE);
-    cmd_add_texenv_passthrough(cmd, &clen, GPUREG_TEXENV4_SOURCE);
-    cmd_add_texenv_passthrough(cmd, &clen, GPUREG_TEXENV5_SOURCE);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV_UPDATE_BUFFER, 0u);
-    cmd_add_reg(cmd, &clen, GPUREG_TEXENV_BUFFER_COLOR,  0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_LIGHTING_ENABLE0, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_LIGHTING_ENABLE1, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 0u, 0x00000000u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 2u, 0x00000000u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 3u, 0xFFFFFFFFu);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 4u, 0x00000000u);
+    cmd_add_texenv_passthrough(cmd, &clen, cmd_max_words, GPUREG_TEXENV1_SOURCE);
+    cmd_add_texenv_passthrough(cmd, &clen, cmd_max_words, GPUREG_TEXENV2_SOURCE);
+    cmd_add_texenv_passthrough(cmd, &clen, cmd_max_words, GPUREG_TEXENV3_SOURCE);
+    cmd_add_texenv_passthrough(cmd, &clen, cmd_max_words, GPUREG_TEXENV4_SOURCE);
+    cmd_add_texenv_passthrough(cmd, &clen, cmd_max_words, GPUREG_TEXENV5_SOURCE);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV_UPDATE_BUFFER, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV_BUFFER_COLOR,  0u);
 
     /* Upload 3-attribute vertex shader (pos, color, texcoord0) */
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_CODETRANSFER_CONFIG, 0u);
-    cmd_add_burst(cmd, &clen, GPUREG_VSH_CODETRANSFER_DATA, VSH_CODE_WORDS, VSH_CODE, 0u);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_CODETRANSFER_END, 1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_CODETRANSFER_CONFIG, 0u);
+    cmd_add_burst(cmd, &clen, cmd_max_words, GPUREG_VSH_CODETRANSFER_DATA, VSH_CODE_WORDS, VSH_CODE, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_CODETRANSFER_END, 1u);
 
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_OPDESCS_CONFIG, 0u);
-    cmd_add_burst(cmd, &clen, GPUREG_VSH_OPDESCS_DATA, VSH_OPDESCS_WORDS, VSH_OPDESCS, 0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_OPDESCS_CONFIG, 0u);
+    cmd_add_burst(cmd, &clen, cmd_max_words, GPUREG_VSH_OPDESCS_DATA, VSH_OPDESCS_WORDS, VSH_OPDESCS, 0u);
 
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_ENTRYPOINT, 0x7FFF0000u | VSH_MAIN_OFFSET);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_COM_MODE,   0u);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_NUM_ATTR,   2u); /* 3 inputs: v0=pos, v1=color, v2=tc0 */
-    cmd_add_masked(cmd, &clen, 0x0229u, 0xAu, 0x00000000u); /* GEOSTAGE_CONFIG: off */
-    cmd_add_reg(cmd, &clen, 0x0252u, 0u);                   /* GSH_MISC0 */
-    cmd_add_reg(cmd, &clen, 0x0254u, 0u);                   /* GSH_MISC1 */
-    cmd_add_reg(cmd, &clen, 0x0289u, 0x08000100u);          /* GSH_INPUTBUFFER_CONFIG: disable GSH */
-    cmd_add_masked(cmd, &clen, GPUREG_VSH_INPUTBUFFER_CONFIG, 0xBu, 0xA0000002u);
-    cmd_add_reg(cmd, &clen, 0x02B0u, 0x7FFF0000u);          /* VSH_BOOLUNIFORM */
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_ATTRIBUTES_PERMUTATION_LOW,  0x00000210u);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_ATTRIBUTES_PERMUTATION_HIGH, 0x00000000u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_ENTRYPOINT, 0x7FFF0000u | VSH_MAIN_OFFSET);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_COM_MODE,   0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_NUM_ATTR,   2u); /* 3 inputs: v0=pos, v1=color, v2=tc0 */
+    cmd_add_masked(cmd, &clen, cmd_max_words, 0x0229u, 0xAu, 0x00000000u); /* GEOSTAGE_CONFIG: off */
+    cmd_add_reg(cmd, &clen, cmd_max_words, 0x0252u, 0u);                   /* GSH_MISC0 */
+    cmd_add_reg(cmd, &clen, cmd_max_words, 0x0254u, 0u);                   /* GSH_MISC1 */
+    cmd_add_reg(cmd, &clen, cmd_max_words, 0x0289u, 0x08000100u);          /* GSH_INPUTBUFFER_CONFIG: disable GSH */
+    cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_VSH_INPUTBUFFER_CONFIG, 0xBu, 0xA0000002u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, 0x02B0u, 0x7FFF0000u);          /* VSH_BOOLUNIFORM */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_ATTRIBUTES_PERMUTATION_LOW,  0x00000210u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_ATTRIBUTES_PERMUTATION_HIGH, 0x00000000u);
 
-    cmd_add_reg(cmd, &clen, GPUREG_SH_OUTMAP_TOTAL,  3u);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_OUTMAP_TOTAL1, 2u);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_OUTMAP_TOTAL2, 2u);
-    cmd_add_reg(cmd, &clen, GPUREG_VSH_OUTMAP_MASK,  0x00000007u);
-    cmd_add_reg(cmd, &clen, GPUREG_SH_OUTMAP_O0,     0x03020100u); /* pos: x,y,z,w */
-    cmd_add_reg(cmd, &clen, GPUREG_SH_OUTMAP_O1,     0x0B0A0908u); /* clr: r,g,b,a */
-    cmd_add_reg(cmd, &clen, GPUREG_SH_OUTMAP_O2,     0x1F1F0D0Cu); /* tc0: u,v */
-    cmd_add_reg(cmd, &clen, GPUREG_SH_OUTATTR_MODE,  0u);
-    cmd_add_reg(cmd, &clen, GPUREG_SH_OUTATTR_CLOCK, 0x00000103u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SH_OUTMAP_TOTAL,  3u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_OUTMAP_TOTAL1, 2u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_OUTMAP_TOTAL2, 2u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_OUTMAP_MASK,  0x00000007u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SH_OUTMAP_O0,     0x03020100u); /* pos: x,y,z,w */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SH_OUTMAP_O1,     0x0B0A0908u); /* clr: r,g,b,a */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SH_OUTMAP_O2,     0x1F1F0D0Cu); /* tc0: u,v */
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SH_OUTATTR_MODE,  0u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_SH_OUTATTR_CLOCK, 0x00000103u);
 
     for (uint32_t i = 0u; i < VSH_CONST_COUNT; i++) {
-        cmd_add_reg(cmd, &clen, GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | VSH_CONSTS[i].reg);
-        cmd_add_burst(cmd, &clen, GPUREG_VSH_FLOATUNIFORM_DATA, 4u, VSH_CONSTS[i].d, 0u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | VSH_CONSTS[i].reg);
+        cmd_add_burst(cmd, &clen, cmd_max_words, GPUREG_VSH_FLOATUNIFORM_DATA, 4u, VSH_CONSTS[i].d, 0u);
     }
 
     /* Bind BifrostTriVertex VBO (stride 36 B: v0=3f, v1=4f, v2=2f) */
     if (nverts >= 3u && nbatches > 0u) {
-        cmd_add_reg(cmd, &clen, GPUREG_ATTRIBBUFFERS_LOC,         VRAM_VA_TO_PA(vbo_va) >> 3u);
-        cmd_add_reg(cmd, &clen, GPUREG_ATTRIBBUFFERS_FORMAT_LOW,  0x000007FBu);
-        cmd_add_reg(cmd, &clen, GPUREG_ATTRIBBUFFERS_FORMAT_HIGH, 0x20000000u); /* 3 attributes */
-        cmd_add_reg(cmd, &clen, GPUREG_ATTRIBBUFFER0_OFFSET,      0u);
-        cmd_add_reg(cmd, &clen, GPUREG_ATTRIBBUFFER0_CONFIG1,     0x00000210u);
-        cmd_add_reg(cmd, &clen, GPUREG_ATTRIBBUFFER0_CONFIG2,     (3u << 28u) | (36u << 16u));
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_ATTRIBBUFFERS_LOC,         VRAM_VA_TO_PA(vbo_va) >> 3u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_ATTRIBBUFFERS_FORMAT_LOW,  0x000007FBu);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_ATTRIBBUFFERS_FORMAT_HIGH, 0x20000000u); /* 3 attributes */
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_ATTRIBBUFFER0_OFFSET,      0u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_ATTRIBBUFFER0_CONFIG1,     0x00000210u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_ATTRIBBUFFER0_CONFIG2,     (3u << 28u) | (36u << 16u));
 
         /* Clear stale TwlBg attribute buffers 1..11 (0x0206..0x0226) */
         for (uint32_t r = 0x0206u; r <= 0x0226u; r++) {
-            cmd_add_reg(cmd, &clen, r, 0u);
+            cmd_add_reg(cmd, &clen, cmd_max_words, r, 0u);
         }
 
-        cmd_add_masked(cmd, &clen, GPUREG_PRIMITIVE_CONFIG, 0x1u, 2u); /* 3 outputs - 1 */
-        cmd_add_masked(cmd, &clen, GPUREG_PRIMITIVE_CONFIG, 0x2u, 0u); /* GPU_TRIANGLES */
-        cmd_add_reg(cmd, &clen, GPUREG_INDEXBUFFER_CONFIG,  0x80000000u);
+        cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_PRIMITIVE_CONFIG, 0x1u, 2u); /* 3 outputs - 1 */
+        cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_PRIMITIVE_CONFIG, 0x2u, 0u); /* GPU_TRIANGLES */
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_INDEXBUFFER_CONFIG,  0x80000000u);
 
         /* Lazy state trackers across batches */
         BifrostMtx4x4 active_proj;
@@ -896,6 +947,12 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
         uint32_t cur_pmode     = 0xFFFFFFFFu;
 
         for (size_t b = 0u; b < nbatches; b++) {
+            /* Worst-case batch (~66 w) + state restore & FINALIZE tail (~26 w) <= 128 w */
+            if (clen + 128u > cmd_max_words) {
+                t->cmd_trunc_hits = t->cmd_trunc_hits + 1u;
+                break;
+            }
+
             const BifrostDrawBatch *batch = &batches[b];
             if (batch->vert_count < 3u) {
                 continue;
@@ -915,14 +972,14 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                 uint32_t pica_proj[4][4];
                 bifrost_gx_build_pica_projection(&batch->proj, aspect, gl_proj);
                 load_pica_tilted_projection(pica_proj, gl_proj);
-                cmd_add_reg(cmd, &clen, GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | VSH_UNIF_PROJ_REG);
-                cmd_add_burst(cmd, &clen, GPUREG_VSH_FLOATUNIFORM_DATA, 16u, &pica_proj[0][0], 0u);
+                cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000u | VSH_UNIF_PROJ_REG);
+                cmd_add_burst(cmd, &clen, cmd_max_words, GPUREG_VSH_FLOATUNIFORM_DATA, 16u, &pica_proj[0][0], 0u);
             }
 
             uint32_t want_cull = (show_front && show_back) ? 0u : (show_front ? 2u : 1u);
             if (want_cull != cur_cull) {
                 cur_cull = want_cull;
-                cmd_add_reg(cmd, &clen, GPUREG_FACECULLING_CONFIG, want_cull);
+                cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FACECULLING_CONFIG, want_cull);
             }
 
             uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
@@ -933,16 +990,27 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                                       (depth_eq ? 0x20u : 0x70u);
             if (want_depthmask != cur_depthmask) {
                 cur_depthmask = want_depthmask;
-                cmd_add_reg(cmd, &clen, GPUREG_DEPTH_COLOR_MASK, want_depthmask);
+                cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTH_COLOR_MASK, want_depthmask);
             }
 
             uint8_t ts = tex_slot[b];
+            if (ts < PICA_TEX_CACHE_SLOTS) {
+                const BifrostPicaTexSlot *chk = &tc->slots[ts];
+                if (!chk->used ||
+                    chk->vram_va < 0x1F000000u ||
+                    chk->vram_va >= 0x1F600000u ||
+                    chk->dim_reg == 0u) {
+                    ts = PICA_TEX_SLOT_NONE;
+                }
+            } else {
+                ts = PICA_TEX_SLOT_NONE;
+            }
             uint32_t want_tex = (uint32_t)ts;
-            uint32_t want_pmode = (ts != 0xFFu) ? ((attr >> GX_POLYATTR_MODE_SHIFT) & 3u) : 0xFFu;
+            uint32_t want_pmode = (ts != PICA_TEX_SLOT_NONE) ? ((attr >> GX_POLYATTR_MODE_SHIFT) & 3u) : 0xFFu;
             if (want_tex != cur_tex_slot || want_pmode != cur_pmode) {
                 cur_tex_slot = want_tex;
                 cur_pmode = want_pmode;
-                if (ts != 0xFFu) {
+                if (ts != PICA_TEX_SLOT_NONE) {
                     const BifrostPicaTexSlot *s = &tc->slots[ts];
                     uint32_t tex_regs[5] = {
                         0u,
@@ -951,70 +1019,70 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
                         0u,
                         VRAM_VA_TO_PA(s->vram_va) >> 3u
                     };
-                    cmd_add_masked(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0xBu, 0x00001001u);
-                    cmd_add_masked(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0x4u, 0x00010000u);
-                    cmd_add_reg(cmd, &clen, 0x008Bu, 0u); /* GPUREG_TEXUNIT0_SHADOW */
-                    cmd_add_burst(cmd, &clen, GPUREG_TEXUNIT0_BORDER_COLOR, 5u, tex_regs, 1u);
-                    cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT0_TYPE, (uint32_t)s->pica_fmt);
+                    cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT_CONFIG, 0xBu, 0x00001001u);
+                    cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT_CONFIG, 0x4u, 0x00010000u);
+                    cmd_add_reg(cmd, &clen, cmd_max_words, 0x008Bu, 0u); /* GPUREG_TEXUNIT0_SHADOW */
+                    cmd_add_burst(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT0_BORDER_COLOR, 5u, tex_regs, 1u);
+                    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT0_TYPE, (uint32_t)s->pica_fmt);
 
                     if (want_pmode == GX_POLYATTR_MODE_DECAL) {
-                        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u, 0x00000303u);
-                        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u, 0x00000200u);
-                        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u, 0x00000004u);
+                        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 0u, 0x00000303u);
+                        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 1u, 0x00000200u);
+                        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 2u, 0x00000004u);
                     } else {
-                        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u, 0x00030003u);
-                        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
-                        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u, 0x00010001u);
+                        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 0u, 0x00030003u);
+                        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
+                        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 2u, 0x00010001u);
                     }
                 } else {
-                    cmd_add_masked(cmd, &clen, GPUREG_TEXUNIT_CONFIG, 0xBu, 0x00001000u);
-                    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u, 0x00000000u);
-                    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
-                    cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u, 0x00000000u);
+                    cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT_CONFIG, 0xBu, 0x00001000u);
+                    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 0u, 0x00000000u);
+                    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 1u, 0x00000000u);
+                    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 2u, 0x00000000u);
                 }
             }
 
-            uint32_t want_alphatest = (ts != 0xFFu) ? 0x00000061u : 0u; /* GREATER 0 */
+            uint32_t want_alphatest = (ts != PICA_TEX_SLOT_NONE) ? 0x00000061u : 0u; /* GREATER 0 */
             if (want_alphatest != cur_alphatest) {
                 cur_alphatest = want_alphatest;
-                cmd_add_reg(cmd, &clen, GPUREG_FRAGOP_ALPHA_TEST, want_alphatest);
+                cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAGOP_ALPHA_TEST, want_alphatest);
             }
 
-            uint32_t want_colorop = (ts != 0xFFu || translucent) ? 0x00E40100u : 0x00E40000u;
+            uint32_t want_colorop = (ts != PICA_TEX_SLOT_NONE || translucent) ? 0x00E40100u : 0x00E40000u;
             if (want_colorop != cur_colorop) {
                 cur_colorop = want_colorop;
-                cmd_add_reg(cmd, &clen, GPUREG_COLOR_OPERATION, want_colorop);
+                cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLOR_OPERATION, want_colorop);
             }
 
             /* Draw batch */
-            cmd_add_reg(cmd, &clen, GPUREG_RESTART_PRIMITIVE,   1u);
-            cmd_add_reg(cmd, &clen, GPUREG_NUMVERTICES,         batch->vert_count);
-            cmd_add_reg(cmd, &clen, 0x022Au,                    batch->first_vert);
-            cmd_add_masked(cmd, &clen, 0x0253u,                 0x1u, 1u);
-            cmd_add_masked(cmd, &clen, GPUREG_START_DRAW_FUNC0, 0x1u, 0u);
-            cmd_add_reg(cmd, &clen, GPUREG_DRAWARRAYS,          1u);
-            cmd_add_masked(cmd, &clen, GPUREG_START_DRAW_FUNC0, 0x1u, 1u);
-            cmd_add_masked(cmd, &clen, 0x0253u,                 0x1u, 0u);
-            cmd_add_reg(cmd, &clen, 0x0231u,                    1u);
+            cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_RESTART_PRIMITIVE,   1u);
+            cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_NUMVERTICES,         batch->vert_count);
+            cmd_add_reg(cmd, &clen, cmd_max_words, 0x022Au,                    batch->first_vert);
+            cmd_add_masked(cmd, &clen, cmd_max_words, 0x0253u,                 0x1u, 1u);
+            cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_START_DRAW_FUNC0, 0x1u, 0u);
+            cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DRAWARRAYS,          1u);
+            cmd_add_masked(cmd, &clen, cmd_max_words, GPUREG_START_DRAW_FUNC0, 0x1u, 1u);
+            cmd_add_masked(cmd, &clen, cmd_max_words, 0x0253u,                 0x1u, 0u);
+            cmd_add_reg(cmd, &clen, cmd_max_words, 0x0231u,                    1u);
         }
 
         /* Restore clean baseline PICA200 state before handing GPU back to TwlBg DMPGL */
-        cmd_add_reg(cmd, &clen, GPUREG_TEXUNIT_CONFIG,       0x00011000u);
-        cmd_add_reg(cmd, &clen, GPUREG_FACECULLING_CONFIG,   0u);
-        cmd_add_reg(cmd, &clen, GPUREG_FRAGOP_ALPHA_TEST,    0u);
-        cmd_add_reg(cmd, &clen, GPUREG_COLOR_OPERATION,      0x00E40000u);
-        cmd_add_reg(cmd, &clen, GPUREG_DEPTH_COLOR_MASK,     0x00001F71u);
-        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 0u,  0x00000000u);
-        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 1u,  0x00000000u);
-        cmd_add_reg(cmd, &clen, GPUREG_TEXENV0_SOURCE + 2u,  0x00000000u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXUNIT_CONFIG,       0x00011000u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FACECULLING_CONFIG,   0u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAGOP_ALPHA_TEST,    0u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_COLOR_OPERATION,      0x00E40000u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_DEPTH_COLOR_MASK,     0x00001F71u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 0u,  0x00000000u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 1u,  0x00000000u);
+        cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_TEXENV0_SOURCE + 2u,  0x00000000u);
     }
 
-    cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_FLUSH,      1u);
-    cmd_add_reg(cmd, &clen, GPUREG_FRAMEBUFFER_INVALIDATE, 1u);
-    cmd_add_reg(cmd, &clen, GPUREG_FINALIZE,               0x12345678u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAMEBUFFER_FLUSH,      1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FRAMEBUFFER_INVALIDATE, 1u);
+    cmd_add_reg(cmd, &clen, cmd_max_words, GPUREG_FINALIZE,               0x12345678u);
 
     /* Pad command list size to 16-byte multiple (4 words) */
-    while ((clen & 3u) != 0u && clen < PICA_CMD_MAX_WORDS) {
+    while ((clen & 3u) != 0u && clen < cmd_max_words) {
         cmd[clen++] = 0u;
     }
 
@@ -1128,10 +1196,19 @@ void bifrost_swap_hook(
             BifrostPicaTexCache *tc = (BifrostPicaTexCache *)PICA_TEX_CACHE_VA;
             memset(tc, 0, sizeof(BifrostPicaTexCache));
 
-            /* Allocate Color RB, Depth RB, and Command List formally from Bank A ExpHeap */
+            /* Allocate Color RB, Depth RB, and Command List (64 KB pref, 32 KB fallback) from Bank A ExpHeap */
             uint32_t color_va = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_RB_SIZE);
             uint32_t depth_va = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_RB_SIZE);
-            uint32_t cmd_va   = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_CMD_MAX_WORDS * sizeof(uint32_t));
+            uint32_t cmd_va   = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_CMD_PREF_WORDS * sizeof(uint32_t));
+            uint32_t cmd_max_words = 0u;
+            if (cmd_va != 0u) {
+                cmd_max_words = PICA_CMD_PREF_WORDS;
+            } else {
+                cmd_va = alloc_vram(TWLBG_BANK_A_WRAPPER_VA, PICA_CMD_MIN_WORDS * sizeof(uint32_t));
+                if (cmd_va != 0u) {
+                    cmd_max_words = PICA_CMD_MIN_WORDS;
+                }
+            }
 
             /* Allocate Texture Pool from Bank A first (steps down gracefully) */
             static const uint32_t k_tex_sizes_a[4] = {
@@ -1179,10 +1256,13 @@ void bifrost_swap_hook(
             t->bank_b_free_va = free_b_va;
             t->bank_b_free_sz = free_b_sz;
 
-            t->color_va      = color_va;
-            t->depth_va      = depth_va;
-            t->cmd_va        = cmd_va;
-            t->vbo_va        = vbo_va;
+            t->color_va        = color_va;
+            t->depth_va        = depth_va;
+            t->cmd_va          = cmd_va;
+            t->cmd_max_words   = cmd_max_words;
+            t->cmd_trunc_hits  = 0u;
+            t->tex_pool_resets = 0u;
+            t->vbo_va          = vbo_va;
             t->vbo_max_verts = vbo_bytes / (uint32_t)sizeof(BifrostTriVertex);
             tc->pool_base    = pool_base;
             tc->pool_size    = pool_size;
@@ -1256,7 +1336,7 @@ void bifrost_swap_hook(
             t->last_flags      = (uint32_t)hdr.flags;
             t->last_pkt_type   = (uint32_t)hdr.pkt_type;
             if (hdr.flags & BIFROST_FLAG_DIAG_GATE_EN) {
-                t->diag_hold = 30u;
+                t->diag_hold = 120u;
             } else {
                 t->diag_hold = 0u;
             }
@@ -1274,7 +1354,7 @@ void bifrost_swap_hook(
             }
             /* Keep diagnostic LED bar visible on CRC errors; fade out cleanly after [B] NO_SYNC */
             if (st == BIFROST_ERR_CRC_MISMATCH && t->diag_hold > 0u) {
-                t->diag_hold = 30u;
+                t->diag_hold = 120u;
             } else if (t->diag_hold > 0u) {
                 t->diag_hold = t->diag_hold - 1u;
             }

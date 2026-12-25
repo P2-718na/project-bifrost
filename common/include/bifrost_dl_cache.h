@@ -49,6 +49,7 @@ typedef struct {
     uint32_t      pool_used;
     uint32_t      active_count;
     uint32_t      gen;
+    uint32_t      evict_cursor;
 } BifrostDlCache;
 
 void bifrost_dl_cache_init(BifrostDlCache *c);

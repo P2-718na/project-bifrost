@@ -209,6 +209,20 @@ size_t bifrost_gx_execute_batched(
     size_t *out_batch_count
 );
 
+typedef bool (*BifrostShouldYieldFn)(void *user);
+
+typedef struct {
+    size_t   top_idx;
+    uint32_t top_rem;
+    size_t   out_count;
+    size_t   batch_count;
+    uint32_t proj_gen;
+    uint32_t last_batch_proj_gen;
+    uint8_t  started;
+    uint8_t  done;
+    uint16_t pad;
+} BifrostGxSliceCursor;
+
 size_t bifrost_gx_execute_batched_cached(
     BifrostGxState *st,
     const uint32_t *words,
@@ -219,6 +233,26 @@ size_t bifrost_gx_execute_batched_cached(
     BifrostDrawBatch *out_batches,
     size_t max_batches,
     size_t *out_batch_count
+);
+
+/*
+ * Resumable version of bifrost_gx_execute_batched_cached().
+ * Yields cleanly only at top-level (depth == 0, never mid-CALL_DL) so
+ * incoming DL_DEF compaction between slices cannot invalidate pointers.
+ * Returns true when execution completes, false if yielded early.
+ */
+bool bifrost_gx_execute_batched_cached_sliced(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostDlCache *dl_cache,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts,
+    BifrostDrawBatch *out_batches,
+    size_t max_batches,
+    BifrostGxSliceCursor *cursor,
+    BifrostShouldYieldFn should_yield,
+    void *yield_user
 );
 
 /*

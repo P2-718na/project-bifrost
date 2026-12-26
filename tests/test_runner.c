@@ -946,6 +946,106 @@ static int test_pica16_morton_swizzle(void) {
     return 0;
 }
 
+static bool always_yield_cb(void *user) {
+    uint32_t *calls = (uint32_t *)user;
+    (*calls)++;
+    return true;
+}
+
+static int test_gx_sliced_equivalence(void) {
+    static BifrostDlCache cache;
+    bifrost_dl_cache_init(&cache);
+
+    /* Upload two reusable DL slots */
+    uint32_t dl_words[64];
+    uint8_t pkt[256];
+    for (uint16_t slot = 0u; slot < 2u; slot++) {
+        BifrostGxWriter dw;
+        bifrost_gxw_init(&dw, dl_words, 64);
+        bifrost_gxw_color_rgb8(&dw, (uint8_t)(slot ? 64 : 255), (uint8_t)(slot ? 220 : 100), 80);
+        bifrost_gxw_begin(&dw, GX_PRIM_TRIANGLES);
+        bifrost_gxw_vtx16(&dw, -1.0f + slot * 0.5f, -1.0f, -2.0f);
+        bifrost_gxw_vtx16(&dw,  1.0f + slot * 0.5f, -1.0f, -2.0f);
+        bifrost_gxw_vtx16(&dw,  0.0f + slot * 0.5f,  1.0f, -2.0f);
+        bifrost_gxw_end(&dw);
+        bifrost_gxw_flush_pack(&dw);
+        uint32_t bytes = (uint32_t)(dw.len * 4u);
+        BifrostDlDefHeader h = { slot, 0u, bytes, 0u, (uint16_t)bytes, 0u };
+        memcpy(pkt, &h, sizeof(h));
+        memcpy(pkt + sizeof(h), dl_words, bytes);
+        ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, pkt, sizeof(h) + bytes) == 1,
+                    "Sliced test DL upload must succeed");
+    }
+
+    /* Build a frame mixing >140 inline commands (forces inline_cmds >= 64 yields),
+     * projection switch, and multiple CALL_DL invocations */
+    static uint32_t frame_words[1024];
+    BifrostGxWriter fw;
+    bifrost_gxw_init(&fw, frame_words, 1024);
+    bifrost_gxw_mtx_mode(&fw, GX_MTX_MODE_PROJECTION);
+    bifrost_gxw_mtx_identity(&fw);
+    bifrost_gxw_mtx_mode(&fw, GX_MTX_MODE_POSITION);
+    bifrost_gxw_mtx_identity(&fw);
+
+    uint32_t id0 = 0u, id1 = 1u;
+    bifrost_gxw_cmd(&fw, GX_CMD_BIFROST_CALL_DL, &id0, 1);
+
+    for (int i = 0; i < 30; i++) {
+        bifrost_gxw_color_rgb8(&fw, (uint8_t)(i * 8), 120, 200);
+        bifrost_gxw_begin(&fw, GX_PRIM_TRIANGLES);
+        bifrost_gxw_vtx16(&fw, -0.5f, -0.5f, -1.0f - (float)i * 0.01f);
+        bifrost_gxw_vtx16(&fw,  0.5f, -0.5f, -1.0f - (float)i * 0.01f);
+        bifrost_gxw_vtx16(&fw,  0.0f,  0.5f, -1.0f - (float)i * 0.01f);
+        bifrost_gxw_end(&fw);
+    }
+
+    bifrost_gxw_mtx_mode(&fw, GX_MTX_MODE_PROJECTION);
+    bifrost_gxw_mtx_perspective(&fw, 60.0f, 4.0f / 3.0f, 0.5f, 50.0f);
+    bifrost_gxw_mtx_mode(&fw, GX_MTX_MODE_POSITION);
+    bifrost_gxw_cmd(&fw, GX_CMD_BIFROST_CALL_DL, &id1, 1);
+    bifrost_gxw_cmd(&fw, GX_CMD_BIFROST_CALL_DL, &id0, 1);
+    bifrost_gxw_flush_pack(&fw);
+
+    BifrostGxState gx_ref, gx_slc;
+    static BifrostTriVertex tris_ref[256], tris_slc[256];
+    static BifrostDrawBatch bat_ref[32], bat_slc[32];
+    size_t nbat_ref = 0u;
+
+    bifrost_gx_init(&gx_ref);
+    bifrost_gx_reset_frame(&gx_ref);
+    size_t nv_ref = bifrost_gx_execute_batched_cached(
+        &gx_ref, frame_words, fw.len, &cache, tris_ref, 256, bat_ref, 32, &nbat_ref
+    );
+
+    bifrost_gx_init(&gx_slc);
+    bifrost_gx_reset_frame(&gx_slc);
+    BifrostGxSliceCursor cursor;
+    memset(&cursor, 0, sizeof(cursor));
+    uint32_t yield_calls = 0u;
+    uint32_t slices = 0u;
+    bool finished = false;
+    while (!finished && slices < 100u) {
+        finished = bifrost_gx_execute_batched_cached_sliced(
+            &gx_slc, frame_words, fw.len, &cache, tris_slc, 256, bat_slc, 32,
+            &cursor, always_yield_cb, &yield_calls
+        );
+        slices++;
+    }
+
+    ASSERT_TRUE(finished, "Sliced execution must complete");
+    ASSERT_TRUE(slices >= 4u && yield_calls >= 3u, "Sliced execution must have yielded multiple times");
+    ASSERT_TRUE(cursor.out_count == nv_ref, "Sliced vertex count must match unsliced");
+    ASSERT_TRUE(cursor.batch_count == nbat_ref, "Sliced batch count must match unsliced");
+    ASSERT_TRUE(memcmp(tris_ref, tris_slc, nv_ref * sizeof(BifrostTriVertex)) == 0,
+                "Sliced vertices must match unsliced bit-for-bit");
+    ASSERT_TRUE(memcmp(bat_ref, bat_slc, nbat_ref * sizeof(BifrostDrawBatch)) == 0,
+                "Sliced batches must match unsliced bit-for-bit");
+
+    printf("  [PASS] Resumable GX slicing parity (slices=%u, yields=%u, verts=%u, batches=%u)\n",
+           (unsigned)slices, (unsigned)yield_calls, (unsigned)nv_ref, (unsigned)nbat_ref);
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
     if (test_vram_15bit_codec() != 0)              return 1;
@@ -957,6 +1057,7 @@ int main(void) {
     if (test_commercial_gx_features() != 0)        return 1;
     if (test_dl_cache_and_call_dl() != 0)          return 1;
     if (test_pica16_morton_swizzle() != 0)         return 1;
+    if (test_gx_sliced_equivalence() != 0)         return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");
     return 0;
 }

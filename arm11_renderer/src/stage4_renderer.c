@@ -61,10 +61,18 @@
 #define TWLBG_POST_FRAME_CB_PTR        0x00127324u /* Called by 0x00103EEC @ 0x00111E86 after nngxSwapBuffers + svcClearEvent */
 
 #define PROBE_STATE_VA                 0x002FD000u
-#define PROBE_WORK_40MS_TICKS          10724474u   /* 40.0 ms @ 268,111,856 Hz */
-#define SLICE_BUDGET_4MS_TICKS         1072447u    /*  4.0 ms (PrbA post-frame) */
-#define SLICE_BUDGET_6MS_TICKS         1608671u    /*  6.0 ms (PrbB post-frame) */
-#define SLICE_BUDGET_8MS_TICKS         2144895u    /*  8.0 ms (PrbC post-frame) */
+/* Hardware-verified 0x00127324 post-frame ceiling is ~6.0 ms (57 FPS, 0 scrolls for ~3 min;
+ * 8.0 ms hit a black screen after ~30s). Use a 5.0 ms soft budget so single-unit overshoots
+ * stay <= 6.0 ms, and only start PICA200 draw if elapsed < 3.5 ms. */
+#define SLICE_SOFT_BUDGET_TICKS        1340559u    /* 5.0 ms @ 268,111,856 Hz */
+#define SLICE_DRAW_GUARD_TICKS         938392u     /* 3.5 ms @ 268,111,856 Hz */
+
+enum {
+    PIPE_STAGE_IDLE   = 0u,
+    PIPE_STAGE_GXFIFO = 1u,
+    PIPE_STAGE_TEX    = 2u,
+    PIPE_STAGE_DRAW   = 3u
+};
 
 #define LGYFB1_ACTIVE_VA_PTR      0x0012A5FCu
 #define LGYFB1_FALLBACK_VA        0x1F3A8180u
@@ -247,11 +255,11 @@ typedef struct {
     volatile uint32_t cmd_max_words;    /* 0x002020D8 */
     volatile uint32_t cmd_trunc_hits;   /* 0x002020DC */
     volatile uint32_t tex_pool_resets;  /* 0x002020E0 */
-    /* Decoupled time-slicing probe telemetry (exact offsets match NDS PEEK32 presets 21..25):
-     *   0x002020E4 (HUD: Core1Rc) -> probe_peak_ticks   (peak hook ticks for active stress mode)
+    /* Post-frame pipeline telemetry (exact offsets match NDS PEEK32 presets 21..25):
+     *   0x002020E4 (HUD: Core1Rc) -> probe_peak_ticks   (peak post-frame callback ticks)
      *   0x002020E8 (HUD: WrkRc)   -> probe_slice_yields (cumulative cooperative yields)
-     *   0x002020EC (HUD: WrkCore) -> probe_last_ticks   (most recent frame hook ticks)
-     *   0x002020F0 (HUD: WrkRuns) -> probe_worker_runs  (completed 40 ms synthetic jobs)
+     *   0x002020EC (HUD: WrkCore) -> probe_last_ticks   (most recent post-frame cb ticks)
+     *   0x002020F0 (HUD: WrkRuns) -> probe_worker_runs  (completed rendered frames)
      *   0x002020F4 (HUD: ClkTick) -> probe_loop_ticks   (one-time 1M-iter clock probe) */
     volatile uint32_t probe_peak_ticks;   /* 0x002020E4 */
     volatile uint32_t probe_slice_yields; /* 0x002020E8 */
@@ -262,15 +270,26 @@ typedef struct {
 
 typedef struct {
     volatile uint32_t orig_post_cb;
-    volatile uint32_t active_stress;
-    volatile uint32_t job_active;
-    volatile uint32_t job_done_ticks;
-} BifrostSliceProbeState;
+    uint32_t stage;
+    uint32_t has_rendered_frame;
+    uint32_t gx_pending;
+    uint32_t last_st;
+    uint32_t holding;
+    uint32_t render_flags;
+    uint32_t render_payload_len;
+    uint32_t render_gate;
+    size_t   nverts;
+    size_t   nbatches;
+    size_t   tex_idx;
+    uint32_t tex_pass;
+    uint32_t cb_calls;
+    BifrostGxSliceCursor gx_cursor;
+} BifrostPipeState;
 
-#define PROBE_STATE ((BifrostSliceProbeState *)PROBE_STATE_VA)
+#define PIPE_STATE ((BifrostPipeState *)PROBE_STATE_VA)
 
-_Static_assert(PROBE_STATE_VA + sizeof(BifrostSliceProbeState) <= 0x00300000u,
-               "PROBE_STATE exceeds 1 MB AXI WRAM");
+_Static_assert(PROBE_STATE_VA + sizeof(BifrostPipeState) <= 0x00300000u,
+               "PIPE_STATE exceeds 1 MB AXI WRAM");
 
 #define TELEM ((BifrostStage4Telemetry *)0x00202040u)
 
@@ -335,55 +354,14 @@ static inline uint32_t get_sys_tick32(void) {
     return (uint32_t)((twlbg_svc_get_tick_fn_t)TWLBG_SVC_GET_TICK_ARM)();
 }
 
-/* Pure user-mode ~78 us CPU work chunk (avoids hammering svc 0x28 in Supervisor mode). */
-static void probe_burn_user_chunk(void) {
-    volatile uint32_t k = 2048u;
-    while (k > 0u) {
-        k = k - 1u;
-    }
-}
+typedef struct {
+    uint32_t start_tick;
+    uint32_t budget_ticks;
+} BifrostYieldCtx;
 
-/* Installed at TwlBg_n3ds post-frame callback slot 0x00127324 (invoked by
- * 0x00103EEC @ 0x00111E86 right after nngxSwapBuffers + svcClearEvent, at the
- * start of the 12.20 ms DS active-scanline idle period). */
-static void bifrost_post_frame_cb(void) {
-    BifrostStage4Telemetry *t = TELEM;
-    BifrostSliceProbeState *ws = PROBE_STATE;
-    uint32_t self_va = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
-    if (ws->orig_post_cb != 0u && ws->orig_post_cb != self_va) {
-        ((twlbg_post_cb_fn_t)ws->orig_post_cb)();
-    }
-
-    uint32_t stress = ws->active_stress;
-    if (stress >= 1u && stress <= 3u) {
-        uint32_t t_cb_start = get_sys_tick32();
-        /* Post-frame budget sweep: PrbA = 4.0 ms, PrbB = 6.0 ms, PrbC = 8.0 ms */
-        uint32_t budget = (stress == 1u) ? SLICE_BUDGET_4MS_TICKS :
-                          ((stress == 2u) ? SLICE_BUDGET_6MS_TICKS : SLICE_BUDGET_8MS_TICKS);
-        if (!ws->job_active) {
-            ws->job_active     = 1u;
-            ws->job_done_ticks = 0u;
-        }
-        while (ws->job_done_ticks < PROBE_WORK_40MS_TICKS) {
-            uint32_t now = get_sys_tick32();
-            if ((now - t_cb_start) >= budget) {
-                t->probe_slice_yields = t->probe_slice_yields + 1u;
-                break;
-            }
-            probe_burn_user_chunk();
-            uint32_t after = get_sys_tick32();
-            ws->job_done_ticks = ws->job_done_ticks + (after - now);
-        }
-        if (ws->job_done_ticks >= PROBE_WORK_40MS_TICKS) {
-            ws->job_active       = 0u;
-            t->probe_worker_runs = t->probe_worker_runs + 1u;
-        }
-        uint32_t cb_ticks = get_sys_tick32() - t_cb_start;
-        t->probe_last_ticks = cb_ticks;
-        if (cb_ticks > t->probe_peak_ticks) {
-            t->probe_peak_ticks = cb_ticks;
-        }
-    }
+static bool pipe_should_yield(void *user) {
+    const BifrostYieldCtx *yc = (const BifrostYieldCtx *)user;
+    return (get_sys_tick32() - yc->start_tick) >= yc->budget_ticks;
 }
 
 /* Freestanding memory helpers (-nostdlib) */
@@ -677,18 +655,6 @@ static void draw_diag_hud_leds(uint32_t fb_va, uint32_t stride, uint32_t format,
         c_tex = (tc->active_count > 0u) ? 0x00E676u : 0x00E5FFu;
     }
 
-    BifrostSliceProbeState *ws = PROBE_STATE;
-    if (ws->active_stress != 0u) {
-        if (ws->active_stress == 1u) {
-            c_dl = 0x00E676u;    /* Green: PrbA 4.0 ms post-frame budget */
-        } else if (ws->active_stress == 2u) {
-            c_dl = 0x00E5FFu;    /* Cyan: PrbB 6.0 ms post-frame budget */
-        } else {
-            c_dl = 0xFFD600u;    /* Yellow: PrbC 8.0 ms post-frame budget */
-        }
-        c_tex = (t->probe_worker_runs & 1u) ? 0xFFFFFFu : 0x00E676u;
-    }
-
     draw_led_box(fb_va, stride, format, 0u, c_gate);
     draw_led_box(fb_va, stride, format, 1u, c_link);
     draw_led_box(fb_va, stride, format, 2u, c_wait);
@@ -801,108 +767,23 @@ static uint8_t lookup_or_upload_pica_tex(
     return (uint8_t)slot_idx;
 }
 
-static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
-                                   uint16_t flags, uint32_t payload_len) {
+/* Stage 3..5: Hardware clear Color+Depth, build PICA200 cmdlist, execute P3D into color_va. */
+static void pica_draw_to_color_rb(uint16_t flags, uint32_t gate,
+                                  size_t nverts, size_t nbatches) {
     const uint32_t pillarbox = (flags & BIFROST_FLAG_PILLARBOX_4_3) ? 1u : 0u;
-    const uint32_t diag_en   = (flags & BIFROST_FLAG_DIAG_GATE_EN) ? 1u : 0u;
-    const uint32_t gate      = diag_en ? (((uint32_t)flags >> BIFROST_FLAG_DIAG_GATE_SHIFT) & 3u) : 3u;
-
     BifrostStage4Telemetry *t = TELEM;
-    if (gate != t->active_gate) {
-        t->active_gate    = gate;
-        t->psc_spins      = 0u;
-        t->p3d_spins      = 0u;
-        t->ppf_spins      = 0u;
-        t->timeout_hits   = 0u;
-        t->cmd_trunc_hits = 0u;
-    }
-
     uint32_t             color_va      = t->color_va;
     uint32_t             depth_va      = t->depth_va;
     uint32_t             cmd_va        = t->cmd_va;
     uint32_t             cmd_max_words = t->cmd_max_words;
     uint32_t             vbo_va        = t->vbo_va;
-    uint32_t             vbo_max       = t->vbo_max_verts;
     if (color_va == 0u || depth_va == 0u || cmd_va == 0u || cmd_max_words < 256u || vbo_va == 0u) {
         return;
     }
-    BifrostGxState      *gx       = (BifrostGxState *)GX_STATE_VA;
-    BifrostTriVertex    *vbo      = (BifrostTriVertex *)vbo_va;
     BifrostDrawBatch    *batches  = (BifrostDrawBatch *)BATCH_BUF_VA;
     uint8_t             *tex_slot = (uint8_t *)BATCH_TEX_SLOT_VA;
-    BifrostTexMemory    *tex_mem  = (BifrostTexMemory *)TEX_MEM_VA;
-    BifrostDlCache      *dl_cache = (BifrostDlCache *)DL_CACHE_VA;
     BifrostPicaTexCache *tc       = (BifrostPicaTexCache *)PICA_TEX_CACHE_VA;
     uint32_t            *cmd      = (uint32_t *)cmd_va;
-    const uint32_t      *words    = (const uint32_t *)BFR1_PAYLOAD_SCRATCH_VA;
-
-    size_t nbatches = 0u;
-    size_t nverts   = 0u;
-
-    /* 1. Execute DS GXFIFO stream (+ cached CALL_DL) directly into vbo_va (G1..G3) */
-    if (gate >= 1u) {
-        mark_stage_postcode(1u);
-        bifrost_gx_reset_frame(gx);
-        nverts = bifrost_gx_execute_batched_cached(
-            gx, words, payload_len >> 2u, dl_cache,
-            vbo, vbo_max, batches, MAX_BATCHES, &nbatches
-        );
-        t->tri_count     = (uint32_t)(nverts / 3u);
-        t->batch_count   = (uint32_t)nbatches;
-        t->dl_active_cnt = dl_cache->active_count;
-
-        if (nverts > 0u) {
-            ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(
-                vbo_va, (uint32_t)(nverts * sizeof(BifrostTriVertex))
-            );
-        }
-
-        /* 2. Pre-clear texture upload pass (bounded single reset+retry so earlier
-         *    batches never reference cleared slot metadata) */
-        mark_stage_postcode(2u);
-        if (gate == 1u || gate == 3u) {
-            tc->frame_tick++;
-            for (int pass = 0; pass < 2; pass++) {
-                int allow_reset = (pass == 0);
-                int need_retry = 0;
-                for (size_t b = 0u; b < nbatches; b++) {
-                    uint32_t attr = batches[b].polygon_attr;
-                    uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
-                    uint32_t fmt = (batches[b].teximage_param >> 26u) & 7u;
-                    if (fmt != BIFROST_TEX_FMT_NONE && alpha5 != 0u && batches[b].vert_count >= 3u) {
-                        uint8_t slot = lookup_or_upload_pica_tex(
-                            tc, tex_mem, depth_va, batches[b].teximage_param,
-                            batches[b].pltt_base, allow_reset
-                        );
-                        if (slot == PICA_TEX_SLOT_NEED_RESET) {
-                            memset(tc->slots, 0, sizeof(tc->slots));
-                            tc->pool_used = 0u;
-                            tc->pool2_used = 0u;
-                            tc->active_count = 0u;
-                            tc->next_evict = 0u;
-                            t->tex_pool_resets = t->tex_pool_resets + 1u;
-                            need_retry = 1;
-                            break;
-                        }
-                        tex_slot[b] = (slot < PICA_TEX_CACHE_SLOTS) ? slot : PICA_TEX_SLOT_NONE;
-                    } else {
-                        tex_slot[b] = PICA_TEX_SLOT_NONE;
-                    }
-                }
-                if (!need_retry) {
-                    break;
-                }
-            }
-        } else {
-            for (size_t b = 0u; b < nbatches; b++) {
-                tex_slot[b] = PICA_TEX_SLOT_NONE;
-            }
-        }
-        t->tex_cache_cnt = tc->active_count;
-    } else {
-        t->tri_count   = 0u;
-        t->batch_count = 0u;
-    }
 
     /* 3. Hardware clear Color (RGBA8: distinct tint in G0/G1; navy/black in G2/G3) + Depth=0 */
     mark_stage_postcode(3u);
@@ -928,18 +809,6 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
 
     /* G0 and G1 skip PICA200 3D command-list submission entirely */
     if (gate < 2u) {
-        mark_stage_postcode(6u);
-        uint32_t dt_flags = ((format & 7u) << 12u); /* IN=RGBA8 */
-        ((twlbg_gx_disptrans_fn_t)TWLBG_GX_DISPTRANS_THUMB)(
-            color_va, PICA_FB_W, PICA_FB_H,
-            left_fb, PICA_FB_W, PICA_FB_H,
-            dt_flags
-        );
-        uint32_t ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF);
-        if (ppf_spins > t->ppf_spins) {
-            t->ppf_spins = ppf_spins;
-        }
-        mark_stage_postcode(7u);
         return;
     }
 
@@ -1223,12 +1092,18 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
     if (p3d_spins > t->p3d_spins) {
         t->p3d_spins = p3d_spins;
     }
+}
 
-    /* 5. Hardware DisplayTransfer from tiled RGBA8 renderbuffer -> linear Top LCD back buffer */
+/* Stage 6: Fast DisplayTransfer from tiled RGBA8 color_va -> linear Top LCD back buffer. */
+static void blit_color_rb_to_screen(uint32_t left_fb, uint32_t format) {
+    BifrostStage4Telemetry *t = TELEM;
+    if (t->color_va == 0u) {
+        return;
+    }
     mark_stage_postcode(6u);
     uint32_t dt_flags = ((format & 7u) << 12u); /* IN=RGBA8 */
     ((twlbg_gx_disptrans_fn_t)TWLBG_GX_DISPTRANS_THUMB)(
-        color_va, PICA_FB_W, PICA_FB_H,
+        t->color_va, PICA_FB_W, PICA_FB_H,
         left_fb, PICA_FB_W, PICA_FB_H,
         dt_flags
     );
@@ -1236,11 +1111,10 @@ static void render_stage4c_pica200(uint32_t left_fb, uint32_t format,
     if (ppf_spins > t->ppf_spins) {
         t->ppf_spins = ppf_spins;
     }
-    mark_stage_postcode(7u);
 }
 
 static void process_incoming_packet(uint8_t pkt_type, const uint8_t *payload, size_t len,
-                                    uint32_t *out_gx_pending) {
+                                    uint32_t *out_gx_pending, int accept_gxfifo) {
     if (pkt_type == BIFROST_PKT_TEX_DELTA) {
         bifrost_tex_apply_delta((BifrostTexMemory *)TEX_MEM_VA, payload, len);
         return;
@@ -1250,9 +1124,11 @@ static void process_incoming_packet(uint8_t pkt_type, const uint8_t *payload, si
         return;
     }
     if (pkt_type == BIFROST_PKT_GXFIFO && len >= 4u && len <= BFR1_PAYLOAD_MAX_BYTES) {
-        memcpy((void *)BFR1_PAYLOAD_SCRATCH_VA, payload, len);
-        TELEM->last_payload_len = (uint32_t)len;
-        *out_gx_pending = 1u;
+        if (accept_gxfifo) {
+            memcpy((void *)BFR1_PAYLOAD_SCRATCH_VA, payload, len);
+            TELEM->last_payload_len = (uint32_t)len;
+            *out_gx_pending = 1u;
+        }
         return;
     }
     if (pkt_type == BIFROST_PKT_BUNDLE) {
@@ -1261,7 +1137,7 @@ static void process_incoming_packet(uint8_t pkt_type, const uint8_t *payload, si
         const uint8_t *sub_data = NULL;
         while (bifrost_bundle_next(payload, len, &cursor, &sub, &sub_data)) {
             if (sub.pkt_type != BIFROST_PKT_BUNDLE) {
-                process_incoming_packet(sub.pkt_type, sub_data, sub.len, out_gx_pending);
+                process_incoming_packet(sub.pkt_type, sub_data, sub.len, out_gx_pending, accept_gxfifo);
             }
         }
     }
@@ -1304,6 +1180,192 @@ static uint32_t alloc_vram(uint32_t wrapper_va, uint32_t size) {
     );
 }
 
+/* Installed at TwlBg_n3ds post-frame callback slot 0x00127324 (invoked by
+ * 0x00103EEC @ 0x00111E86 right after nngxSwapBuffers + svcClearEvent, at the
+ * start of the 12.20 ms DS active-scanline idle period).
+ *
+ * Fast LGYFB1 BFR1 ingest stays in bifrost_swap_hook (before svcClearEvent);
+ * this callback runs ONLY the heavy 3-stage cooperative time-sliced renderer
+ * (GXFIFO, texture upload, PICA200 draw) inside a 5.0 ms soft budget. */
+static void bifrost_post_frame_cb(void) {
+    BifrostStage4Telemetry *t = TELEM;
+    BifrostPipeState *ps = PIPE_STATE;
+    uint32_t self_va = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
+    if (ps->orig_post_cb != 0u && ps->orig_post_cb != self_va) {
+        ((twlbg_post_cb_fn_t)ps->orig_post_cb)();
+    }
+
+    ps->cb_calls = ps->cb_calls + 1u;
+
+    uint32_t bad = 0u;
+    if (!t->initialized)         bad |= (1u << 0u);
+    if (t->color_va == 0u)       bad |= (1u << 1u);
+    if (t->depth_va == 0u)       bad |= (1u << 2u);
+    if (t->cmd_va == 0u)         bad |= (1u << 3u);
+    if (t->cmd_max_words < 256u) bad |= (1u << 4u);
+    if (t->vbo_va == 0u)         bad |= (1u << 5u);
+    if (bad != 0u) {
+        t->probe_last_ticks = 0xE1000000u | bad;
+        return;
+    }
+
+    if (t->bfr1_hold == 0u || t->last_payload_len < 4u) {
+        ps->stage              = PIPE_STAGE_IDLE;
+        ps->has_rendered_frame = 0u;
+        t->probe_last_ticks = 0xE2000000u |
+                              ((ps->cb_calls & 0xFu) << 20u) |
+                              ((t->bfr1_hold & 0xFu) << 16u) |
+                              (t->last_payload_len & 0xFFFFu);
+        if (t->probe_worker_runs == 0u) {
+            t->probe_slice_yields = ps->cb_calls;
+        }
+        return;
+    }
+    if (t->probe_worker_runs == 0u && ps->stage == PIPE_STAGE_IDLE) {
+        t->probe_slice_yields = 0u;
+    }
+
+    uint32_t t_cb_start = get_sys_tick32();
+
+    /* 3-stage cooperative time-sliced render pipeline */
+    {
+        BifrostGxState      *gx       = (BifrostGxState *)GX_STATE_VA;
+        BifrostTriVertex    *vbo      = (BifrostTriVertex *)t->vbo_va;
+        BifrostDrawBatch    *batches  = (BifrostDrawBatch *)BATCH_BUF_VA;
+        uint8_t             *tex_slot = (uint8_t *)BATCH_TEX_SLOT_VA;
+        BifrostTexMemory    *tex_mem  = (BifrostTexMemory *)TEX_MEM_VA;
+        BifrostDlCache      *dl_cache = (BifrostDlCache *)DL_CACHE_VA;
+        BifrostPicaTexCache *tc       = (BifrostPicaTexCache *)PICA_TEX_CACHE_VA;
+
+        if (ps->stage == PIPE_STAGE_IDLE) {
+            uint16_t want_flags = (uint16_t)t->last_flags;
+            if (ps->gx_pending || !ps->has_rendered_frame || (uint32_t)want_flags != ps->render_flags) {
+                ps->gx_pending         = 0u;
+                ps->render_flags       = (uint32_t)want_flags;
+                ps->render_payload_len = t->last_payload_len;
+                uint32_t diag_en = (want_flags & BIFROST_FLAG_DIAG_GATE_EN) ? 1u : 0u;
+                uint32_t gate    = diag_en ? (((uint32_t)want_flags >> BIFROST_FLAG_DIAG_GATE_SHIFT) & 3u) : 3u;
+                if (gate != t->active_gate) {
+                    t->active_gate    = gate;
+                    t->psc_spins      = 0u;
+                    t->p3d_spins      = 0u;
+                    t->ppf_spins      = 0u;
+                    t->timeout_hits   = 0u;
+                    t->cmd_trunc_hits = 0u;
+                }
+                ps->render_gate = gate;
+                if (gate == 0u) {
+                    ps->nverts     = 0u;
+                    ps->nbatches   = 0u;
+                    t->tri_count   = 0u;
+                    t->batch_count = 0u;
+                    ps->stage      = PIPE_STAGE_DRAW;
+                } else {
+                    bifrost_gx_reset_frame(gx);
+                    memset(&ps->gx_cursor, 0, sizeof(ps->gx_cursor));
+                    ps->stage = PIPE_STAGE_GXFIFO;
+                }
+            }
+        }
+
+        if (ps->stage == PIPE_STAGE_GXFIFO) {
+            mark_stage_postcode(1u);
+            BifrostYieldCtx yc = { t_cb_start, SLICE_SOFT_BUDGET_TICKS };
+            bool done = bifrost_gx_execute_batched_cached_sliced(
+                gx, (const uint32_t *)BFR1_PAYLOAD_SCRATCH_VA, ps->render_payload_len >> 2u,
+                dl_cache, vbo, t->vbo_max_verts, batches, MAX_BATCHES,
+                &ps->gx_cursor, pipe_should_yield, &yc
+            );
+            if (!done) {
+                t->probe_slice_yields = t->probe_slice_yields + 1u;
+                goto done_telemetry;
+            }
+            ps->nverts       = ps->gx_cursor.out_count;
+            ps->nbatches     = ps->gx_cursor.batch_count;
+            t->tri_count     = (uint32_t)(ps->nverts / 3u);
+            t->batch_count   = (uint32_t)ps->nbatches;
+            t->dl_active_cnt = dl_cache->active_count;
+            if (ps->nverts > 0u) {
+                ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(
+                    t->vbo_va, (uint32_t)(ps->nverts * sizeof(BifrostTriVertex))
+                );
+            }
+            ps->tex_idx  = 0u;
+            ps->tex_pass = 0u;
+            tc->frame_tick++;
+            ps->stage    = PIPE_STAGE_TEX;
+        }
+
+        if (ps->stage == PIPE_STAGE_TEX) {
+            if (ps->render_gate == 2u) {
+                for (size_t b = 0u; b < ps->nbatches; b++) {
+                    tex_slot[b] = PICA_TEX_SLOT_NONE;
+                }
+                ps->stage = PIPE_STAGE_DRAW;
+            } else {
+                mark_stage_postcode(2u);
+                while (ps->tex_idx < ps->nbatches) {
+                    if ((get_sys_tick32() - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS) {
+                        t->probe_slice_yields = t->probe_slice_yields + 1u;
+                        goto done_telemetry;
+                    }
+                    size_t b = ps->tex_idx;
+                    uint32_t attr = batches[b].polygon_attr;
+                    uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
+                    uint32_t fmt = (batches[b].teximage_param >> 26u) & 7u;
+                    if (fmt != BIFROST_TEX_FMT_NONE && alpha5 != 0u && batches[b].vert_count >= 3u) {
+                        int allow_reset = (ps->tex_pass == 0u);
+                        uint8_t slot = lookup_or_upload_pica_tex(
+                            tc, tex_mem, t->depth_va, batches[b].teximage_param,
+                            batches[b].pltt_base, allow_reset
+                        );
+                        if (slot == PICA_TEX_SLOT_NEED_RESET) {
+                            memset(tc->slots, 0, sizeof(tc->slots));
+                            tc->pool_used    = 0u;
+                            tc->pool2_used   = 0u;
+                            tc->active_count = 0u;
+                            tc->next_evict   = 0u;
+                            t->tex_pool_resets = t->tex_pool_resets + 1u;
+                            ps->tex_pass = 1u;
+                            ps->tex_idx  = 0u;
+                            continue;
+                        }
+                        tex_slot[b] = (slot < PICA_TEX_CACHE_SLOTS) ? slot : PICA_TEX_SLOT_NONE;
+                    } else {
+                        tex_slot[b] = PICA_TEX_SLOT_NONE;
+                    }
+                    ps->tex_idx = b + 1u;
+                }
+                t->tex_cache_cnt = tc->active_count;
+                ps->stage = PIPE_STAGE_DRAW;
+            }
+        }
+
+        if (ps->stage == PIPE_STAGE_DRAW) {
+            if ((get_sys_tick32() - t_cb_start) >= SLICE_DRAW_GUARD_TICKS) {
+                t->probe_slice_yields = t->probe_slice_yields + 1u;
+                goto done_telemetry;
+            }
+            pica_draw_to_color_rb(
+                (uint16_t)ps->render_flags, ps->render_gate, ps->nverts, ps->nbatches
+            );
+            ps->has_rendered_frame = 1u;
+            ps->stage = PIPE_STAGE_IDLE;
+            t->probe_worker_runs = t->probe_worker_runs + 1u;
+            mark_stage_postcode(7u);
+        }
+    }
+
+done_telemetry:
+    {
+        uint32_t cb_ticks = get_sys_tick32() - t_cb_start;
+        t->probe_last_ticks = cb_ticks;
+        if (cb_ticks > t->probe_peak_ticks) {
+            t->probe_peak_ticks = cb_ticks;
+        }
+    }
+}
+
 __attribute__((section(".text.entry")))
 void bifrost_swap_hook(
     uint32_t screen,
@@ -1318,6 +1380,7 @@ void bifrost_swap_hook(
         left_fb >= 0x1F000000u && left_fb < 0x1F600000u &&
         stride >= 480u && stride <= 1024u) {
         BifrostStage4Telemetry *t = TELEM;
+        BifrostPipeState *ps = PIPE_STATE;
         if (!t->initialized) {
             bifrost_gx_init((BifrostGxState *)GX_STATE_VA);
             bifrost_tex_mem_init((BifrostTexMemory *)TEX_MEM_VA);
@@ -1410,40 +1473,49 @@ void bifrost_swap_hook(
             t->prev_left_fb  = 0u;
             t->timeout_hits  = 0u;
 
-            /* One-time decoupled probe init: measure 1M-iter loop (zero extra threads). */
+            /* One-time clock probe: measure 1M-iter loop */
             uint32_t lt0 = get_sys_tick32();
             volatile uint32_t spin_cnt = 1000000u;
             while (spin_cnt > 0u) {
                 spin_cnt = spin_cnt - 1u;
             }
-            t->probe_loop_ticks = get_sys_tick32() - lt0;
+            t->probe_loop_ticks   = get_sys_tick32() - lt0;
             t->probe_peak_ticks   = 0u;
             t->probe_slice_yields = 0u;
             t->probe_last_ticks   = 0u;
             t->probe_worker_runs  = 0u;
 
-            BifrostSliceProbeState *ws = PROBE_STATE;
-            memset(ws, 0, sizeof(BifrostSliceProbeState));
+            memset(ps, 0, sizeof(BifrostPipeState));
+            ps->last_st = (uint32_t)BIFROST_ERR_NO_SYNC;
 
             /* Install post-frame callback in TwlBg_n3ds slot 0x00127324 */
             uint32_t self_cb = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
             uint32_t prev_cb = *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR;
-            ws->orig_post_cb = (prev_cb != self_cb) ? prev_cb : 0u;
+            ps->orig_post_cb = (prev_cb != self_cb) ? prev_cb : 0u;
             *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR = self_cb;
 
             t->initialized   = 1u;
         }
 
-        uint32_t t_hook_start = get_sys_tick32();
+        /* Re-install post-frame callback if TwlBg ever overwrote slot 0x00127324
+         * (e.g. back to stock 0x00101095 bx lr installed by 0x001001D2). */
+        uint32_t self_cb = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
+        uint32_t cur_cb  = *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR;
+        if (cur_cb != self_cb) {
+            if (cur_cb != 0u) {
+                ps->orig_post_cb = cur_cb;
+            }
+            *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR = self_cb;
+        }
 
         t->swap_frames = t->swap_frames + 1u;
         t->top_fb_va   = left_fb;
         t->top_stride  = stride;
         t->top_format  = format;
 
-        /* Read TwlBg's active completed Top-Screen LGYFB1 double-buffer VA.
-         * Do NOT fall back to LGYFB1_FALLBACK_VA when lgy_va is valid, as the
-         * other double-buffer is actively being DMA-written by LGYFB1 hardware! */
+        /* Fast VBlank path: read completed LGYFB1 BFR1 packet (before svcClearEvent),
+         * then DisplayTransfer completed color_va -> left_fb + LEDs. Heavy 3D work runs
+         * in bifrost_post_frame_cb (0x00127324). */
         uint32_t lgy_va = *(volatile uint32_t *)LGYFB1_ACTIVE_VA_PTR;
         if (lgy_va < 0x1F300000u || lgy_va >= 0x1F600000u) {
             lgy_va = LGYFB1_FALLBACK_VA;
@@ -1477,21 +1549,24 @@ void bifrost_swap_hook(
             );
         }
         t->bfr1_status = (uint32_t)st;
+        ps->last_st    = (uint32_t)st;
 
-        uint32_t holding = 0u;
         if (st == BIFROST_OK &&
             (hdr.pkt_type == BIFROST_PKT_GXFIFO ||
              hdr.pkt_type == BIFROST_PKT_TEX_DELTA ||
              hdr.pkt_type == BIFROST_PKT_DL_DEF ||
              hdr.pkt_type == BIFROST_PKT_BUNDLE)) {
-            uint32_t gx_pending = 0u;
+            uint32_t gx_rx = 0u;
             int is_dup = (t->bfr1_crc_ok_cnt > 0u &&
                           hdr.frame_id == t->bfr1_frame_id &&
                           (uint32_t)hdr.pkt_type == t->last_pkt_type &&
                           (uint32_t)hdr.payload_len == (t->bfr1_flags_len & 0xFFFFu));
             if (!is_dup) {
+                uint32_t prev_flags = t->last_flags;
+                int accept_gxfifo = (ps->stage != PIPE_STAGE_GXFIFO);
                 process_incoming_packet(
-                    hdr.pkt_type, (const uint8_t *)BFR1_DECODE_TEMP_VA, hdr.payload_len, &gx_pending
+                    hdr.pkt_type, (const uint8_t *)BFR1_DECODE_TEMP_VA, hdr.payload_len,
+                    &gx_rx, accept_gxfifo
                 );
                 t->bfr1_frame_id   = hdr.frame_id;
                 t->bfr1_flags_len  = ((uint32_t)hdr.flags << 16u) | (uint32_t)hdr.payload_len;
@@ -1499,24 +1574,23 @@ void bifrost_swap_hook(
                 t->last_frame_id   = hdr.frame_id;
                 t->last_flags      = (uint32_t)hdr.flags;
                 t->last_pkt_type   = (uint32_t)hdr.pkt_type;
+                if (gx_rx || ((uint32_t)hdr.flags != prev_flags && t->last_payload_len >= 4u)) {
+                    ps->gx_pending = 1u;
+                }
             }
             t->bfr1_hold = BFR1_HOLD_FRAMES;
+            ps->holding  = 0u;
             if (hdr.flags & BIFROST_FLAG_DIAG_GATE_EN) {
                 t->diag_hold = 120u;
             } else {
                 t->diag_hold = 0u;
             }
-
-            if (gx_pending || t->last_payload_len >= 4u) {
-                render_stage4c_pica200(left_fb, format, hdr.flags, t->last_payload_len);
-            }
         } else {
             if (t->bfr1_hold > 0u && t->last_payload_len >= 4u) {
                 t->bfr1_hold = t->bfr1_hold - 1u;
-                holding = 1u;
-                render_stage4c_pica200(
-                    left_fb, format, (uint16_t)t->last_flags, t->last_payload_len
-                );
+                ps->holding  = 1u;
+            } else {
+                ps->holding  = 0u;
             }
             /* Keep diagnostic LED bar visible on CRC errors; fade out cleanly after [B] NO_SYNC */
             if (st == BIFROST_ERR_CRC_MISMATCH && t->diag_hold > 0u) {
@@ -1526,34 +1600,12 @@ void bifrost_swap_hook(
             }
         }
 
-        draw_diag_hud_leds(left_fb, stride, format, (int32_t)st, holding);
+        if (ps->has_rendered_frame && t->bfr1_hold > 0u) {
+            blit_color_rb_to_screen(left_fb, format);
+        }
+
+        draw_diag_hud_leds(left_fb, stride, format, (int32_t)st, ps->holding);
         t->prev_left_fb = left_fb;
-
-        /* Re-install post-frame callback if TwlBg ever cleared slot 0x00127324 */
-        if (*(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR == 0u) {
-            *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
-        }
-
-        BifrostSliceProbeState *ws = PROBE_STATE;
-        if (st == BIFROST_OK && (hdr.flags & BIFROST_FLAG_DIAG_GATE_EN)) {
-            uint32_t stress = ((uint32_t)hdr.flags & BIFROST_FLAG_STRESS_MASK) >> BIFROST_FLAG_STRESS_SHIFT;
-            if (stress != ws->active_stress) {
-                ws->active_stress     = stress;
-                ws->job_active        = 0u;
-                ws->job_done_ticks    = 0u;
-                t->probe_peak_ticks   = 0u;
-                t->probe_slice_yields = 0u;
-                t->probe_worker_runs  = 0u;
-            }
-        }
-
-        if (ws->active_stress == 0u) {
-            uint32_t hook_ticks = get_sys_tick32() - t_hook_start;
-            t->probe_last_ticks = hook_ticks;
-            if (hook_ticks > t->probe_peak_ticks) {
-                t->probe_peak_ticks = hook_ticks;
-            }
-        }
     }
 
     ((twlbg_swap_fn_t)TWLBG_ORIG_SWAP_FN_THUMB)(

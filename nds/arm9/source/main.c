@@ -67,8 +67,8 @@ static const char *const k_peek_labels[BIFROST_PEEK_PRESET_COUNT] = {
     "TopFmt  ", "Bfr1St  ", "Bfr1Frm ", "CrcOk   ",
     "TriCnt  ", "PscSpin ", "P3dSpin ", "PpfSpin ",
     "FreeA Va", "FreeA Sz", "FreeB Va", "FreeB Sz",
-    "StageMrk", "Core1Rc ", "WrkRc   ", "WrkCore ",
-    "WrkRuns ", "ClkTick "
+    "StageMrk", "CbPeak  ", "Yields  ", "CbLast  ",
+    "RndFrm  ", "ClkTick "
 };
 
 #define TELEM_POLL_COUNT 7u

@@ -222,11 +222,17 @@ static void twlbg_main_loop_iteration(void *ctx) { /* 0x00111DC0 */
     /* Calls 0x00103E84 (20 ms LGYFB wait); updates idle/fps counters; handles
      * pending PDC/LGYFB mode changes; dispatches twlbg_render_and_present_frame,
      * twlbg_service_lgyfb_banks, and finally 0x00103EEC (at 0x00111E86) right
-     * after nngxSwapBuffers + svcClearEvent (0x00103DF2):
+     * after nngxSwapBuffers + svcClearEvent (0x00103DF2) + LCD VSync wait (0x00106480):
      *   void (*cb)(void) = *(void (**)(void))0x00127324; // setter: 0x00101638
      *   if (cb) cb();
-     * [PROVEN] 0x00127324 has zero internal references in stock TwlBg_n3ds
-     * (only struct base 0x00127318 is zeroed at boot and setter 0x00101638).
+     * [PROVEN] At boot (0x001001D2), TwlBg calls setter 0x00101638 with non-zero
+     * stock no-op stub 0x00101095 (`bx lr`)! Therefore bifrost_swap_hook MUST
+     * re-install our callback whenever `*(u32*)0x00127324 != self_cb` (checking
+     * `== 0` fails if 0x00127324 is reset to 0x00101095, verified via CbLast=0xE2000000).
+     * [PROVEN] LGYFB1 BFR1 packet ingest (`svc 0x52` + Morton header peek/decode)
+     * MUST run inside bifrost_swap_hook (0x00106090, BEFORE svcClearEvent 0x00103DF2
+     * and LCD VSync wait 0x00106480); reading LGYFB1 inside 0x00127324 returned
+     * BIFROST_ERR_NO_SYNC (-3) on 100% of frames.
      * [PROVEN on physical New 3DS, project-bifrost.nds G3]:
      *   - Inside bifrost_swap_hook (0x00106090, 4.51 ms DS VBlank): 2.5 ms max
      *     scroll-free (3.0 ms scrolls; baseline G3 = 1.42 ms).

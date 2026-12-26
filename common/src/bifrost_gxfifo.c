@@ -831,6 +831,139 @@ size_t bifrost_gx_execute_batched_cached(
     return out_count;
 }
 
+bool bifrost_gx_execute_batched_cached_sliced(
+    BifrostGxState *st,
+    const uint32_t *words,
+    size_t word_count,
+    BifrostDlCache *dl_cache,
+    BifrostTriVertex *out_tris,
+    size_t max_tris_verts,
+    BifrostDrawBatch *out_batches,
+    size_t max_batches,
+    BifrostGxSliceCursor *cursor,
+    BifrostShouldYieldFn should_yield,
+    void *yield_user
+) {
+    if (!cursor) {
+        return true;
+    }
+    if (!st || (!words && word_count > 0u)) {
+        cursor->started = 1u;
+        cursor->done    = 1u;
+        return true;
+    }
+    if (!cursor->started) {
+        cursor->top_idx             = 0u;
+        cursor->top_rem             = 0u;
+        cursor->out_count           = 0u;
+        cursor->batch_count         = 0u;
+        cursor->proj_gen            = 0u;
+        cursor->last_batch_proj_gen = 0u;
+        cursor->started             = 1u;
+        cursor->done                = 0u;
+        cursor->pad                 = 0u;
+    }
+    if (cursor->done) {
+        return true;
+    }
+
+    BatchSink sink;
+    sink.batches             = out_batches;
+    sink.max_batches         = max_batches;
+    sink.count               = cursor->batch_count;
+    sink.proj_gen            = cursor->proj_gen;
+    sink.last_batch_proj_gen = cursor->last_batch_proj_gen;
+
+    size_t   out_count   = cursor->out_count;
+    size_t   idx         = cursor->top_idx;
+    uint32_t rem         = cursor->top_rem;
+    uint32_t inline_cmds = 0u;
+
+    while (rem != 0u || idx < word_count) {
+        if (rem == 0u) {
+            if (should_yield != NULL && inline_cmds >= 64u) {
+                inline_cmds = 0u;
+                if (should_yield(yield_user)) {
+                    cursor->top_idx             = idx;
+                    cursor->top_rem             = 0u;
+                    cursor->out_count           = out_count;
+                    cursor->batch_count         = sink.count;
+                    cursor->proj_gen            = sink.proj_gen;
+                    cursor->last_batch_proj_gen = sink.last_batch_proj_gen;
+                    return false;
+                }
+            }
+            rem = words[idx++];
+        }
+        while (rem != 0u) {
+            uint8_t cmd = (uint8_t)(rem & 0xFFu);
+            rem >>= 8u;
+            if (cmd == GX_CMD_NOP) {
+                continue;
+            }
+            size_t nparams = (size_t)k_gx_cmd_param_lut[cmd];
+            if (idx + nparams > word_count) {
+                idx = word_count;
+                rem = 0u;
+                break; /* Truncated stream guard */
+            }
+            if (cmd == GX_CMD_BIFROST_CALL_DL) {
+                if (dl_cache != NULL) {
+                    uint32_t dl_id = words[idx] & 0xFFFFu;
+                    if (dl_id < BIFROST_DL_MAX_SLOTS) {
+                        BifrostDlSlot *ds = &dl_cache->slots[dl_id];
+                        if (ds->ready && ds->total_bytes >= 4u &&
+                            ds->offset + ds->total_bytes <= BIFROST_DL_POOL_BYTES) {
+                            ds->last_used = ++dl_cache->access_tick;
+                            const uint32_t *dl_words = (const uint32_t *)(dl_cache->pool + ds->offset);
+                            execute_stream_internal(
+                                st, dl_words, (size_t)(ds->total_bytes >> 2u),
+                                dl_cache, out_tris, max_tris_verts,
+                                &out_count, &sink, 1
+                            );
+                        }
+                    }
+                }
+                idx += nparams;
+                if (should_yield != NULL && (rem != 0u || idx < word_count) && should_yield(yield_user)) {
+                    cursor->top_idx             = idx;
+                    cursor->top_rem             = rem;
+                    cursor->out_count           = out_count;
+                    cursor->batch_count         = sink.count;
+                    cursor->proj_gen            = sink.proj_gen;
+                    cursor->last_batch_proj_gen = sink.last_batch_proj_gen;
+                    return false;
+                }
+            } else {
+                execute_single_cmd(st, cmd, &words[idx], out_tris, max_tris_verts, &out_count, &sink);
+                idx += nparams;
+                inline_cmds++;
+                if (should_yield != NULL && inline_cmds >= 64u) {
+                    inline_cmds = 0u;
+                    if ((rem != 0u || idx < word_count) && should_yield(yield_user)) {
+                        cursor->top_idx             = idx;
+                        cursor->top_rem             = rem;
+                        cursor->out_count           = out_count;
+                        cursor->batch_count         = sink.count;
+                        cursor->proj_gen            = sink.proj_gen;
+                        cursor->last_batch_proj_gen = sink.last_batch_proj_gen;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    cursor->top_idx             = idx;
+    cursor->top_rem             = 0u;
+    cursor->out_count           = out_count;
+    cursor->batch_count         = sink.count;
+    cursor->proj_gen            = sink.proj_gen;
+    cursor->last_batch_proj_gen = sink.last_batch_proj_gen;
+    cursor->done                = 1u;
+    return true;
+}
+
 size_t bifrost_gx_execute_batched(
     BifrostGxState *st,
     const uint32_t *words,

@@ -72,17 +72,19 @@
 /* Hardware-verified ceilings on physical New 3DS (268,111,856 Hz Core 0, 1 DS frame = 4,481,520 ticks = 16.715 ms):
  *   - bifrost_swap_hook (0x00106090 VBlank): 2.50 ms max scroll-free (SwPeak measured 0.57 ms)
  *   - DS-anchored post-frame deadlines (measured from TwlBg's DS LGYFB wakeup tick 0x0012A4B8):
- *       * Soft slice cutoff : 14.00 ms (leaves 2.71 ms before next DS VBlank starts)
- *       * Heavy op cutoff   : 11.00 ms (required before starting P3D draw or DL_DEF record)
+ *       * Soft slice cutoff : 14.50 ms (leaves 2.21 ms before next DS VBlank; also used for DL_DEF)
+ *       * Light draw cutoff : 13.50 ms (leaves 3.21 ms before next DS VBlank for <= 1024 verts)
+ *       * Heavy draw cutoff : 12.80 ms (leaves 3.91 ms before next DS VBlank for > 1024 verts)
  *       * Plus instant 0-us yield whenever lgyfb_event is already signaled! */
-#define SWAP_BUDGET_WARN_TICKS         670280u     /* 2.50 ms @ 268,111,856 Hz */
-#define CB_BUDGET_WARN_TICKS           1608671u    /* 6.00 ms @ 268,111,856 Hz */
-#define DS_FRAME_SOFT_DEADLINE_TICKS   3753566u    /* 14.00 ms from DS LGYFB wakeup */
-#define DS_FRAME_HEAVY_DEADLINE_TICKS  2949230u    /* 11.00 ms from DS LGYFB wakeup */
-#define SLICE_SOFT_BUDGET_TICKS        1072447u    /* 4.00 ms per callback */
-#define SLICE_DL_GUARD_TICKS           857958u     /* 3.20 ms per callback */
-#define SLICE_DRAW_HEAVY_GUARD_TICKS   482601u     /* 1.80 ms per callback (nverts > 1024) */
-#define SLICE_DRAW_LIGHT_GUARD_TICKS   750713u     /* 2.80 ms per callback (nverts <= 1024) */
+#define SWAP_BUDGET_WARN_TICKS              670280u     /* 2.50 ms @ 268,111,856 Hz */
+#define CB_BUDGET_WARN_TICKS                1608671u    /* 6.00 ms @ 268,111,856 Hz */
+#define DS_FRAME_SOFT_DEADLINE_TICKS        3887622u    /* 14.50 ms from DS LGYFB wakeup */
+#define DS_FRAME_DRAW_LIGHT_DEADLINE_TICKS  3619510u    /* 13.50 ms from DS LGYFB wakeup */
+#define DS_FRAME_DRAW_HEAVY_DEADLINE_TICKS  3431832u    /* 12.80 ms from DS LGYFB wakeup */
+#define SLICE_SOFT_BUDGET_TICKS             1072447u    /* 4.00 ms per callback */
+#define SLICE_DL_GUARD_TICKS                857958u     /* 3.20 ms per callback */
+#define SLICE_DRAW_HEAVY_GUARD_TICKS        482601u     /* 1.80 ms per callback (nverts > 1024) */
+#define SLICE_DRAW_LIGHT_GUARD_TICKS        750713u     /* 2.80 ms per callback (nverts <= 1024) */
 
 enum {
     PIPE_STAGE_IDLE   = 0u,
@@ -703,21 +705,24 @@ static void draw_led_box(uint32_t fb_va, uint32_t stride, uint32_t format,
 
 static uint32_t stage_postcode_color(uint32_t stage) {
     switch (stage) {
-        case 1u: return 0x2979FFu; /* Blue:   CPU GXFIFO */
-        case 2u: return 0xAA00FFu; /* Purple: CPU Tex Decode/Swizzle */
-        case 3u: return 0x00E5FFu; /* Cyan:   GX_MemoryFill Clear */
-        case 4u: return 0xFFD600u; /* Yellow: Build PICA CmdList */
-        case 5u: return 0xFF9100u; /* Orange: GX_ProcessCommandList (P3D) */
-        case 6u: return 0xFFFFFFu; /* White:  GX_DisplayTransfer (PPF) */
-        case 7u: return 0x00E676u; /* Green:  Frame Complete */
-        default: return 0x424242u;
+        case 1u:  return 0x2979FFu; /* Blue:   CPU GXFIFO */
+        case 2u:  return 0xAA00FFu; /* Purple: CPU Tex Decode/Swizzle */
+        case 3u:  return 0x00E5FFu; /* Cyan:   GX_MemoryFill / DRAW 11ms-deadline yield */
+        case 4u:  return 0xFFD600u; /* Yellow: CmdList / DRAW 1.8ms-guard yield */
+        case 5u:  return 0xFF9100u; /* Orange: GX_ProcessCommandList (P3D) */
+        case 6u:  return 0xFFFFFFu; /* White:  GX_DisplayTransfer / IDLE waiting for GXFIFO */
+        case 7u:  return 0x00E676u; /* Green:  Frame Complete */
+        case 8u:  return 0xFF1744u; /* Red:    Top-of-cb >= 14.0ms DS-VBlank deadline skip */
+        case 9u:  return 0x00E676u; /* Green:  Top-of-cb lgyfb_ready_now() skip */
+        case 10u: return 0x000000u; /* Black:  step_ingest_staged_packet yielded (DL/TEX) */
+        default:  return 0x424242u;
     }
 }
 
 static void mark_stage_postcode(uint32_t stage) {
     BifrostStage4Telemetry *t = TELEM;
     t->stage_marker = stage;
-    if (t->diag_hold > 0u && t->prev_left_fb != 0u && stage < 7u) {
+    if (t->diag_hold > 0u && t->prev_left_fb != 0u && stage != 7u) {
         draw_led_box(t->prev_left_fb, t->top_stride, t->top_format, 3u, stage_postcode_color(stage), 1);
     }
 }
@@ -804,7 +809,8 @@ static void draw_diag_hud_leds(uint32_t fb_va, uint32_t stride, uint32_t format,
     draw_led_box(fb_va, stride, format, 3u, stage_postcode_color(t->stage_marker), 0);
     draw_led_box(fb_va, stride, format, 4u, c_dl, 0);
     draw_led_box(fb_va, stride, format, 5u, c_tex, 0);
-    ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(fb_va + 4u * stride, 58u * stride);
+    draw_led_box(fb_va, stride, format, 6u, (t->swap_frames & 1u) ? 0xFFFFFFu : 0x000000u, 0);
+    ((twlbg_flush_dcache_fn_t)TWLBG_FLUSH_DCACHE_THUMB)(fb_va + 4u * stride, 68u * stride);
 }
 
 static inline uint32_t pica_wrap_mode(bool repeat, bool flip) {
@@ -1366,7 +1372,7 @@ static bool step_ingest_staged_packet(
         } else if (ps->ingest_sub_type == BIFROST_PKT_DL_DEF) {
             while (ps->ingest_sub_cursor < ps->ingest_sub_len) {
                 uint32_t now = get_sys_tick32();
-                if ((now - t_ds_anchor) >= DS_FRAME_HEAVY_DEADLINE_TICKS ||
+                if ((now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
                     (records_this_call > 0u && (now - t_cb_start) >= SLICE_DL_GUARD_TICKS) ||
                     lgyfb_ready_now()) {
                     return false;
@@ -1488,10 +1494,13 @@ static void bifrost_post_frame_cb(void) {
                             (t->bfr1_hold > 0u && t->last_payload_len >= 4u &&
                              (ps->stage != PIPE_STAGE_IDLE || ps->gx_pending ||
                               !ps->has_rendered_frame || t->last_flags != ps->render_flags));
-    if ((t_cb_start - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS || lgyfb_ready_now()) {
+    bool ds_over = ((t_cb_start - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS);
+    bool lgy_rdy = lgyfb_ready_now();
+    if (ds_over || lgy_rdy) {
         if (has_pending_work) {
             t->late_vsync_skips = t->late_vsync_skips + 1u;
             ps->late_skip_hold  = 120u;
+            mark_stage_postcode(ds_over ? 8u : 9u);
         }
         return;
     }
@@ -1550,6 +1559,7 @@ static void bifrost_post_frame_cb(void) {
     if (ps->ingest_active) {
         did_work = 1;
         if (!step_ingest_staged_packet(ps, t, tex_mem, dl_cache, t_cb_start, t_ds_anchor)) {
+            mark_stage_postcode(10u);
             t->probe_slice_yields = t->probe_slice_yields + 1u;
             goto done_telemetry;
         }
@@ -1613,9 +1623,11 @@ static void bifrost_post_frame_cb(void) {
 
         if (ps->stage == PIPE_STAGE_GXFIFO) {
             uint32_t now = get_sys_tick32();
-            if ((now - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS ||
+            bool gx_cb_over = ((now - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS);
+            if (gx_cb_over ||
                 (now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
                 lgyfb_ready_now()) {
+                mark_stage_postcode(gx_cb_over ? 4u : 8u);
                 t->probe_slice_yields = t->probe_slice_yields + 1u;
                 goto done_telemetry;
             }
@@ -1793,13 +1805,19 @@ static void bifrost_post_frame_cb(void) {
             uint32_t draw_guard = (ps->nverts > 1024u)
                 ? SLICE_DRAW_HEAVY_GUARD_TICKS
                 : SLICE_DRAW_LIGHT_GUARD_TICKS;
+            uint32_t draw_ds_deadline = (ps->nverts > 1024u)
+                ? DS_FRAME_DRAW_HEAVY_DEADLINE_TICKS
+                : DS_FRAME_DRAW_LIGHT_DEADLINE_TICKS;
             uint32_t now = get_sys_tick32();
-            if ((now - t_cb_start) >= draw_guard ||
-                (now - t_ds_anchor) >= DS_FRAME_HEAVY_DEADLINE_TICKS ||
-                lgyfb_ready_now()) {
-                if ((now - t_ds_anchor) >= DS_FRAME_HEAVY_DEADLINE_TICKS || lgyfb_ready_now()) {
+            bool draw_ds_late = ((now - t_ds_anchor) >= draw_ds_deadline) ||
+                                lgyfb_ready_now();
+            if (draw_ds_late || (now - t_cb_start) >= draw_guard) {
+                if (draw_ds_late) {
                     t->late_vsync_skips = t->late_vsync_skips + 1u;
                     ps->late_skip_hold  = 120u;
+                    mark_stage_postcode(3u);
+                } else {
+                    mark_stage_postcode(4u);
                 }
                 t->probe_slice_yields = t->probe_slice_yields + 1u;
                 goto done_telemetry;

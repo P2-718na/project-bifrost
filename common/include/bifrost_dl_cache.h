@@ -65,6 +65,21 @@ void bifrost_dl_cache_clear(BifrostDlCache *c);
 int bifrost_dl_cache_apply_packet(BifrostDlCache *c, const void *payload, size_t len);
 
 /*
+ * Cooperative single-record step of bifrost_dl_cache_apply_packet().
+ * Processes at most one (BifrostDlDefHeader + chunk) record at *cursor, never
+ * evicting `pinned_dl_id` (pass BIFROST_DL_MAX_SLOTS if none is pinned).
+ * Returns 1 when a record was processed (*cursor advanced), 0 when *cursor >= len,
+ * or -1 on malformed input.
+ */
+int bifrost_dl_cache_apply_step(
+    BifrostDlCache *c,
+    const void *payload,
+    size_t len,
+    size_t *cursor,
+    uint16_t pinned_dl_id
+);
+
+/*
  * Looks up a completed display list by slot ID.
  * Returns aligned pointer to 32-bit GXFIFO words (and writes word count) if
  * ready, or NULL otherwise.

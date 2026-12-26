@@ -53,7 +53,7 @@ $(BUILD_DIR)/bifrost_texture.o: ../common/src/bifrost_texture.c ../common/includ
 	$(CC) $(CFLAGS_ARM_VFP) -c -o $@ $<
 
 $(BUILD_DIR)/bifrost_dl_cache.o: ../common/src/bifrost_dl_cache.c ../common/include/bifrost_dl_cache.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS_THUMB_OS) -c -o $@ $<
+	$(CC) $(CFLAGS_ARM_VFP) -c -o $@ $<
 
 $(ELF): $(OBJS) linker.ld
 	$(CC) -mcpu=mpcore -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -nostdlib -Wl,-T,linker.ld -Wl,--gc-sections -o $@ $(OBJS) -lgcc

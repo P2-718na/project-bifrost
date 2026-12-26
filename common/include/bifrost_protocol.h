@@ -171,6 +171,15 @@ BifrostStatus bifrost_peek_morton_rgba8_header(
     BifrostPacketHeader *out_hdr
 );
 
+/* Fast unrolled payload-only unpack from 8x8 Morton RGBA8 capture buffer after
+ * bifrost_peek_morton_rgba8_header() succeeds (defers CRC-16 out of VBlank). */
+BifrostStatus bifrost_unpack_morton_rgba8_payload(
+    const uint32_t *vram_morton_rgba8,
+    const BifrostPacketHeader *hdr,
+    void *out_payload,
+    size_t max_payload_len
+);
+
 /* Decodes a 256x192 8x8 Morton Z-order RGBA8 capture buffer (3DS LGYFB1 @ 0x1F3A8180) */
 BifrostStatus bifrost_decode_morton_rgba8_frame(
     const uint32_t *vram_morton_rgba8,

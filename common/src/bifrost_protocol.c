@@ -291,18 +291,58 @@ BifrostStatus bifrost_decode_vram_frame(
     return BIFROST_OK;
 }
 
+static inline uint32_t rgba8_to_rgb555_u32(uint32_t px) {
+    return ((px >> 27u) & 0x1Fu) |
+           (((px >> 19u) & 0x1Fu) << 5u) |
+           (((px >> 11u) & 0x1Fu) << 10u);
+}
+
 static inline uint16_t read_morton_rgba8_rgb555(const uint32_t *vram_morton_rgba8, size_t idx) {
     static const uint8_t morton_x[8] = { 0u, 1u, 4u, 5u, 16u, 17u, 20u, 21u };
     const size_t x = idx & 0xFFu;
     const size_t y = idx >> 8u;
     const size_t tile_idx = ((y >> 3u) << 5u) | (x >> 3u);
     const size_t morton = (size_t)morton_x[x & 7u] | ((size_t)morton_x[y & 7u] << 1u);
-    const uint32_t px = vram_morton_rgba8[(tile_idx << 6u) | morton];
+    return (uint16_t)rgba8_to_rgb555_u32(vram_morton_rgba8[(tile_idx << 6u) | morton]);
+}
 
-    const uint16_t r5 = (uint16_t)((px >> 27u) & 0x1Fu);
-    const uint16_t g5 = (uint16_t)((px >> 19u) & 0x1Fu);
-    const uint16_t b5 = (uint16_t)((px >> 11u) & 0x1Fu);
-    return (uint16_t)(r5 | (g5 << 5u) | (b5 << 10u));
+/* Unpacks 8 tile-aligned horizontal pixels ((px_idx & 7) == 0) in one 8x8 Morton
+ * tile row directly into 15 bytes (exact inverse of pack_15bytes_to_8px). */
+static inline void unpack_morton_tile_row_8px_to_15bytes(
+    const uint32_t *vram_morton_rgba8,
+    size_t px_idx,
+    uint8_t *d
+) {
+    static const uint8_t morton_y2[8] = { 0u, 2u, 8u, 10u, 32u, 34u, 40u, 42u };
+    const size_t x = px_idx & 0xFFu;
+    const size_t y = px_idx >> 8u;
+    const size_t tile_idx = ((y >> 3u) << 5u) | (x >> 3u);
+    const uint32_t *tp = vram_morton_rgba8 + (tile_idx << 6u) + (size_t)morton_y2[y & 7u];
+
+    const uint32_t p0 = rgba8_to_rgb555_u32(tp[0]);
+    const uint32_t p1 = rgba8_to_rgb555_u32(tp[1]);
+    const uint32_t p2 = rgba8_to_rgb555_u32(tp[4]);
+    const uint32_t p3 = rgba8_to_rgb555_u32(tp[5]);
+    const uint32_t p4 = rgba8_to_rgb555_u32(tp[16]);
+    const uint32_t p5 = rgba8_to_rgb555_u32(tp[17]);
+    const uint32_t p6 = rgba8_to_rgb555_u32(tp[20]);
+    const uint32_t p7 = rgba8_to_rgb555_u32(tp[21]);
+
+    d[0]  = (uint8_t)(p0);
+    d[1]  = (uint8_t)((p0 >> 8u)  | (p1 << 7u));
+    d[2]  = (uint8_t)(p1 >> 1u);
+    d[3]  = (uint8_t)((p1 >> 9u)  | (p2 << 6u));
+    d[4]  = (uint8_t)(p2 >> 2u);
+    d[5]  = (uint8_t)((p2 >> 10u) | (p3 << 5u));
+    d[6]  = (uint8_t)(p3 >> 3u);
+    d[7]  = (uint8_t)((p3 >> 11u) | (p4 << 4u));
+    d[8]  = (uint8_t)(p4 >> 4u);
+    d[9]  = (uint8_t)((p4 >> 12u) | (p5 << 3u));
+    d[10] = (uint8_t)(p5 >> 5u);
+    d[11] = (uint8_t)((p5 >> 13u) | (p6 << 2u));
+    d[12] = (uint8_t)(p6 >> 6u);
+    d[13] = (uint8_t)((p6 >> 14u) | (p7 << 1u));
+    d[14] = (uint8_t)(p7 >> 7u);
 }
 
 BifrostStatus bifrost_peek_morton_rgba8_header(
@@ -321,19 +361,8 @@ BifrostStatus bifrost_peek_morton_rgba8_header(
 
     BifrostPacketHeader hdr;
     uint8_t *hdr_bytes = (uint8_t *)&hdr;
-    uint32_t bitbuf = 0;
-    unsigned int bitcnt = 0;
-    size_t px_idx = BIFROST_SYNC_PIXELS;
-
-    for (size_t i = 0; i < sizeof(hdr); i++) {
-        while (bitcnt < 8u) {
-            bitbuf |= ((uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++)) << bitcnt;
-            bitcnt += 15u;
-        }
-        hdr_bytes[i] = (uint8_t)(bitbuf & 0xFFu);
-        bitbuf >>= 8u;
-        bitcnt -= 8u;
-    }
+    unpack_morton_tile_row_8px_to_15bytes(vram_morton_rgba8, BIFROST_SYNC_PIXELS, hdr_bytes);
+    hdr_bytes[15] = (uint8_t)(read_morton_rgba8_rgb555(vram_morton_rgba8, BIFROST_SYNC_PIXELS + 8u) & 0xFFu);
 
     if (hdr.magic != BIFROST_PACKET_MAGIC) {
         return BIFROST_ERR_BAD_MAGIC;
@@ -349,73 +378,98 @@ BifrostStatus bifrost_peek_morton_rgba8_header(
     return BIFROST_OK;
 }
 
-BifrostStatus bifrost_decode_morton_rgba8_frame(
+BifrostStatus bifrost_unpack_morton_rgba8_payload(
     const uint32_t *vram_morton_rgba8,
-    BifrostPacketHeader *out_hdr,
+    const BifrostPacketHeader *hdr,
     void *out_payload,
     size_t max_payload_len
 ) {
-    if (vram_morton_rgba8 == NULL || out_hdr == NULL) {
+    if (vram_morton_rgba8 == NULL || hdr == NULL) {
         return BIFROST_ERR_NULL_ARG;
     }
-
-    /* 1. Fast-path check on pixel 0 first, then full 8-pixel RGB555 sync bar */
-    for (size_t i = 0; i < BIFROST_SYNC_PIXELS; i++) {
-        if (read_morton_rgba8_rgb555(vram_morton_rgba8, i) != s_sync_pattern[i]) {
-            return BIFROST_ERR_NO_SYNC;
-        }
-    }
-
-    /* 2. Unpack 16-byte header */
-    BifrostPacketHeader hdr;
-    uint8_t *hdr_bytes = (uint8_t *)&hdr;
-    uint32_t bitbuf = 0;
-    unsigned int bitcnt = 0;
-    size_t px_idx = BIFROST_SYNC_PIXELS;
-
-    for (size_t i = 0; i < sizeof(hdr); i++) {
-        while (bitcnt < 8u) {
-            bitbuf |= ((uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++)) << bitcnt;
-            bitcnt += 15u;
-        }
-        hdr_bytes[i] = (uint8_t)(bitbuf & 0xFFu);
-        bitbuf >>= 8u;
-        bitcnt -= 8u;
-    }
-
-    if (hdr.magic != BIFROST_PACKET_MAGIC) {
-        return BIFROST_ERR_BAD_MAGIC;
-    }
-    if (hdr.version != BIFROST_PROTOCOL_VERSION) {
-        return BIFROST_ERR_BAD_VERSION;
-    }
-    if ((size_t)hdr.payload_len > max_payload_len ||
-        (sizeof(hdr) + (size_t)hdr.payload_len) > BIFROST_MAX_FRAME_BYTES) {
+    const size_t pay_len = (size_t)hdr->payload_len;
+    if (pay_len > max_payload_len ||
+        (sizeof(*hdr) + pay_len) > BIFROST_MAX_FRAME_BYTES) {
         return BIFROST_ERR_TOO_LARGE;
     }
-
-    *out_hdr = hdr;
-
-    if (hdr.payload_len == 0u) {
+    if (pay_len == 0u) {
         return BIFROST_OK;
     }
     if (out_payload == NULL) {
         return BIFROST_ERR_NULL_ARG;
     }
 
-    /* 3. Continue unpacking payload seamlessly from remaining bitbuf */
     uint8_t *dst = (uint8_t *)out_payload;
-    for (size_t i = 0; i < (size_t)hdr.payload_len; i++) {
-        while (bitcnt < 8u) {
-            bitbuf |= ((uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++)) << bitcnt;
-            bitcnt += 15u;
+    size_t px_idx = BIFROST_SYNC_PIXELS + 8u; /* px 16: starts at hdr[15] */
+    size_t out_idx = 0u;
+
+    if (pay_len >= 14u) {
+        uint8_t bridge[15];
+        unpack_morton_tile_row_8px_to_15bytes(vram_morton_rgba8, px_idx, bridge);
+        memcpy(dst, &bridge[1], 14u);
+        px_idx += 8u; /* px 24 (Tile 3, 8-pixel aligned) */
+        out_idx = 14u;
+
+        while (out_idx + 15u <= pay_len) {
+            unpack_morton_tile_row_8px_to_15bytes(vram_morton_rgba8, px_idx, dst + out_idx);
+            px_idx += 8u;
+            out_idx += 15u;
         }
-        dst[i] = (uint8_t)(bitbuf & 0xFFu);
-        bitbuf >>= 8u;
-        bitcnt -= 8u;
+
+        uint32_t bitbuf = 0u;
+        unsigned int bitcnt = 0u;
+        for (; out_idx < pay_len; out_idx++) {
+            while (bitcnt < 8u) {
+                bitbuf |= ((uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++)) << bitcnt;
+                bitcnt += 15u;
+            }
+            dst[out_idx] = (uint8_t)(bitbuf & 0xFFu);
+            bitbuf >>= 8u;
+            bitcnt -= 8u;
+        }
+    } else {
+        /* Small payload (< 14 B): skip low 8 bits (hdr[15]) of px 16 and unpack remaining bytes */
+        uint32_t bitbuf = (uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++) >> 8u;
+        unsigned int bitcnt = 7u;
+        for (; out_idx < pay_len; out_idx++) {
+            while (bitcnt < 8u) {
+                bitbuf |= ((uint32_t)read_morton_rgba8_rgb555(vram_morton_rgba8, px_idx++)) << bitcnt;
+                bitcnt += 15u;
+            }
+            dst[out_idx] = (uint8_t)(bitbuf & 0xFFu);
+            bitbuf >>= 8u;
+            bitcnt -= 8u;
+        }
     }
 
-    /* 4. Verify payload CRC-16 */
+    return BIFROST_OK;
+}
+
+BifrostStatus bifrost_decode_morton_rgba8_frame(
+    const uint32_t *vram_morton_rgba8,
+    BifrostPacketHeader *out_hdr,
+    void *out_payload,
+    size_t max_payload_len
+) {
+    BifrostPacketHeader hdr;
+    BifrostStatus st = bifrost_peek_morton_rgba8_header(vram_morton_rgba8, &hdr);
+    if (st != BIFROST_OK) {
+        return st;
+    }
+    if ((size_t)hdr.payload_len > max_payload_len) {
+        return BIFROST_ERR_TOO_LARGE;
+    }
+
+    *out_hdr = hdr;
+    if (hdr.payload_len == 0u) {
+        return BIFROST_OK;
+    }
+
+    st = bifrost_unpack_morton_rgba8_payload(vram_morton_rgba8, &hdr, out_payload, max_payload_len);
+    if (st != BIFROST_OK) {
+        return st;
+    }
+
     uint16_t actual_crc = bifrost_crc16_ccitt(out_payload, hdr.payload_len);
     if (actual_crc != hdr.payload_crc16) {
         return BIFROST_ERR_CRC_MISMATCH;

@@ -214,6 +214,86 @@ static void mark_dirty_range(uint32_t *dirty_bits, uint32_t max_blocks, uint32_t
     }
 }
 
+int bifrost_tex_apply_delta_step(
+    BifrostTexMemory *mem,
+    const void *delta_payload,
+    size_t delta_len,
+    size_t *cursor
+) {
+    if (!mem || !cursor || (!delta_payload && delta_len > 0u)) {
+        return -1;
+    }
+    size_t pos = *cursor;
+    if (pos >= delta_len) {
+        return 0;
+    }
+    if ((delta_len - pos) < sizeof(BifrostTexDeltaChunk)) {
+        return -1;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)delta_payload;
+    BifrostTexDeltaChunk ch;
+    memcpy(&ch, bytes + pos, sizeof(ch));
+    pos += sizeof(ch);
+
+    uint8_t *dst_bank = NULL;
+    size_t bank_size = 0u;
+    if (ch.bank == BIFROST_TEX_BANK_VRAM) {
+        dst_bank = mem->tex_vram;
+        bank_size = BIFROST_TEX_VRAM_SIZE;
+    } else if (ch.bank == BIFROST_TEX_BANK_PLTT) {
+        dst_bank = mem->pltt_vram;
+        bank_size = BIFROST_PLTT_VRAM_SIZE;
+    } else {
+        return -1;
+    }
+
+    if ((size_t)ch.dst_offset > bank_size || (size_t)ch.byte_len > (bank_size - (size_t)ch.dst_offset)) {
+        return -1;
+    }
+
+    const bool is_clear = (ch.flags & BIFROST_TEX_DELTA_FLAG_CLEAR) != 0u;
+    bool changed = false;
+
+    if (is_clear) {
+        if (ch.byte_len > 0u) {
+            for (size_t i = 0u; i < (size_t)ch.byte_len; i++) {
+                if (dst_bank[ch.dst_offset + i] != 0u) {
+                    changed = true;
+                    break;
+                }
+            }
+            if (changed) {
+                memset(dst_bank + ch.dst_offset, 0, ch.byte_len);
+            }
+        }
+    } else {
+        if ((size_t)ch.byte_len > (delta_len - pos)) {
+            return -1;
+        }
+        if (ch.byte_len > 0u) {
+            if (memcmp(dst_bank + ch.dst_offset, bytes + pos, ch.byte_len) != 0) {
+                memcpy(dst_bank + ch.dst_offset, bytes + pos, ch.byte_len);
+                changed = true;
+            }
+            pos += (size_t)ch.byte_len;
+        }
+    }
+
+    if (changed) {
+        if (ch.bank == BIFROST_TEX_BANK_VRAM) {
+            mem->tex_gen++;
+            mark_dirty_range(mem->tex_dirty_blocks, BIFROST_TEX_VRAM_BLOCKS, ch.dst_offset, ch.byte_len);
+        } else {
+            mem->pltt_gen++;
+            mark_dirty_range(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, ch.dst_offset, ch.byte_len);
+        }
+    }
+
+    *cursor = pos;
+    return 1;
+}
+
 int bifrost_tex_apply_delta(
     BifrostTexMemory *mem,
     const void *delta_payload,
@@ -223,76 +303,15 @@ int bifrost_tex_apply_delta(
         return -1;
     }
 
-    const uint8_t *bytes = (const uint8_t *)delta_payload;
     size_t pos = 0u;
     int chunks_applied = 0;
-
     while (pos < delta_len) {
-        if ((delta_len - pos) < sizeof(BifrostTexDeltaChunk)) {
+        int rc = bifrost_tex_apply_delta_step(mem, delta_payload, delta_len, &pos);
+        if (rc < 0) {
             return -1;
         }
-
-        BifrostTexDeltaChunk ch;
-        memcpy(&ch, bytes + pos, sizeof(ch));
-        pos += sizeof(ch);
-
-        uint8_t *dst_bank = NULL;
-        size_t bank_size = 0u;
-        if (ch.bank == BIFROST_TEX_BANK_VRAM) {
-            dst_bank = mem->tex_vram;
-            bank_size = BIFROST_TEX_VRAM_SIZE;
-        } else if (ch.bank == BIFROST_TEX_BANK_PLTT) {
-            dst_bank = mem->pltt_vram;
-            bank_size = BIFROST_PLTT_VRAM_SIZE;
-        } else {
-            return -1;
-        }
-
-        if ((size_t)ch.dst_offset > bank_size || (size_t)ch.byte_len > (bank_size - (size_t)ch.dst_offset)) {
-            return -1;
-        }
-
-        const bool is_clear = (ch.flags & BIFROST_TEX_DELTA_FLAG_CLEAR) != 0u;
-        bool changed = false;
-
-        if (is_clear) {
-            if (ch.byte_len > 0u) {
-                for (size_t i = 0u; i < (size_t)ch.byte_len; i++) {
-                    if (dst_bank[ch.dst_offset + i] != 0u) {
-                        changed = true;
-                        break;
-                    }
-                }
-                if (changed) {
-                    memset(dst_bank + ch.dst_offset, 0, ch.byte_len);
-                }
-            }
-        } else {
-            if ((size_t)ch.byte_len > (delta_len - pos)) {
-                return -1;
-            }
-            if (ch.byte_len > 0u) {
-                if (memcmp(dst_bank + ch.dst_offset, bytes + pos, ch.byte_len) != 0) {
-                    memcpy(dst_bank + ch.dst_offset, bytes + pos, ch.byte_len);
-                    changed = true;
-                }
-                pos += (size_t)ch.byte_len;
-            }
-        }
-
-        if (changed) {
-            if (ch.bank == BIFROST_TEX_BANK_VRAM) {
-                mem->tex_gen++;
-                mark_dirty_range(mem->tex_dirty_blocks, BIFROST_TEX_VRAM_BLOCKS, ch.dst_offset, ch.byte_len);
-            } else {
-                mem->pltt_gen++;
-                mark_dirty_range(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, ch.dst_offset, ch.byte_len);
-            }
-        }
-
-        chunks_applied++;
+        chunks_applied += rc;
     }
-
     return chunks_applied;
 }
 
@@ -345,10 +364,12 @@ static void decode_4x4_palette_entry(
     }
 }
 
-bool bifrost_tex_decode_rgba8(
+bool bifrost_tex_decode_rgba8_rows(
     const BifrostTexMemory *mem,
     uint32_t teximage_param,
     uint32_t pltt_base,
+    uint32_t y_start,
+    uint32_t row_count,
     uint8_t *out_rgba8,
     size_t max_bytes
 ) {
@@ -361,9 +382,16 @@ bool bifrost_tex_decode_rgba8(
     if (info.format == BIFROST_TEX_FMT_NONE) {
         return false;
     }
+    if (y_start > info.height || row_count > (info.height - y_start)) {
+        return false;
+    }
+    if (row_count == 0u) {
+        return true;
+    }
 
-    const size_t total_pixels = (size_t)info.width * (size_t)info.height;
-    const size_t needed_bytes = total_pixels * 4u;
+    const size_t start_px = (size_t)y_start * (size_t)info.width;
+    const size_t row_pixels = (size_t)row_count * (size_t)info.width;
+    const size_t needed_bytes = row_pixels * 4u;
     if (needed_bytes > max_bytes) {
         return false;
     }
@@ -376,8 +404,8 @@ bool bifrost_tex_decode_rgba8(
 
     switch (info.format) {
         case BIFROST_TEX_FMT_A3I5: {
-            for (size_t i = 0u; i < total_pixels; i++) {
-                uint8_t texel = vram[(vram_off + i) & (BIFROST_TEX_VRAM_SIZE - 1u)];
+            for (size_t i = 0u; i < row_pixels; i++) {
+                uint8_t texel = vram[(vram_off + start_px + i) & (BIFROST_TEX_VRAM_SIZE - 1u)];
                 size_t idx = (size_t)(texel & 0x1Fu);
                 uint8_t a = expand_a3_to_a8((uint32_t)(texel >> 5u));
                 uint16_t c = read_le16_wrapped(pltt, BIFROST_PLTT_VRAM_SIZE, pal_base_4 + idx * 2u);
@@ -389,9 +417,10 @@ bool bifrost_tex_decode_rgba8(
         }
 
         case BIFROST_TEX_FMT_4COLOR: {
-            for (size_t i = 0u; i < total_pixels; i++) {
-                uint8_t packed = vram[(vram_off + (i >> 2u)) & (BIFROST_TEX_VRAM_SIZE - 1u)];
-                size_t idx = (size_t)((packed >> ((i & 3u) * 2u)) & 3u);
+            for (size_t i = 0u; i < row_pixels; i++) {
+                size_t g = start_px + i;
+                uint8_t packed = vram[(vram_off + (g >> 2u)) & (BIFROST_TEX_VRAM_SIZE - 1u)];
+                size_t idx = (size_t)((packed >> ((g & 3u) * 2u)) & 3u);
                 if (info.color0_transparent && idx == 0u) {
                     write_rgba8(out_rgba8 + i * 4u, 0u, 0u, 0u, 0u);
                 } else {
@@ -405,9 +434,10 @@ bool bifrost_tex_decode_rgba8(
         }
 
         case BIFROST_TEX_FMT_16COLOR: {
-            for (size_t i = 0u; i < total_pixels; i++) {
-                uint8_t packed = vram[(vram_off + (i >> 1u)) & (BIFROST_TEX_VRAM_SIZE - 1u)];
-                size_t idx = (size_t)((i & 1u) ? (packed >> 4u) : (packed & 0xFu));
+            for (size_t i = 0u; i < row_pixels; i++) {
+                size_t g = start_px + i;
+                uint8_t packed = vram[(vram_off + (g >> 1u)) & (BIFROST_TEX_VRAM_SIZE - 1u)];
+                size_t idx = (size_t)((g & 1u) ? (packed >> 4u) : (packed & 0xFu));
                 if (info.color0_transparent && idx == 0u) {
                     write_rgba8(out_rgba8 + i * 4u, 0u, 0u, 0u, 0u);
                 } else {
@@ -421,8 +451,8 @@ bool bifrost_tex_decode_rgba8(
         }
 
         case BIFROST_TEX_FMT_256COLOR: {
-            for (size_t i = 0u; i < total_pixels; i++) {
-                size_t idx = (size_t)vram[(vram_off + i) & (BIFROST_TEX_VRAM_SIZE - 1u)];
+            for (size_t i = 0u; i < row_pixels; i++) {
+                size_t idx = (size_t)vram[(vram_off + start_px + i) & (BIFROST_TEX_VRAM_SIZE - 1u)];
                 if (info.color0_transparent && idx == 0u) {
                     write_rgba8(out_rgba8 + i * 4u, 0u, 0u, 0u, 0u);
                 } else {
@@ -436,11 +466,15 @@ bool bifrost_tex_decode_rgba8(
         }
 
         case BIFROST_TEX_FMT_4X4: {
+            if (((y_start & 3u) != 0u) || ((row_count & 3u) != 0u)) {
+                return false;
+            }
             const size_t blocks_x = (size_t)info.width >> 2u;
-            const size_t blocks_y = (size_t)info.height >> 2u;
-            size_t block_idx = 0u;
+            const size_t by_start = (size_t)y_start >> 2u;
+            const size_t by_end   = by_start + ((size_t)row_count >> 2u);
+            size_t block_idx = by_start * blocks_x;
 
-            for (size_t by = 0u; by < blocks_y; by++) {
+            for (size_t by = by_start; by < by_end; by++) {
                 for (size_t bx = 0u; bx < blocks_x; bx++, block_idx++) {
                     size_t tex_addr = (vram_off + block_idx * 4u) & (BIFROST_TEX_VRAM_SIZE - 1u);
                     size_t pal_idx_addr = 0x20000u + ((tex_addr & 0x1FFFFu) >> 1u) +
@@ -451,13 +485,13 @@ bool bifrost_tex_decode_rgba8(
 
                     for (size_t ty = 0u; ty < 4u; ty++) {
                         uint8_t row_bits = vram[(tex_addr + ty) & (BIFROST_TEX_VRAM_SIZE - 1u)];
-                        size_t py = by * 4u + ty;
+                        size_t local_py = (by - by_start) * 4u + ty;
                         for (size_t tx = 0u; tx < 4u; tx++) {
                             uint32_t idx = (uint32_t)((row_bits >> (tx * 2u)) & 3u);
                             size_t px = bx * 4u + tx;
                             decode_4x4_palette_entry(
                                 pltt, pal_addr, mode, idx,
-                                out_rgba8 + (py * (size_t)info.width + px) * 4u
+                                out_rgba8 + (local_py * (size_t)info.width + px) * 4u
                             );
                         }
                     }
@@ -467,8 +501,8 @@ bool bifrost_tex_decode_rgba8(
         }
 
         case BIFROST_TEX_FMT_A5I3: {
-            for (size_t i = 0u; i < total_pixels; i++) {
-                uint8_t texel = vram[(vram_off + i) & (BIFROST_TEX_VRAM_SIZE - 1u)];
+            for (size_t i = 0u; i < row_pixels; i++) {
+                uint8_t texel = vram[(vram_off + start_px + i) & (BIFROST_TEX_VRAM_SIZE - 1u)];
                 size_t idx = (size_t)(texel & 0x7u);
                 uint8_t a = expand_a5_to_a8((uint32_t)(texel >> 3u));
                 uint16_t c = read_le16_wrapped(pltt, BIFROST_PLTT_VRAM_SIZE, pal_base_4 + idx * 2u);
@@ -480,8 +514,8 @@ bool bifrost_tex_decode_rgba8(
         }
 
         case BIFROST_TEX_FMT_DIRECT16: {
-            for (size_t i = 0u; i < total_pixels; i++) {
-                size_t addr = (vram_off + i * 2u) & (BIFROST_TEX_VRAM_SIZE - 1u);
+            for (size_t i = 0u; i < row_pixels; i++) {
+                size_t addr = (vram_off + (start_px + i) * 2u) & (BIFROST_TEX_VRAM_SIZE - 1u);
                 uint16_t c = read_le16_wrapped(vram, BIFROST_TEX_VRAM_SIZE, addr);
                 uint8_t r, g, b;
                 rgb555_to_rgb8(c, &r, &g, &b);
@@ -494,6 +528,23 @@ bool bifrost_tex_decode_rgba8(
         default:
             return false;
     }
+}
+
+bool bifrost_tex_decode_rgba8(
+    const BifrostTexMemory *mem,
+    uint32_t teximage_param,
+    uint32_t pltt_base,
+    uint8_t *out_rgba8,
+    size_t max_bytes
+) {
+    BifrostTexInfo info;
+    bifrost_tex_parse_param(teximage_param, &info);
+    if (info.format == BIFROST_TEX_FMT_NONE) {
+        return false;
+    }
+    return bifrost_tex_decode_rgba8_rows(
+        mem, teximage_param, pltt_base, 0u, info.height, out_rgba8, max_bytes
+    );
 }
 
 bool bifrost_tex_swizzle_pica16(

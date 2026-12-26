@@ -72,6 +72,12 @@
  *     0x00100620 .. 0x0010071B : Bifrost RTCom + PEEK32 inner cave (252 B,
  *                              zero inner callers; RTCom lit 0x0031F63C = 0x00100621)
  *   0x001281D0 .. 0x0012E160 : Live inner .bss (zeroed at boot 0x0030016A)
+ *     0x0012A480             : Main loop ctx (passed to 0x00103E84/0x00103E70/0x00103D10)
+ *     0x0012A4B4             : ctx+0x34 -> uint32_t *p_lgyfb_event_handle (Sticky manual-reset
+ *                              event, explicitly cleared by svc 0x19 @ 0x00103DF2; safe to poll
+ *                              non-consumingly via svcWaitSynchronization1(h, 0LL) @ 0x00110A88)
+ *     0x0012A4B8             : ctx+0x38 -> uint64_t g_lgy_wake_tick (exact svcGetSystemTick()
+ *                              stored by 0x00111DD6 -> 0x00103E70 -> 0x00112760 at DS VBlank)
  *     0x0012A5FC             : uint32_t g_lgyfb1_active_va (completed Top buffer)
  *     0x0012BDB8             : VRAM Bank A ExpHeap wrapper (EXPH @ 0x0012BDD0,
  *                              ~1,065.5 KB free at boot: 0x1F1F5A10..0x1F300000)
@@ -79,23 +85,27 @@
  *                              ~853.5 KB free at boot: 0x1F428210..0x1F4FD800)
  *     0x0012BF8C             : GX IRQ-cleared busy bitmask
  *                              (bit 0 = PSC, bit 4 = PPF, bit 5 = P3D)
- *   0x0012F000 .. 0x00136FFF : Bifrost Stage 4 renderer cave (32 KB max;
- *                              copied from unused .rodata 0x00394000 & flushed
- *                              via svc 0x7A by boot helper 0x00302728)
+ *     0x0012CB80             : PDC VSync state (+0x10 = PDC0 cnt, +0x14 = PDC1 cnt; polled by
+ *                              0x00106480 nngxWaitVSync between swap_hook and 0x00127324)
+ *   0x0012F000 .. 0x00136FFF : Bifrost Stage 4 renderer cave (32 KB max currently;
+ *                              copied from unused .rodata 0x00394000 & flushed via svc 0x7A
+ *                              by boot helper 0x00302728; .rodata 0x00394000..0x003CD374 has
+ *                              228 KB of unmapped outer DsFatalError bitmaps for 64 KB+ growth)
  *
  *   0x00200000 .. 0x002FFFFF : 1 MB CPU-cached AXI WRAM, boot-zeroed at
  *                              0x00300142 and unused by TwlBg_n3ds at runtime:
  *     0x00202000 .. 0x0020203F : RTCom + PEEK32 state
- *     0x00202040 .. 0x002020F7 : BifrostStage4Telemetry
- *     0x00202100 .. 0x00203FFF : BifrostPicaTexCache (128 slots)
+ *     0x00202040 .. 0x00202107 : BifrostStage4Telemetry (incl. SwPeak/SwLast/SpanPk/LateSkp)
+ *     0x00202120 .. 0x00203FFF : BifrostPicaTexCache (128 slots)
  *     0x00204000 .. 0x00205FFF : BifrostGxState
  *     0x00206000 .. 0x0020F3FF : BifrostDrawBatch batches[450]
  *     0x0020F400 .. 0x0020FFFF : batch_tex_slot[450]
  *     0x00210000 .. 0x0021FFFF : BFR1_DECODE_TEMP_VA (64 KB)
  *     0x00220000 .. 0x0022FFFF : BFR1_PAYLOAD_SCRATCH_VA (64 KB)
  *     0x00230000 .. 0x002C8FFF : BifrostTexMemory (512 KB tex + 96 KB pltt)
- *     0x002C9000 .. 0x002FCFFF : BifrostDlCache (192 KB pool + 256 slots)
- *     0x002FD000 .. 0x002FDFFF : Probe / slice state (BifrostSliceProbeState)
+ *     0x002C9000 .. 0x002FAFFF : BifrostDlCache (192 KB pool + 256 slots)
+ *     0x002FB000 .. 0x002FEFFF : TEX_BAND_SCRATCH_VA (16 KB, 8-row RGBA8 band scratch)
+ *     0x002FF000 .. 0x002FFFFF : BifrostPipeState (cooperative pipeline & ingest cursor)
  *
  *   0x00300000 .. 0x004AAxxx : Outer init binary (.text/.rodata/.data).
  *                              [PROVEN] UNMAPPED once TwlBg enters DS mode!
@@ -233,18 +243,25 @@ static void twlbg_main_loop_iteration(void *ctx) { /* 0x00111DC0 */
      * MUST run inside bifrost_swap_hook (0x00106090, BEFORE svcClearEvent 0x00103DF2
      * and LCD VSync wait 0x00106480); reading LGYFB1 inside 0x00127324 returned
      * BIFROST_ERR_NO_SYNC (-3) on 100% of frames.
-     * [PROVEN on physical New 3DS, project-bifrost.nds G3]:
+     * [PROVEN on physical New 3DS, project-bifrost.nds G3 & loki.nds MKDS]:
      *   - Inside bifrost_swap_hook (0x00106090, 4.51 ms DS VBlank): 2.5 ms max
-     *     scroll-free (3.0 ms scrolls; baseline G3 = 1.42 ms).
-     *   - Inside 0x00127324 post-frame cb (12.20 ms DS active scanlines):
-     *     4.0 ms & 6.0 ms both ran at 57 FPS, 95% CRC, 0 scrolls (6.0 ms ran
-     *     cleanly for ~3 min straight); 8.0 ms hit a black screen after ~30s
-     *     (recovered via HOME) => safe post-frame ceiling is ~6.0 ms. */
+     *     scroll-free (3.0 ms scrolls; unrolled unpack + deferred CRC/ingest
+     *     measures SwPeak = 0.57 ms on Scene 5).
+     *   - CRITICAL PHASE-DRIFT FINDING [PROVEN]: 0x00106480 blocks on BOTH
+     *     3DS LCD VSync counters (PDC0/PDC1 @ 0x0012CB80+16/20, ~59.8324 Hz)
+     *     between bifrost_swap_hook and 0x00127324. Because DS LGY (59.8261 Hz)
+     *     and 3DS LCD drift through a full 16.715 ms beat every ~2.6 min,
+     *     0x00106480 periodically wakes late in the DS frame or AFTER the next
+     *     DS VBlank has already fired. Anchoring 0x00127324 work to TwlBg's
+     *     DS wakeup tick *(u32*)0x0012A4B8 (14.0 ms soft / 11.0 ms heavy cutoff)
+     *     + non-consuming svcWaitSynchronization1(*(u32*)(*(u32*)0x0012A4B4), 0)
+     *     eliminated all scrolling and NO_SYNC desyncs across 8+ min of 8-kart
+     *     MKDS Desert Hills + attract-mode courses! */
     if (!twlbg_wait_lgyfb_ready(ctx)) {
         /* Proceed on timeout / bookkeeping */
     }
-    twlbg_render_and_present_frame(ctx);
     twlbg_service_lgyfb_banks(ctx);
+    twlbg_render_and_present_frame(ctx);
 }
 
 /* ============================================================================

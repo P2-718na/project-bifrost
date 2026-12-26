@@ -227,7 +227,7 @@ static int test_morton_rgba8_codec(void) {
         "Morton buffer without sync bar must return BIFROST_ERR_NO_SYNC"
     );
 
-    const uint16_t lengths[] = { 0, 1, 15, 16, 257, 2048 };
+    const uint16_t lengths[] = { 0, 1, 2, 7, 13, 14, 15, 16, 28, 29, 30, 257, 2048 };
     for (size_t t = 0; t < sizeof(lengths) / sizeof(lengths[0]); t++) {
         uint16_t len = lengths[t];
         memset(vram, 0, sizeof(vram));
@@ -266,6 +266,15 @@ static int test_morton_rgba8_codec(void) {
         ASSERT_TRUE(peek_hdr.frame_id == 5000u + (uint32_t)t, "peek frame_id mismatch");
         ASSERT_TRUE(peek_hdr.payload_len == len, "peek payload_len mismatch");
 
+        memset(rx, 0xAA, sizeof(rx));
+        st = bifrost_unpack_morton_rgba8_payload(morton_buf, &peek_hdr, rx, sizeof(rx));
+        ASSERT_TRUE(st == BIFROST_OK, "bifrost_unpack_morton_rgba8_payload must succeed");
+        if (len > 0) {
+            ASSERT_TRUE(memcmp(tx, rx, len) == 0, "Unrolled Morton payload unpack must match tx");
+            ASSERT_TRUE(bifrost_crc16_ccitt(rx, len) == peek_hdr.payload_crc16, "Deferred CRC-16 must match header");
+        }
+
+        memset(rx, 0, sizeof(rx));
         st = bifrost_decode_morton_rgba8_frame(morton_buf, &hdr, rx, sizeof(rx));
         ASSERT_TRUE(st == BIFROST_OK, "bifrost_decode_morton_rgba8_frame must succeed");
         ASSERT_TRUE(hdr.frame_id == 5000u + (uint32_t)t, "Morton frame_id mismatch");
@@ -1046,6 +1055,194 @@ static int test_gx_sliced_equivalence(void) {
     return 0;
 }
 
+static int test_sliced_safety_net(void) {
+    /* 1. Mid-CALL_DL slicing + mid-slice DL_DEF pool compaction & pinned-slot protection */
+    static BifrostDlCache cache;
+    bifrost_dl_cache_init(&cache);
+
+    static uint32_t big_dl_words[1024];
+    BifrostGxWriter dw;
+    bifrost_gxw_init(&dw, big_dl_words, 1024);
+    for (int i = 0; i < 40; i++) {
+        bifrost_gxw_color_rgb8(&dw, (uint8_t)(i * 6), 180, (uint8_t)(255 - i * 5));
+        bifrost_gxw_begin(&dw, GX_PRIM_TRIANGLES);
+        bifrost_gxw_vtx16(&dw, -0.8f, -0.6f, -2.0f - (float)i * 0.02f);
+        bifrost_gxw_vtx16(&dw,  0.8f, -0.6f, -2.0f - (float)i * 0.02f);
+        bifrost_gxw_vtx16(&dw,  0.0f,  0.7f, -2.0f - (float)i * 0.02f);
+        bifrost_gxw_end(&dw);
+    }
+    bifrost_gxw_flush_pack(&dw);
+    uint32_t target_bytes = (uint32_t)(dw.len * 4u);
+
+    static uint8_t dl_pkt[sizeof(BifrostDlDefHeader) + BIFROST_DL_MAX_BYTES];
+    static uint32_t filler_words[BIFROST_DL_MAX_BYTES / 4u];
+    memset(filler_words, 0x33, sizeof(filler_words));
+
+    /* Upload slot 0 (32 KB filler) BEFORE slot 5 (our active CALL_DL mesh), then fill
+     * slots 1..11 so uploading slot 20 during a mid-CALL_DL pause forces LRU eviction
+     * of slot 0 and memmove-compacts slot 5 down by 32 KB while cursor.depth == 1! */
+    BifrostDlDefHeader h0 = { 0u, 0u, BIFROST_DL_MAX_BYTES, 0u, (uint16_t)BIFROST_DL_MAX_BYTES, 0u };
+    memcpy(dl_pkt, &h0, sizeof(h0));
+    memcpy(dl_pkt + sizeof(h0), filler_words, BIFROST_DL_MAX_BYTES);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, dl_pkt, sizeof(dl_pkt)) == 1, "Upload slot 0 filler");
+
+    BifrostDlDefHeader h5 = { 5u, 0u, target_bytes, 0u, (uint16_t)target_bytes, 0u };
+    memcpy(dl_pkt, &h5, sizeof(h5));
+    memcpy(dl_pkt + sizeof(h5), big_dl_words, target_bytes);
+    ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, dl_pkt, sizeof(h5) + target_bytes) == 1, "Upload slot 5 mesh");
+    uint32_t orig_slot5_off = cache.slots[5].offset;
+    ASSERT_TRUE(orig_slot5_off == BIFROST_DL_MAX_BYTES, "Slot 5 starts after slot 0");
+
+    for (uint16_t s = 1u; s <= 11u; s++) {
+        if (s == 5u) continue;
+        BifrostDlDefHeader hf = { s, 0u, BIFROST_DL_MAX_BYTES, 0u, (uint16_t)BIFROST_DL_MAX_BYTES, 0u };
+        memcpy(dl_pkt, &hf, sizeof(hf));
+        memcpy(dl_pkt + sizeof(hf), filler_words, BIFROST_DL_MAX_BYTES);
+        ASSERT_TRUE(bifrost_dl_cache_apply_packet(&cache, dl_pkt, sizeof(dl_pkt)) == 1, "Upload filler slot");
+    }
+
+    uint32_t top_words[16];
+    BifrostGxWriter tw;
+    bifrost_gxw_init(&tw, top_words, 16);
+    bifrost_gxw_mtx_mode(&tw, GX_MTX_MODE_POSITION);
+    bifrost_gxw_mtx_identity(&tw);
+    uint32_t call5 = 5u;
+    bifrost_gxw_cmd(&tw, GX_CMD_BIFROST_CALL_DL, &call5, 1u);
+    bifrost_gxw_flush_pack(&tw);
+
+    BifrostGxState gx_ref, gx_slc;
+    static BifrostTriVertex v_ref[256], v_slc[256];
+    static BifrostDrawBatch b_ref[64], b_slc[64];
+    size_t nb_ref = 0u;
+
+    bifrost_gx_init(&gx_ref);
+    bifrost_gx_reset_frame(&gx_ref);
+    size_t nv_ref = bifrost_gx_execute_batched_cached(
+        &gx_ref, top_words, tw.len, &cache, v_ref, 256, b_ref, 64, &nb_ref
+    );
+    ASSERT_TRUE(nv_ref == 120u, "Slot 5 must emit 40 triangles (120 verts)");
+
+    bifrost_gx_init(&gx_slc);
+    bifrost_gx_reset_frame(&gx_slc);
+    BifrostGxSliceCursor cur;
+    memset(&cur, 0, sizeof(cur));
+    uint32_t ycalls = 0u;
+    bool done = bifrost_gx_execute_batched_cached_sliced(
+        &gx_slc, top_words, tw.len, &cache, v_slc, 256, b_slc, 64, &cur, always_yield_cb, &ycalls
+    );
+    ASSERT_TRUE(!done && cur.depth == 1u && cur.stack[1].dl_id == 5u,
+                "Slicer must yield mid-CALL_DL at depth == 1 inside large mesh");
+
+    /* Trigger DL_DEF eviction + memmove compaction via bifrost_dl_cache_apply_step while paused! */
+    static uint8_t multi_dl_pkt[2 * (sizeof(BifrostDlDefHeader) + BIFROST_DL_MAX_BYTES)];
+    BifrostDlDefHeader h_overwrite5 = { 5u, 0u, 32u, 0u, 32u, 0u }; /* Must be ignored because 5 is pinned! */
+    BifrostDlDefHeader h20 = { 20u, 0u, BIFROST_DL_MAX_BYTES, 0u, (uint16_t)BIFROST_DL_MAX_BYTES, 0u };
+    size_t mlen = 0u;
+    memcpy(multi_dl_pkt + mlen, &h_overwrite5, sizeof(h_overwrite5)); mlen += sizeof(h_overwrite5);
+    memcpy(multi_dl_pkt + mlen, filler_words, 32u);                   mlen += 32u;
+    memcpy(multi_dl_pkt + mlen, &h20, sizeof(h20));                   mlen += sizeof(h20);
+    memcpy(multi_dl_pkt + mlen, filler_words, BIFROST_DL_MAX_BYTES);  mlen += BIFROST_DL_MAX_BYTES;
+
+    size_t dl_cur = 0u;
+    int steps = 0;
+    while (dl_cur < mlen) {
+        int rc = bifrost_dl_cache_apply_step(&cache, multi_dl_pkt, mlen, &dl_cur, 5u);
+        ASSERT_TRUE(rc > 0, "bifrost_dl_cache_apply_step must succeed");
+        steps++;
+    }
+    ASSERT_TRUE(steps == 2, "Must step through both DL_DEF records one by one");
+    ASSERT_TRUE(cache.slots[5].ready && cache.slots[5].total_bytes == target_bytes,
+                "Pinned slot 5 must remain intact and ready");
+    ASSERT_TRUE(cache.slots[5].offset < orig_slot5_off,
+                "Compaction must have memmove-shifted slot 5 to a lower pool offset");
+
+    uint32_t inner_slices = 1u;
+    while (!done && inner_slices < 50u) {
+        done = bifrost_gx_execute_batched_cached_sliced(
+            &gx_slc, top_words, tw.len, &cache, v_slc, 256, b_slc, 64, &cur, always_yield_cb, &ycalls
+        );
+        inner_slices++;
+    }
+    ASSERT_TRUE(done && inner_slices >= 4u, "Mid-CALL_DL sliced execution must finish across multiple slices");
+    ASSERT_TRUE(cur.out_count == nv_ref && cur.batch_count == nb_ref, "Mid-CALL_DL count parity after compaction");
+    ASSERT_TRUE(memcmp(v_ref, v_slc, nv_ref * sizeof(BifrostTriVertex)) == 0,
+                "Mid-CALL_DL vertices must match bit-for-bit even after pool memmove compaction");
+    ASSERT_TRUE(memcmp(b_ref, b_slc, nb_ref * sizeof(BifrostDrawBatch)) == 0,
+                "Mid-CALL_DL batches must match bit-for-bit even after pool memmove compaction");
+
+    /* 2. Stepped TEX_DELTA + 8-row-band decode & swizzle parity across all 7 DS texture formats */
+    static BifrostTexMemory tm_full, tm_step;
+    bifrost_tex_mem_init(&tm_full);
+    bifrost_tex_mem_init(&tm_step);
+    for (size_t i = 0u; i < 0x30000u; i++) {
+        uint8_t v = (uint8_t)((i * 97u + 31u) & 0xFFu);
+        tm_full.tex_vram[i] = v;
+    }
+    for (size_t i = 0u; i < 4096u; i++) {
+        uint8_t v = (uint8_t)((i * 53u + 0x81u) & 0xFFu);
+        tm_full.pltt_vram[i] = v;
+    }
+    /* Test bifrost_tex_apply_delta_step chunk-by-chunk parity */
+    static uint8_t tex_delta[16384];
+    size_t td_len = 0u;
+    td_len = bifrost_tex_delta_append(tex_delta, sizeof(tex_delta), td_len, BIFROST_TEX_BANK_PLTT, 0u, tm_full.pltt_vram, 4096u, 0u);
+    td_len = bifrost_tex_delta_append(tex_delta, sizeof(tex_delta), td_len, BIFROST_TEX_BANK_VRAM, 0u, tm_full.tex_vram, 4096u, 0u);
+    td_len = bifrost_tex_delta_append(tex_delta, sizeof(tex_delta), td_len, BIFROST_TEX_BANK_VRAM, 0x20000u, tm_full.tex_vram + 0x20000u, 4096u, 0u);
+    ASSERT_TRUE(td_len > 12000u, "Build 3-chunk TEX_DELTA");
+
+    size_t td_cur = 0u;
+    int td_chunks = 0;
+    while (td_cur < td_len) {
+        int rc = bifrost_tex_apply_delta_step(&tm_step, tex_delta, td_len, &td_cur);
+        ASSERT_TRUE(rc == 1, "bifrost_tex_apply_delta_step must apply 1 chunk per call");
+        td_chunks++;
+    }
+    ASSERT_TRUE(td_chunks == 3, "Must step through all 3 TEX_DELTA chunks");
+    ASSERT_TRUE(memcmp(tm_step.pltt_vram, tm_full.pltt_vram, 4096u) == 0 &&
+                memcmp(tm_step.tex_vram, tm_full.tex_vram, 4096u) == 0 &&
+                memcmp(tm_step.tex_vram + 0x20000u, tm_full.tex_vram + 0x20000u, 4096u) == 0,
+                "Stepped TEX_DELTA VRAM contents must match exact source blocks");
+
+    static const uint32_t k_fmts[7] = {
+        BIFROST_TEX_FMT_A3I5,
+        BIFROST_TEX_FMT_4COLOR,
+        BIFROST_TEX_FMT_16COLOR,
+        BIFROST_TEX_FMT_256COLOR,
+        BIFROST_TEX_FMT_4X4,
+        BIFROST_TEX_FMT_A5I3,
+        BIFROST_TEX_FMT_DIRECT16
+    };
+    uint8_t full_rgba[32 * 32 * 4];
+    uint8_t band_rgba[32 * 8 * 4];
+    uint16_t full_swiz[32 * 32];
+    uint16_t band_swiz[32 * 32];
+
+    for (size_t fi = 0u; fi < 7u; fi++) {
+        uint32_t fmt = k_fmts[fi];
+        bool use_rgba4 = (fmt == BIFROST_TEX_FMT_A3I5 || fmt == BIFROST_TEX_FMT_A5I3);
+        uint32_t param = bifrost_tex_make_param(0u, 32u, 32u, fmt, BIFROST_TEX_FLAG_COLOR0_TRANSP);
+        ASSERT_TRUE(bifrost_tex_decode_rgba8(&tm_step, param, 0u, full_rgba, sizeof(full_rgba)),
+                    "Full 32x32 decode must succeed");
+        ASSERT_TRUE(bifrost_tex_swizzle_pica16(full_rgba, 32u, 32u, use_rgba4, full_swiz),
+                    "Full 32x32 swizzle must succeed");
+
+        memset(band_swiz, 0, sizeof(band_swiz));
+        for (uint32_t y0 = 0u; y0 < 32u; y0 += 8u) {
+            ASSERT_TRUE(bifrost_tex_decode_rgba8_rows(&tm_step, param, 0u, y0, 8u, band_rgba, sizeof(band_rgba)),
+                        "8-row band decode must succeed");
+            uint32_t ty = (32u - 8u - y0) >> 3u;
+            uint16_t *dst_band = band_swiz + ty * (32u * 8u);
+            ASSERT_TRUE(bifrost_tex_swizzle_pica16(band_rgba, 32u, 8u, use_rgba4, dst_band),
+                        "8-row band swizzle must succeed");
+        }
+        ASSERT_TRUE(memcmp(full_swiz, band_swiz, sizeof(full_swiz)) == 0,
+                    "8-row band decode+swizzle must match full-texture decode+swizzle bit-for-bit across all 7 formats");
+    }
+
+    printf("  [PASS] Cooperative safety net (mid-CALL_DL compaction safety, stepped deltas, 7-format 8-row band swizzle)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
     if (test_vram_15bit_codec() != 0)              return 1;
@@ -1058,6 +1255,7 @@ int main(void) {
     if (test_dl_cache_and_call_dl() != 0)          return 1;
     if (test_pica16_morton_swizzle() != 0)         return 1;
     if (test_gx_sliced_equivalence() != 0)         return 1;
+    if (test_sliced_safety_net() != 0)             return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");
     return 0;
 }

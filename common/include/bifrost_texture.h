@@ -121,6 +121,29 @@ int bifrost_tex_apply_delta(
     size_t delta_len
 );
 
+/* Cooperative single-chunk step of bifrost_tex_apply_delta().
+ * Applies at most one BifrostTexDeltaChunk at *cursor and advances *cursor.
+ * Returns 1 when a chunk was applied, 0 when *cursor >= delta_len, or -1 on OOB. */
+int bifrost_tex_apply_delta_step(
+    BifrostTexMemory *mem,
+    const void *delta_payload,
+    size_t delta_len,
+    size_t *cursor
+);
+
+/* Decodes a contiguous horizontal band [y_start, y_start + row_count) of a DS
+ * texture into tightly packed RGBA8 (4 bytes/pixel). For 4x4 compressed
+ * textures, y_start and row_count must be multiples of 4 (e.g. 8-row bands). */
+bool bifrost_tex_decode_rgba8_rows(
+    const BifrostTexMemory *mem,
+    uint32_t teximage_param,
+    uint32_t pltt_base,
+    uint32_t y_start,
+    uint32_t row_count,
+    uint8_t *out_rgba8,
+    size_t max_bytes
+);
+
 /* Decodes a DS texture from mem into tightly packed RGBA8 (4 bytes/pixel).
  * Returns true on success. */
 bool bifrost_tex_decode_rgba8(

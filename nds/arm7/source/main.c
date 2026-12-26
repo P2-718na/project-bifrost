@@ -56,11 +56,15 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x002020A0u, /* 18: TwlBg ExpHeap B free VA   */
     0x002020A4u, /* 19: TwlBg ExpHeap B free size */
     0x002020A8u, /* 20: Stage 4c stage_marker     */
-    0x002020E4u, /* 21: Probe Core 1 create rc    */
-    0x002020E8u, /* 22: Probe worker create rc    */
-    0x002020ECu, /* 23: Probe worker core         */
-    0x002020F0u, /* 24: Probe worker runs         */
-    0x002020F4u  /* 25: Probe 1M-iter clock ticks */
+    0x002020E4u, /* 21: Peak post-frame cb ticks  */
+    0x002020E8u, /* 22: Cooperative slice yields  */
+    0x002020ECu, /* 23: Last post-frame cb ticks  */
+    0x002020F0u, /* 24: Completed rendered frames */
+    0x002020F4u, /* 25: Probe 1M-iter clock ticks */
+    0x002020F8u, /* 26: Peak swap_hook ticks      */
+    0x002020FCu, /* 27: Last swap_hook ticks      */
+    0x00202100u, /* 28: Peak DS-VBlank span ticks */
+    0x00202104u  /* 29: Late 3DS VSync skip count */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {

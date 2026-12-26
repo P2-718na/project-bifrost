@@ -211,16 +211,26 @@ size_t bifrost_gx_execute_batched(
 
 typedef bool (*BifrostShouldYieldFn)(void *user);
 
+#define BIFROST_GX_SLICE_MAX_DEPTH 3u
+
 typedef struct {
-    size_t   top_idx;
-    uint32_t top_rem;
+    size_t   idx;
+    uint32_t rem;
+    uint32_t word_count;
+    uint16_t dl_id;
+    uint16_t pad;
+} BifrostGxSliceFrame;
+
+typedef struct {
+    BifrostGxSliceFrame stack[BIFROST_GX_SLICE_MAX_DEPTH];
     size_t   out_count;
     size_t   batch_count;
     uint32_t proj_gen;
     uint32_t last_batch_proj_gen;
+    uint8_t  depth;
     uint8_t  started;
     uint8_t  done;
-    uint16_t pad;
+    uint8_t  pad;
 } BifrostGxSliceCursor;
 
 size_t bifrost_gx_execute_batched_cached(

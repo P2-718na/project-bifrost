@@ -53,7 +53,12 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x0020209Cu, /* 17: TwlBg ExpHeap A free size */
     0x002020A0u, /* 18: TwlBg ExpHeap B free VA   */
     0x002020A4u, /* 19: TwlBg ExpHeap B free size */
-    0x002020A8u  /* 20: Stage 4c stage_marker     */
+    0x002020A8u, /* 20: Stage 4c stage_marker     */
+    0x002020E4u, /* 21: Probe Core 1 create rc    */
+    0x002020E8u, /* 22: Probe worker create rc    */
+    0x002020ECu, /* 23: Probe worker core         */
+    0x002020F0u, /* 24: Probe worker runs         */
+    0x002020F4u  /* 25: Probe 1M-iter clock ticks */
 };
 
 static const char *const k_peek_labels[BIFROST_PEEK_PRESET_COUNT] = {
@@ -62,7 +67,8 @@ static const char *const k_peek_labels[BIFROST_PEEK_PRESET_COUNT] = {
     "TopFmt  ", "Bfr1St  ", "Bfr1Frm ", "CrcOk   ",
     "TriCnt  ", "PscSpin ", "P3dSpin ", "PpfSpin ",
     "FreeA Va", "FreeA Sz", "FreeB Va", "FreeB Sz",
-    "StageMrk"
+    "StageMrk", "Core1Rc ", "WrkRc   ", "WrkCore ",
+    "WrkRuns ", "ClkTick "
 };
 
 #define TELEM_POLL_COUNT 7u
@@ -240,6 +246,15 @@ static const char *stage_gate_label(uint8_t gate) {
     }
 }
 
+static const char *stress_mode_label(uint8_t mode) {
+    switch (mode & 3u) {
+        case 1u: return "A:Sync40ms";
+        case 2u: return "B:Asyn40ms";
+        case 3u: return "C:BankB40m";
+        default: return "OFF       ";
+    }
+}
+
 int main(void) {
     defaultExceptionHandler();
 
@@ -253,12 +268,13 @@ int main(void) {
     BifrostDemoSceneId scene_id  = BIFROST_SCENE_CUBE_PYRAMID;
     bool widescreen_15_9         = true;
     uint8_t stage_gate           = 0u; /* Starts at G0 (safe clear + transfer) */
+    uint8_t stress_mode          = 0u; /* 0=OFF, 1=A:Sync40, 2=B:Asyn40, 3=C:BankB40 */
     setup_local_ds_3d_mode();
 
     iprintf("\x1b[2J");
     iprintf("\x1b[0;0H== PROJECT BIFROST (NDS->3DS) ==");
     iprintf("\x1b[1;0H[A] ARM11  [X] Stream  [B] Local");
-    iprintf("\x1b[2;0H[L/R] Ratio  [</>] Scene        ");
+    iprintf("\x1b[2;0H[L/R]Rat [</>]Scn [U/D]Prb      ");
     iprintf("\x1b[3;0H[START] Gate [Y] Sig [SEL] Peek ");
     iprintf("\x1b[4;0H--------------------------------");
     iprintf("\x1b[9;0H--------------------------------");
@@ -341,6 +357,12 @@ int main(void) {
         if (kDown & KEY_LEFT) {
             scene_id = (BifrostDemoSceneId)(((int)scene_id + (int)BIFROST_SCENE_COUNT - 1) % (int)BIFROST_SCENE_COUNT);
         }
+        if (kDown & KEY_UP) {
+            stress_mode = (uint8_t)((stress_mode + 1u) & 3u);
+        }
+        if (kDown & KEY_DOWN) {
+            stress_mode = (uint8_t)((stress_mode + 3u) & 3u);
+        }
 
         if (s_peek_auto_vram && s_arm11_connected && !s_ipc_in_flight) {
             s_peek_auto_vram = false;
@@ -365,7 +387,8 @@ int main(void) {
             uint16_t flags = BIFROST_FLAG_FRAME_END |
                 (widescreen_15_9 ? BIFROST_FLAG_WIDESCREEN_15_9 : BIFROST_FLAG_PILLARBOX_4_3) |
                 BIFROST_FLAG_DIAG_GATE_EN |
-                ((uint16_t)(stage_gate & 3u) << BIFROST_FLAG_DIAG_GATE_SHIFT);
+                ((uint16_t)(stage_gate & 3u) << BIFROST_FLAG_DIAG_GATE_SHIFT) |
+                ((uint16_t)(stress_mode & 3u) << BIFROST_FLAG_STRESS_SHIFT);
 
             /* Encode into RAM staging buffer + flush cache BEFORE VBlank,
              * then DMA atomically into VRAM_A right at the start of VBlank. */
@@ -464,8 +487,9 @@ int main(void) {
             } else {
                 iprintf("\x1b[5;0HMode : LGYFB1 [%s]     ", stage_gate_label(stage_gate));
             }
-            iprintf("\x1b[6;0HRatio: %-25s",
-                widescreen_15_9 ? "400x240 Widescreen" : "320x240 Exact 4:3");
+            iprintf("\x1b[6;0HRatio: %-7s Prb:%-10s",
+                widescreen_15_9 ? "15:9" : "4:3",
+                stress_mode_label(stress_mode));
             iprintf("\x1b[7;0HScene: %d/%d %-21s",
                 (int)scene_id + 1, (int)BIFROST_SCENE_COUNT, bifrost_demo_scene_name(scene_id));
             iprintf("\x1b[8;0HGX   : %3uw (%4uB) F=%-9lu",

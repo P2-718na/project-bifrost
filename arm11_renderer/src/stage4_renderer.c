@@ -50,6 +50,22 @@
 #define TWLBG_GX_CMDLIST_THUMB         0x0010C339u
 #define TWLBG_GX_DISPTRANS_THUMB       0x0010C391u
 
+/* Verified TwlBg_n3ds ARM32 SVC wrapper (NO +1 Thumb bit!)
+ * See docs/twlbg_n3ds_ref.c for full verified TwlBg_n3ds internals:
+ *   - svcCreateEvent (0x0011386C) returns 0xC8601801 (Event quota full)
+ *   - svcCreateThread (0x00118844) hard-freezes at runtime under TWL_FIRM
+ *   - ExHeader AffinityMask = 0b01 (Core 0 only) & Flag1 = 0x00 (268 MHz)
+ * Therefore we use cooperative wall-clock time-slicing on Core 0 via
+ * svcGetSystemTick() instead of extra kernel threads. */
+#define TWLBG_SVC_GET_TICK_ARM         0x00112030u /* svc 0x28 */
+#define TWLBG_POST_FRAME_CB_PTR        0x00127324u /* Called by 0x00103EEC @ 0x00111E86 after nngxSwapBuffers + svcClearEvent */
+
+#define PROBE_STATE_VA                 0x002FD000u
+#define PROBE_WORK_40MS_TICKS          10724474u   /* 40.0 ms @ 268,111,856 Hz */
+#define SLICE_BUDGET_4MS_TICKS         1072447u    /*  4.0 ms (PrbA post-frame) */
+#define SLICE_BUDGET_6MS_TICKS         1608671u    /*  6.0 ms (PrbB post-frame) */
+#define SLICE_BUDGET_8MS_TICKS         2144895u    /*  8.0 ms (PrbC post-frame) */
+
 #define LGYFB1_ACTIVE_VA_PTR      0x0012A5FCu
 #define LGYFB1_FALLBACK_VA        0x1F3A8180u
 #define BFR1_PAYLOAD_MAX_BYTES    65535u
@@ -88,8 +104,8 @@ _Static_assert(BATCH_BUF_VA + MAX_BATCHES * sizeof(BifrostDrawBatch) <= BATCH_TE
                "BATCH_BUF overlaps BATCH_TEX_SLOT");
 _Static_assert(TEX_MEM_VA + sizeof(BifrostTexMemory) <= DL_CACHE_VA,
                "TEX_MEM overlaps DL_CACHE");
-_Static_assert(DL_CACHE_VA + sizeof(BifrostDlCache) <= 0x00300000u,
-               "DL_CACHE exceeds 1 MB AXI WRAM");
+_Static_assert(DL_CACHE_VA + sizeof(BifrostDlCache) <= PROBE_STATE_VA,
+               "DL_CACHE overlaps PROBE_STATE");
 
 #define VRAM_VA_TO_PA(va)         ((uint32_t)(va) - 0x07000000u)
 #define PICA_FB_W                 240u
@@ -231,7 +247,30 @@ typedef struct {
     volatile uint32_t cmd_max_words;    /* 0x002020D8 */
     volatile uint32_t cmd_trunc_hits;   /* 0x002020DC */
     volatile uint32_t tex_pool_resets;  /* 0x002020E0 */
+    /* Decoupled time-slicing probe telemetry (exact offsets match NDS PEEK32 presets 21..25):
+     *   0x002020E4 (HUD: Core1Rc) -> probe_peak_ticks   (peak hook ticks for active stress mode)
+     *   0x002020E8 (HUD: WrkRc)   -> probe_slice_yields (cumulative cooperative yields)
+     *   0x002020EC (HUD: WrkCore) -> probe_last_ticks   (most recent frame hook ticks)
+     *   0x002020F0 (HUD: WrkRuns) -> probe_worker_runs  (completed 40 ms synthetic jobs)
+     *   0x002020F4 (HUD: ClkTick) -> probe_loop_ticks   (one-time 1M-iter clock probe) */
+    volatile uint32_t probe_peak_ticks;   /* 0x002020E4 */
+    volatile uint32_t probe_slice_yields; /* 0x002020E8 */
+    volatile uint32_t probe_last_ticks;   /* 0x002020EC */
+    volatile uint32_t probe_worker_runs;  /* 0x002020F0 */
+    volatile uint32_t probe_loop_ticks;   /* 0x002020F4 */
 } BifrostStage4Telemetry;
+
+typedef struct {
+    volatile uint32_t orig_post_cb;
+    volatile uint32_t active_stress;
+    volatile uint32_t job_active;
+    volatile uint32_t job_done_ticks;
+} BifrostSliceProbeState;
+
+#define PROBE_STATE ((BifrostSliceProbeState *)PROBE_STATE_VA)
+
+_Static_assert(PROBE_STATE_VA + sizeof(BifrostSliceProbeState) <= 0x00300000u,
+               "PROBE_STATE exceeds 1 MB AXI WRAM");
 
 #define TELEM ((BifrostStage4Telemetry *)0x00202040u)
 
@@ -289,6 +328,63 @@ typedef void (*twlbg_gx_disptrans_fn_t)(
     uint32_t src_va, uint32_t src_w, uint32_t src_h,
     uint32_t dst_va, uint32_t dst_w, uint32_t dst_h, uint32_t flags
 );
+typedef uint64_t (*twlbg_svc_get_tick_fn_t)(void);
+typedef void (*twlbg_post_cb_fn_t)(void);
+
+static inline uint32_t get_sys_tick32(void) {
+    return (uint32_t)((twlbg_svc_get_tick_fn_t)TWLBG_SVC_GET_TICK_ARM)();
+}
+
+/* Pure user-mode ~78 us CPU work chunk (avoids hammering svc 0x28 in Supervisor mode). */
+static void probe_burn_user_chunk(void) {
+    volatile uint32_t k = 2048u;
+    while (k > 0u) {
+        k = k - 1u;
+    }
+}
+
+/* Installed at TwlBg_n3ds post-frame callback slot 0x00127324 (invoked by
+ * 0x00103EEC @ 0x00111E86 right after nngxSwapBuffers + svcClearEvent, at the
+ * start of the 12.20 ms DS active-scanline idle period). */
+static void bifrost_post_frame_cb(void) {
+    BifrostStage4Telemetry *t = TELEM;
+    BifrostSliceProbeState *ws = PROBE_STATE;
+    uint32_t self_va = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
+    if (ws->orig_post_cb != 0u && ws->orig_post_cb != self_va) {
+        ((twlbg_post_cb_fn_t)ws->orig_post_cb)();
+    }
+
+    uint32_t stress = ws->active_stress;
+    if (stress >= 1u && stress <= 3u) {
+        uint32_t t_cb_start = get_sys_tick32();
+        /* Post-frame budget sweep: PrbA = 4.0 ms, PrbB = 6.0 ms, PrbC = 8.0 ms */
+        uint32_t budget = (stress == 1u) ? SLICE_BUDGET_4MS_TICKS :
+                          ((stress == 2u) ? SLICE_BUDGET_6MS_TICKS : SLICE_BUDGET_8MS_TICKS);
+        if (!ws->job_active) {
+            ws->job_active     = 1u;
+            ws->job_done_ticks = 0u;
+        }
+        while (ws->job_done_ticks < PROBE_WORK_40MS_TICKS) {
+            uint32_t now = get_sys_tick32();
+            if ((now - t_cb_start) >= budget) {
+                t->probe_slice_yields = t->probe_slice_yields + 1u;
+                break;
+            }
+            probe_burn_user_chunk();
+            uint32_t after = get_sys_tick32();
+            ws->job_done_ticks = ws->job_done_ticks + (after - now);
+        }
+        if (ws->job_done_ticks >= PROBE_WORK_40MS_TICKS) {
+            ws->job_active       = 0u;
+            t->probe_worker_runs = t->probe_worker_runs + 1u;
+        }
+        uint32_t cb_ticks = get_sys_tick32() - t_cb_start;
+        t->probe_last_ticks = cb_ticks;
+        if (cb_ticks > t->probe_peak_ticks) {
+            t->probe_peak_ticks = cb_ticks;
+        }
+    }
+}
 
 /* Freestanding memory helpers (-nostdlib) */
 void *memset(void *dst, int c, size_t n) {
@@ -579,6 +675,18 @@ static void draw_diag_hud_leds(uint32_t fb_va, uint32_t stride, uint32_t format,
         c_tex = 0xFFD600u;       /* Yellow: palettes only, textures missing! */
     } else if (has_tex && has_pltt) {
         c_tex = (tc->active_count > 0u) ? 0x00E676u : 0x00E5FFu;
+    }
+
+    BifrostSliceProbeState *ws = PROBE_STATE;
+    if (ws->active_stress != 0u) {
+        if (ws->active_stress == 1u) {
+            c_dl = 0x00E676u;    /* Green: PrbA 4.0 ms post-frame budget */
+        } else if (ws->active_stress == 2u) {
+            c_dl = 0x00E5FFu;    /* Cyan: PrbB 6.0 ms post-frame budget */
+        } else {
+            c_dl = 0xFFD600u;    /* Yellow: PrbC 8.0 ms post-frame budget */
+        }
+        c_tex = (t->probe_worker_runs & 1u) ? 0xFFFFFFu : 0x00E676u;
     }
 
     draw_led_box(fb_va, stride, format, 0u, c_gate);
@@ -1301,8 +1409,32 @@ void bifrost_swap_hook(
             t->diag_hold     = 0u;
             t->prev_left_fb  = 0u;
             t->timeout_hits  = 0u;
+
+            /* One-time decoupled probe init: measure 1M-iter loop (zero extra threads). */
+            uint32_t lt0 = get_sys_tick32();
+            volatile uint32_t spin_cnt = 1000000u;
+            while (spin_cnt > 0u) {
+                spin_cnt = spin_cnt - 1u;
+            }
+            t->probe_loop_ticks = get_sys_tick32() - lt0;
+            t->probe_peak_ticks   = 0u;
+            t->probe_slice_yields = 0u;
+            t->probe_last_ticks   = 0u;
+            t->probe_worker_runs  = 0u;
+
+            BifrostSliceProbeState *ws = PROBE_STATE;
+            memset(ws, 0, sizeof(BifrostSliceProbeState));
+
+            /* Install post-frame callback in TwlBg_n3ds slot 0x00127324 */
+            uint32_t self_cb = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
+            uint32_t prev_cb = *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR;
+            ws->orig_post_cb = (prev_cb != self_cb) ? prev_cb : 0u;
+            *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR = self_cb;
+
             t->initialized   = 1u;
         }
+
+        uint32_t t_hook_start = get_sys_tick32();
 
         t->swap_frames = t->swap_frames + 1u;
         t->top_fb_va   = left_fb;
@@ -1396,6 +1528,32 @@ void bifrost_swap_hook(
 
         draw_diag_hud_leds(left_fb, stride, format, (int32_t)st, holding);
         t->prev_left_fb = left_fb;
+
+        /* Re-install post-frame callback if TwlBg ever cleared slot 0x00127324 */
+        if (*(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR == 0u) {
+            *(volatile uint32_t *)TWLBG_POST_FRAME_CB_PTR = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
+        }
+
+        BifrostSliceProbeState *ws = PROBE_STATE;
+        if (st == BIFROST_OK && (hdr.flags & BIFROST_FLAG_DIAG_GATE_EN)) {
+            uint32_t stress = ((uint32_t)hdr.flags & BIFROST_FLAG_STRESS_MASK) >> BIFROST_FLAG_STRESS_SHIFT;
+            if (stress != ws->active_stress) {
+                ws->active_stress     = stress;
+                ws->job_active        = 0u;
+                ws->job_done_ticks    = 0u;
+                t->probe_peak_ticks   = 0u;
+                t->probe_slice_yields = 0u;
+                t->probe_worker_runs  = 0u;
+            }
+        }
+
+        if (ws->active_stress == 0u) {
+            uint32_t hook_ticks = get_sys_tick32() - t_hook_start;
+            t->probe_last_ticks = hook_ticks;
+            if (hook_ticks > t->probe_peak_ticks) {
+                t->probe_peak_ticks = hook_ticks;
+            }
+        }
     }
 
     ((twlbg_swap_fn_t)TWLBG_ORIG_SWAP_FN_THUMB)(

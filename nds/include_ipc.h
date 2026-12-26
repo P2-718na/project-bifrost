@@ -38,7 +38,12 @@
 #define BIFROST_PEEK_FREE_B_VA      18u /* 0x002020A0 (TwlBg ExpHeap B free VA)       */
 #define BIFROST_PEEK_FREE_B_SZ      19u /* 0x002020A4 (TwlBg ExpHeap B free size)     */
 #define BIFROST_PEEK_STAGE_MARK     20u /* 0x002020A8 (Stage 4c stage_marker)         */
-#define BIFROST_PEEK_PRESET_COUNT   21u
+#define BIFROST_PEEK_PROBE_CORE1_RC 21u /* 0x002020E4 (svcCreateThread Core 1 rc)     */
+#define BIFROST_PEEK_PROBE_WRK_RC   22u /* 0x002020E8 (active worker create rc)       */
+#define BIFROST_PEEK_PROBE_WRK_CORE 23u /* 0x002020EC (active worker core: 1/0/err)   */
+#define BIFROST_PEEK_PROBE_WRK_RUNS 24u /* 0x002020F0 (worker completed jobs counter) */
+#define BIFROST_PEEK_PROBE_CLK_TICK 25u /* 0x002020F4 (1M-iter loop tick count)       */
+#define BIFROST_PEEK_PRESET_COUNT   26u
 
 /* ARM7 -> ARM9 reply packet packed into 24 bits (fits in PXI imm26):
  *   [23:20] = 4-bit event tag (1=upload/connect, 2=ping, 3=probe, 4=hook,

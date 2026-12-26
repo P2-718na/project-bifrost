@@ -55,7 +55,12 @@ static const uint32_t k_peek_addrs[BIFROST_PEEK_PRESET_COUNT] = {
     0x0020209Cu, /* 17: TwlBg ExpHeap A free size */
     0x002020A0u, /* 18: TwlBg ExpHeap B free VA   */
     0x002020A4u, /* 19: TwlBg ExpHeap B free size */
-    0x002020A8u  /* 20: Stage 4c stage_marker     */
+    0x002020A8u, /* 20: Stage 4c stage_marker     */
+    0x002020E4u, /* 21: Probe Core 1 create rc    */
+    0x002020E8u, /* 22: Probe worker create rc    */
+    0x002020ECu, /* 23: Probe worker core         */
+    0x002020F0u, /* 24: Probe worker runs         */
+    0x002020F4u  /* 25: Probe 1M-iter clock ticks */
 };
 
 static uint8_t bit_reverse8(uint8_t v) {

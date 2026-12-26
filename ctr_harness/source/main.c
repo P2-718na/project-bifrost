@@ -210,7 +210,7 @@ static void init_pica_pipeline(void) {
     C3D_AttrInfo *attrInfo = C3D_GetAttrInfo();
     AttrInfo_Init(attrInfo);
     AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3);
-    AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(attrInfo, 1, GPU_UNSIGNED_BYTE, 4);
     AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 2);
 
     s_vbo = (BifrostTriVertex *)linearAlloc(MAX_VBO_VERTS * sizeof(BifrostTriVertex));

@@ -131,6 +131,17 @@ int bifrost_tex_apply_delta_step(
     size_t *cursor
 );
 
+/* Returns true if any 4 KB dirty block in mem overlaps this texture's texel,
+ * Slot 1 index (for 4x4), or palette range (ignored for DIRECT16). */
+bool bifrost_tex_overlaps_dirty(
+    const BifrostTexMemory *mem,
+    uint32_t teximage_param,
+    uint32_t pltt_base
+);
+
+/* Clears all accumulated 4 KB dirty block flags in mem. */
+void bifrost_tex_clear_dirty(BifrostTexMemory *mem);
+
 /* Decodes a contiguous horizontal band [y_start, y_start + row_count) of a DS
  * texture into tightly packed RGBA8 (4 bytes/pixel). For 4x4 compressed
  * textures, y_start and row_count must be multiples of 4 (e.g. 8-row bands). */

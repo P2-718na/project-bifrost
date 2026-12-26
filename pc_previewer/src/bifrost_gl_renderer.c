@@ -255,7 +255,7 @@ void bifrost_gl_render_3d(
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
         glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(BifrostTriVertex), &tris[0].x);
-        glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(BifrostTriVertex), &tris[0].r);
+        glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(BifrostTriVertex), &tris[0].r);
         glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(BifrostTriVertex), &tris[0].u);
 
         if (batches && nbatches > 0u) {

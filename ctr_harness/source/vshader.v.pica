@@ -6,8 +6,9 @@
 
 .fvec proj[4]
 
-.constf myconst(0.0, 1.0, -1.0, 0.5)
-.alias  ones myconst.yyyy
+.constf myconst(0.0, 1.0, -1.0, 0.003921568627)
+.alias  ones        myconst.yyyy
+.alias  color_scale myconst.wwww
 
 .out outpos position
 .out outclr color
@@ -27,7 +28,7 @@
     dp4 outpos.z, proj[2], r0
     dp4 outpos.w, proj[3], r0
 
-    mov outclr, inclr
+    mul outclr, color_scale, inclr
     mov outtc0, intc0
     end
 .end

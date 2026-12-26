@@ -315,6 +315,155 @@ int bifrost_tex_apply_delta(
     return chunks_applied;
 }
 
+static bool dirty_range_overlaps(
+    const uint32_t *dirty_bits,
+    uint32_t max_blocks,
+    uint32_t off,
+    uint32_t len
+) {
+    if (len == 0u || max_blocks == 0u) {
+        return false;
+    }
+    uint32_t b0 = off / BIFROST_TEX_BLOCK_SIZE;
+    if (b0 >= max_blocks) {
+        return false;
+    }
+    uint32_t b1 = (off + len - 1u) / BIFROST_TEX_BLOCK_SIZE;
+    if (b1 >= max_blocks) {
+        b1 = max_blocks - 1u;
+    }
+    for (uint32_t b = b0; b <= b1; b++) {
+        if ((dirty_bits[b >> 5u] & (1u << (b & 31u))) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool bifrost_tex_overlaps_dirty(
+    const BifrostTexMemory *mem,
+    uint32_t teximage_param,
+    uint32_t pltt_base
+) {
+    if (!mem) {
+        return false;
+    }
+    uint32_t any_tex = mem->tex_dirty_blocks[0] | mem->tex_dirty_blocks[1] |
+                       mem->tex_dirty_blocks[2] | mem->tex_dirty_blocks[3];
+    uint32_t any_pltt = mem->pltt_dirty_blocks[0];
+    if (any_tex == 0u && any_pltt == 0u) {
+        return false;
+    }
+
+    BifrostTexInfo info;
+    bifrost_tex_parse_param(teximage_param, &info);
+    if (info.format == BIFROST_TEX_FMT_NONE) {
+        return false;
+    }
+
+    uint32_t pixels = info.width * info.height;
+    uint32_t tex_bytes = 0u;
+    switch (info.format) {
+        case BIFROST_TEX_FMT_A3I5:
+        case BIFROST_TEX_FMT_256COLOR:
+        case BIFROST_TEX_FMT_A5I3:
+            tex_bytes = pixels;
+            break;
+        case BIFROST_TEX_FMT_4COLOR:
+        case BIFROST_TEX_FMT_4X4:
+            tex_bytes = pixels >> 2u;
+            break;
+        case BIFROST_TEX_FMT_16COLOR:
+            tex_bytes = pixels >> 1u;
+            break;
+        case BIFROST_TEX_FMT_DIRECT16:
+            tex_bytes = pixels << 1u;
+            break;
+        default:
+            return false;
+    }
+
+    /* 1. Primary texel range (wrapped modulo 512 KB texture VRAM) */
+    if (any_tex != 0u && tex_bytes > 0u) {
+        uint32_t start = info.vram_offset & (BIFROST_TEX_VRAM_SIZE - 1u);
+        if (tex_bytes >= BIFROST_TEX_VRAM_SIZE) {
+            return true;
+        }
+        if (start + tex_bytes <= BIFROST_TEX_VRAM_SIZE) {
+            if (dirty_range_overlaps(mem->tex_dirty_blocks, BIFROST_TEX_VRAM_BLOCKS, start, tex_bytes)) {
+                return true;
+            }
+        } else {
+            uint32_t first_part = BIFROST_TEX_VRAM_SIZE - start;
+            if (dirty_range_overlaps(mem->tex_dirty_blocks, BIFROST_TEX_VRAM_BLOCKS, start, first_part) ||
+                dirty_range_overlaps(mem->tex_dirty_blocks, BIFROST_TEX_VRAM_BLOCKS, 0u, tex_bytes - first_part)) {
+                return true;
+            }
+        }
+    }
+
+    /* 2. Format-specific Slot 1 index table (4x4) and palette range */
+    uint32_t pal_base_4 = (pltt_base & 0x1FFFu) << 4u;
+    switch (info.format) {
+        case BIFROST_TEX_FMT_4X4: {
+            if (any_tex != 0u) {
+                if (tex_bytes > 0u &&
+                    ((info.vram_offset ^ (info.vram_offset + tex_bytes - 1u)) & ~0x1FFFFu) == 0u) {
+                    uint32_t idx_off = 0x20000u + ((info.vram_offset & 0x1FFFFu) >> 1u) +
+                                       ((info.vram_offset & 0x40000u) ? 0x10000u : 0u);
+                    uint32_t idx_len = (tex_bytes >> 1u);
+                    if (idx_len < 2u) {
+                        idx_len = 2u;
+                    }
+                    if (dirty_range_overlaps(mem->tex_dirty_blocks, BIFROST_TEX_VRAM_BLOCKS, idx_off, idx_len)) {
+                        return true;
+                    }
+                } else if (mem->tex_dirty_blocks[1] != 0u) {
+                    return true;
+                }
+            }
+            if (any_pltt != 0u && pal_base_4 < BIFROST_PLTT_VRAM_SIZE) {
+                if (dirty_range_overlaps(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS,
+                                         pal_base_4, BIFROST_PLTT_VRAM_SIZE - pal_base_4)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case BIFROST_TEX_FMT_A3I5:
+            return (any_pltt != 0u) &&
+                   dirty_range_overlaps(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, pal_base_4, 64u);
+        case BIFROST_TEX_FMT_4COLOR: {
+            uint32_t pal_base_3 = (pltt_base & 0x1FFFu) << 3u;
+            return (any_pltt != 0u) &&
+                   dirty_range_overlaps(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, pal_base_3, 8u);
+        }
+        case BIFROST_TEX_FMT_16COLOR:
+            return (any_pltt != 0u) &&
+                   dirty_range_overlaps(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, pal_base_4, 32u);
+        case BIFROST_TEX_FMT_256COLOR:
+            return (any_pltt != 0u) &&
+                   dirty_range_overlaps(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, pal_base_4, 512u);
+        case BIFROST_TEX_FMT_A5I3:
+            return (any_pltt != 0u) &&
+                   dirty_range_overlaps(mem->pltt_dirty_blocks, BIFROST_PLTT_VRAM_BLOCKS, pal_base_4, 16u);
+        case BIFROST_TEX_FMT_DIRECT16:
+        default:
+            return false;
+    }
+}
+
+void bifrost_tex_clear_dirty(BifrostTexMemory *mem) {
+    if (!mem) {
+        return;
+    }
+    mem->tex_dirty_blocks[0] = 0u;
+    mem->tex_dirty_blocks[1] = 0u;
+    mem->tex_dirty_blocks[2] = 0u;
+    mem->tex_dirty_blocks[3] = 0u;
+    mem->pltt_dirty_blocks[0] = 0u;
+}
+
 static void decode_4x4_palette_entry(
     const uint8_t *pltt,
     size_t pal_addr,

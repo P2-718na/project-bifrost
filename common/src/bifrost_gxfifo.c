@@ -42,10 +42,24 @@ static void mtx3_pre_multiply(BifrostMtx3x3 *curr, const BifrostMtx3x3 *local) {
     *curr = res;
 }
 
+_Static_assert(sizeof(BifrostTriVertex) == 24u, "BifrostTriVertex must be 24 bytes");
+
 static inline float clamp01(float v) {
     if (v < 0.0f) return 0.0f;
     if (v > 1.0f) return 1.0f;
     return v;
+}
+
+static inline uint8_t c5_to_u8(uint32_t c5) {
+    c5 &= 0x1Fu;
+    return (uint8_t)((c5 << 3u) | (c5 >> 2u));
+}
+
+static inline uint8_t f01_to_u8(float v) {
+    int32_t iv = (int32_t)(v * 255.0f + 0.5f);
+    if (iv < 0) return 0u;
+    if (iv > 255) return 255u;
+    return (uint8_t)iv;
 }
 
 static inline void unpack_bgr555(uint32_t c, float out[3]) {
@@ -59,6 +73,7 @@ static inline void latch_polygon_attr(BifrostGxState *st, uint32_t attr) {
     uint32_t alpha5 = (attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu;
     /* Alpha 0 is wireframe mode with opaque lines on DS hardware */
     st->cur_a = (alpha5 == 0u) ? 1.0f : ((float)alpha5 * (1.0f / 31.0f));
+    st->cur_a8 = (alpha5 == 0u) ? 255u : c5_to_u8(alpha5);
 }
 
 /*
@@ -106,6 +121,12 @@ void bifrost_gx_init(BifrostGxState *st) {
     st->cur_g = 1.0f;
     st->cur_b = 1.0f;
     st->cur_a = 1.0f;
+    st->cur_r8 = 255u;
+    st->cur_g8 = 255u;
+    st->cur_b8 = 255u;
+    st->cur_a8 = 255u;
+    st->inv_tex_w = 1.0f;
+    st->inv_tex_h = 1.0f;
     uint32_t def_attr = (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK;
     st->polygon_attr = def_attr;
     st->pending_polygon_attr = def_attr;
@@ -255,18 +276,18 @@ static void submit_current_vertex(
             u_tx = st->raw_u + (lx * tm[0] + ly * tm[4] + lz * tm[8]) * (1.0f / 16.0f);
             v_tx = st->raw_v + (lx * tm[1] + ly * tm[5] + lz * tm[9]) * (1.0f / 16.0f);
         }
-        u_out = u_tx * k_inv_tex_dim[(st->teximage_param >> 20u) & 7u];
-        v_out = v_tx * k_inv_tex_dim[(st->teximage_param >> 23u) & 7u];
+        u_out = u_tx * st->inv_tex_w;
+        v_out = v_tx * st->inv_tex_h;
     }
 
     BifrostTriVertex tv;
     tv.x = lx * m[0] + ly * m[4] + lz * m[8]  + m[12];
     tv.y = lx * m[1] + ly * m[5] + lz * m[9]  + m[13];
     tv.z = lx * m[2] + ly * m[6] + lz * m[10] + m[14];
-    tv.r = st->cur_r;
-    tv.g = st->cur_g;
-    tv.b = st->cur_b;
-    tv.a = st->cur_a;
+    tv.r = st->cur_r8;
+    tv.g = st->cur_g8;
+    tv.b = st->cur_b8;
+    tv.a = st->cur_a8;
     tv.u = u_out;
     tv.v = v_out;
 
@@ -533,6 +554,9 @@ static void execute_single_cmd(
             st->cur_r = (float)(c & 0x1Fu) * (1.0f / 31.0f);
             st->cur_g = (float)((c >> 5) & 0x1Fu) * (1.0f / 31.0f);
             st->cur_b = (float)((c >> 10) & 0x1Fu) * (1.0f / 31.0f);
+            st->cur_r8 = c5_to_u8(c);
+            st->cur_g8 = c5_to_u8(c >> 5u);
+            st->cur_b8 = c5_to_u8(c >> 10u);
             break;
         }
 
@@ -548,43 +572,49 @@ static void execute_single_cmd(
                 st->cur_v = st->raw_v + (nx * tm[1] + ny * tm[5] + nz * tm[9]) * (1.0f / 16.0f);
             }
 
-            /* Transform normal by active 3x3 Direction/Vector matrix */
-            const float *vm = st->vec_curr.m;
-            float tnx = nx * vm[0] + ny * vm[3] + nz * vm[6];
-            float tny = nx * vm[1] + ny * vm[4] + nz * vm[7];
-            float tnz = nx * vm[2] + ny * vm[5] + nz * vm[8];
-
             uint32_t attr = st->in_begin ? st->polygon_attr : st->pending_polygon_attr;
+            uint32_t light_mask = attr & 0x0Fu;
             float acc_r = st->mat_emi[0];
             float acc_g = st->mat_emi[1];
             float acc_b = st->mat_emi[2];
 
-            for (uint32_t i = 0u; i < 4u; i++) {
-                if ((attr & (1u << i)) == 0u) {
-                    continue;
-                }
-                const float *ld = st->light_dir[i];
-                const float *lh = st->light_half[i];
-                const float *lc = st->light_color[i];
+            if (light_mask != 0u) {
+                /* Transform normal by active 3x3 Direction/Vector matrix */
+                const float *vm = st->vec_curr.m;
+                float tnx = nx * vm[0] + ny * vm[3] + nz * vm[6];
+                float tny = nx * vm[1] + ny * vm[4] + nz * vm[7];
+                float tnz = nx * vm[2] + ny * vm[5] + nz * vm[8];
 
-                float diff = clamp01(-(ld[0] * tnx + ld[1] * tny + ld[2] * tnz));
-                float spec_dot = clamp01(-(lh[0] * tnx + lh[1] * tny + lh[2] * tnz));
-                float spec = spec_dot * spec_dot;
-                if (st->use_shininess) {
-                    int idx = (int)(spec * 128.0f);
-                    if (idx < 0) idx = 0;
-                    if (idx > 127) idx = 127;
-                    spec = (float)st->shininess[idx] * (1.0f / 255.0f);
-                }
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    if ((light_mask & (1u << i)) == 0u) {
+                        continue;
+                    }
+                    const float *ld = st->light_dir[i];
+                    const float *lh = st->light_half[i];
+                    const float *lc = st->light_color[i];
 
-                acc_r += lc[0] * (st->mat_dif[0] * diff + st->mat_spe[0] * spec + st->mat_amb[0]);
-                acc_g += lc[1] * (st->mat_dif[1] * diff + st->mat_spe[1] * spec + st->mat_amb[1]);
-                acc_b += lc[2] * (st->mat_dif[2] * diff + st->mat_spe[2] * spec + st->mat_amb[2]);
+                    float diff = clamp01(-(ld[0] * tnx + ld[1] * tny + ld[2] * tnz));
+                    float spec_dot = clamp01(-(lh[0] * tnx + lh[1] * tny + lh[2] * tnz));
+                    float spec = spec_dot * spec_dot;
+                    if (st->use_shininess) {
+                        int idx = (int)(spec * 128.0f);
+                        if (idx < 0) idx = 0;
+                        if (idx > 127) idx = 127;
+                        spec = (float)st->shininess[idx] * (1.0f / 255.0f);
+                    }
+
+                    acc_r += lc[0] * (st->mat_dif[0] * diff + st->mat_spe[0] * spec + st->mat_amb[0]);
+                    acc_g += lc[1] * (st->mat_dif[1] * diff + st->mat_spe[1] * spec + st->mat_amb[1]);
+                    acc_b += lc[2] * (st->mat_dif[2] * diff + st->mat_spe[2] * spec + st->mat_amb[2]);
+                }
             }
 
             st->cur_r = clamp01(acc_r);
             st->cur_g = clamp01(acc_g);
             st->cur_b = clamp01(acc_b);
+            st->cur_r8 = f01_to_u8(st->cur_r);
+            st->cur_g8 = f01_to_u8(st->cur_g);
+            st->cur_b8 = f01_to_u8(st->cur_b);
             break;
         }
 
@@ -661,6 +691,8 @@ static void execute_single_cmd(
 
         case GX_CMD_TEXIMAGE_PARAM:
             st->teximage_param = p[0];
+            st->inv_tex_w = k_inv_tex_dim[(p[0] >> 20u) & 7u];
+            st->inv_tex_h = k_inv_tex_dim[(p[0] >> 23u) & 7u];
             break;
 
         case GX_CMD_PLTT_BASE:
@@ -674,6 +706,9 @@ static void execute_single_cmd(
                 st->cur_r = st->mat_dif[0];
                 st->cur_g = st->mat_dif[1];
                 st->cur_b = st->mat_dif[2];
+                st->cur_r8 = c5_to_u8(p[0]);
+                st->cur_g8 = c5_to_u8(p[0] >> 5u);
+                st->cur_b8 = c5_to_u8(p[0] >> 10u);
             }
             break;
 

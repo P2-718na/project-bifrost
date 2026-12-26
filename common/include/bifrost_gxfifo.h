@@ -83,6 +83,8 @@ extern "C" {
 #define GX_POLYATTR_DEPTH_EQUAL        (1u << 14u)
 #define GX_POLYATTR_FOG                (1u << 15u)
 #define GX_POLYATTR_ALPHA_SHIFT        16u
+#define GX_POLYATTR_ID_SHIFT           24u
+#define GX_POLYATTR_ID_MASK            0x3Fu
 
 /* DS Fixed-point helpers (1.19.12 fx32 and 1.3.12 v16) */
 #define BIFROST_FX32_ONE       4096
@@ -107,10 +109,10 @@ typedef struct {
 
 /* Output triangulated vertex in View Space (pre-multiplied by active DS ModelView) */
 typedef struct {
-    float x, y, z;
-    float r, g, b, a;
-    float u, v;
-} BifrostTriVertex;
+    float   x, y, z;
+    uint8_t r, g, b, a;
+    float   u, v;
+} BifrostTriVertex; /* 24 bytes exact */
 
 /* Draw batch produced by bifrost_gx_execute_batched() for texture/attr state changes */
 typedef struct {
@@ -144,6 +146,8 @@ typedef struct {
     float cur_r, cur_g, cur_b, cur_a;
     float cur_u, cur_v;
     float raw_u, raw_v; /* Last unmodified TEXCOORD value (for UV modes 2/3) */
+    float inv_tex_w, inv_tex_h;
+    uint8_t cur_r8, cur_g8, cur_b8, cur_a8;
     uint32_t polygon_attr;
     uint32_t pending_polygon_attr; /* Latched into polygon_attr on BEGIN_VTXS */
     uint32_t teximage_param;

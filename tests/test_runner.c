@@ -128,8 +128,9 @@ static int test_gxfifo_matrix_and_primitives(void) {
     /* Verify nested transform on first quad vertex */
     ASSERT_NEAR(tris[0].x,  5.0f, 0.01f, "Nested MTX_TRANS + MTX_SCALE X");
     ASSERT_NEAR(tris[0].y,  2.0f, 0.01f, "Nested MTX_TRANS + MTX_SCALE Y");
+    ASSERT_TRUE(sizeof(BifrostTriVertex) == 24u, "BifrostTriVertex must be compact 24 B");
     ASSERT_NEAR(tris[0].z, -5.0f, 0.01f, "Nested MTX_TRANS + MTX_SCALE Z");
-    ASSERT_NEAR(tris[0].r,  1.0f, 0.01f, "Vertex red channel");
+    ASSERT_TRUE(tris[0].r == 255u, "Vertex red channel");
 
     /* Verify MTX_POP restored parent translation (2, -1, -5) + VTX_DIFF (+0.0625 X) */
     ASSERT_NEAR(tris[6].x,  2.0f,    0.01f,  "Popped parent X");
@@ -492,6 +493,48 @@ static int test_bundle_and_tex_delta_and_formats(void) {
     }
     ASSERT_TRUE(sub_cnt == 2, "Bundle must contain TEX_DELTA + GXFIFO");
 
+    /* 6. Per-4KB-block dirty overlap tracking & clearing */
+    uint8_t blk_data[4] = { 0x12u, 0x34u, 0x56u, 0x78u };
+    uint8_t dchunk[32];
+    bifrost_tex_mem_init(&mem);
+    uint32_t tp16  = bifrost_tex_make_param(0x02000u, 32u, 32u, BIFROST_TEX_FMT_16COLOR, 0u);  /* tex blk 2, pltt blk 1 (0x1000) */
+    uint32_t tp4c  = bifrost_tex_make_param(0x04000u, 16u, 16u, BIFROST_TEX_FMT_4COLOR, 0u);   /* tex blk 4, pltt blk 2 (0x2000 >> 3 = 0x400) */
+    uint32_t tpdir = bifrost_tex_make_param(0x06000u, 16u, 16u, BIFROST_TEX_FMT_DIRECT16, 0u); /* tex blk 6, ignores pltt */
+    uint32_t tp4x4 = bifrost_tex_make_param(0x40000u, 32u, 32u, BIFROST_TEX_FMT_4X4, 0u);      /* tex blk 64 (0x40000), idx blk 48 (0x30000), pltt blk >= 3 (0x3000) */
+
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp16, 0x100u), "Clean tex memory must not overlap");
+
+    /* Texel block hit (0x02000) hits 16COLOR only */
+    size_t dl = bifrost_tex_delta_append(dchunk, sizeof(dchunk), 0u, BIFROST_TEX_BANK_VRAM, 0x02010u, blk_data, 4u, 0u);
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, dchunk, dl) == 1, "Apply 16COLOR texel delta");
+    ASSERT_TRUE(bifrost_tex_overlaps_dirty(&mem, tp16, 0x100u), "16COLOR must match dirty tex block 2");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp4c, 0x400u), "4COLOR must not match tex block 2");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tpdir, 0u), "DIRECT16 must not match tex block 2");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp4x4, 0x300u), "4X4 must not match tex block 2");
+    bifrost_tex_clear_dirty(&mem);
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp16, 0x100u), "clear_dirty must reset overlap");
+
+    /* 4COLOR << 3 palette base hit (0x2000 = 0x400 << 3) */
+    dl = bifrost_tex_delta_append(dchunk, sizeof(dchunk), 0u, BIFROST_TEX_BANK_PLTT, 0x2000u, blk_data, 4u, 0u);
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, dchunk, dl) == 1, "Apply 4COLOR palette delta");
+    ASSERT_TRUE(bifrost_tex_overlaps_dirty(&mem, tp4c, 0x400u), "4COLOR must match pltt_base << 3");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp16, 0x100u), "16COLOR at 0x1000 must not match pltt 0x2000");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tpdir, 0x200u), "DIRECT16 must ignore palette delta");
+    bifrost_tex_clear_dirty(&mem);
+
+    /* 4X4 Slot 1 index block (0x30000) & palette block (>= pal_base_4) */
+    dl = bifrost_tex_delta_append(dchunk, sizeof(dchunk), 0u, BIFROST_TEX_BANK_VRAM, 0x30000u, blk_data, 4u, 0u);
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, dchunk, dl) == 1, "Apply 4X4 Slot 1 index delta");
+    ASSERT_TRUE(bifrost_tex_overlaps_dirty(&mem, tp4x4, 0x300u), "4X4 must match Slot 1 index block 0x30000");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp16, 0x100u), "16COLOR must not match 0x30000");
+    bifrost_tex_clear_dirty(&mem);
+
+    dl = bifrost_tex_delta_append(dchunk, sizeof(dchunk), 0u, BIFROST_TEX_BANK_PLTT, 0x4000u, blk_data, 4u, 0u);
+    ASSERT_TRUE(bifrost_tex_apply_delta(&mem, dchunk, dl) == 1, "Apply 4X4 palette delta at 0x4000");
+    ASSERT_TRUE(bifrost_tex_overlaps_dirty(&mem, tp4x4, 0x300u), "4X4 must match palette block >= pal_base_4");
+    ASSERT_TRUE(!bifrost_tex_overlaps_dirty(&mem, tp4x4, 0x500u), "4X4 at pal_base 0x5000 must not match 0x4000");
+    bifrost_tex_clear_dirty(&mem);
+
     printf("  [PASS] BUNDLE framing, TEX_DELTA (4KB diff/clear), all 7 DS texture formats & Gallery (%u B)\n",
            (unsigned)boff);
     return 0;
@@ -582,15 +625,15 @@ static int test_lighting_and_polygon_attr(void) {
     size_t nv = bifrost_gx_execute_batched(&gx, words, w.len, tris, 32, batches, 8, &nbatches);
     ASSERT_TRUE(nv == 12u, "Must emit 4 triangles (12 verts)");
     ASSERT_TRUE(nbatches == 4u, "Must emit 4 distinct batches");
-    /* Lit vertex: red = 1.0 (clamped dif+spe), green = 0, blue = 0 */
-    ASSERT_NEAR(tris[0].r, 1.0f, 0.01f, "Lit vertex red channel");
-    ASSERT_NEAR(tris[0].g, 0.0f, 0.01f, "Lit vertex green channel");
-    ASSERT_NEAR(tris[0].a, 1.0f, 0.01f, "Mid-BEGIN POLYGON_ATTR must not affect active primitive");
+    /* Lit vertex: red = 255 (clamped dif+spe), green = 0, blue = 0 */
+    ASSERT_TRUE(tris[0].r == 255u, "Lit vertex red channel");
+    ASSERT_TRUE(tris[0].g == 0u,   "Lit vertex green channel");
+    ASSERT_TRUE(tris[0].a == 255u, "Mid-BEGIN POLYGON_ATTR must not affect active primitive");
     /* Back-facing vertex: clamped to 0 */
-    ASSERT_NEAR(tris[1].r, 0.0f, 0.01f, "Back-facing vertex must clamp diffuse/spec to 0");
+    ASSERT_TRUE(tris[1].r == 0u,   "Back-facing vertex must clamp diffuse/spec to 0");
     /* Wireframe alpha=0 latched on second primitive + DIF_AMB bit 15 green */
-    ASSERT_NEAR(tris[3].a, 1.0f, 0.01f, "Alpha=0 wireframe must set cur_a = 1.0");
-    ASSERT_NEAR(tris[3].g, 1.0f, 0.01f, "DIF_AMB bit 15 must update vertex color to green");
+    ASSERT_TRUE(tris[3].a == 255u, "Alpha=0 wireframe must set cur_a = 1.0");
+    ASSERT_TRUE(tris[3].g == 255u, "DIF_AMB bit 15 must update vertex color to green");
     ASSERT_TRUE(((batches[1].polygon_attr >> GX_POLYATTR_ALPHA_SHIFT) & 0x1Fu) == 0u, "Batch 1 alpha=0");
     /* UV modes 2 & 3 */
     ASSERT_NEAR(tris[6].u, 0.28125f, 0.005f, "UV mode 2 (NORMAL) U");
@@ -759,7 +802,7 @@ static int test_dl_cache_and_call_dl(void) {
     for (size_t i = 0u; i < 3u; i++) {
         ASSERT_NEAR(t_in[i].x, t_ca[i].x, 1e-4f, "CALL_DL vertex X parity");
         ASSERT_NEAR(t_in[i].y, t_ca[i].y, 1e-4f, "CALL_DL vertex Y parity");
-        ASSERT_NEAR(t_in[i].r, t_ca[i].r, 1e-4f, "CALL_DL vertex R parity");
+        ASSERT_TRUE(t_in[i].r == t_ca[i].r, "CALL_DL vertex R parity");
     }
 
     /* 3. Self-calling DL recursion guard (must terminate cleanly with depth < 2) */

@@ -1286,6 +1286,137 @@ static int test_sliced_safety_net(void) {
     return 0;
 }
 
+static int test_stage_d3a_hotpath_parity(void) {
+    ASSERT_TRUE(sizeof(BifrostGxState) <= 8192u, "BifrostGxState must fit inside 8 KB ARM11 WRAM slot");
+
+    /* 1. Specialized MTX_SCALE, MTX_TRANS, MTX_MULT_4x3, MTX_MULT_3x3, MTX_LOAD_4x3
+     *    tested on non-trivial transforms + TEXTURE matrix mode 1 live refresh */
+    static uint32_t words[1024];
+    BifrostGxWriter w;
+    bifrost_gxw_init(&w, words, 1024);
+
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_PROJECTION);
+    bifrost_gxw_mtx_perspective(&w, 60.0f, 4.0f / 3.0f, 0.25f, 64.0f);
+    /* Non-trivial scale/trans on Projection (checks col 3 / row 3 of non-affine 4x4!) */
+    bifrost_gxw_mtx_scale(&w, 1.5f, 0.5f, 1.0f);
+    bifrost_gxw_mtx_trans(&w, 0.25f, -0.5f, 0.0f);
+
+    /* TEXTURE mode 1: set TEXCOORD BEFORE modifying tex_curr via SCALE/TRANS/MULT_3x3 */
+    uint32_t tp_m1 = bifrost_tex_make_param(0u, 32u, 32u, BIFROST_TEX_FMT_16COLOR, (1u << 30u));
+    bifrost_gxw_teximage_param(&w, tp_m1);
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_TEXTURE);
+    bifrost_gxw_mtx_identity(&w);
+    bifrost_gxw_texcoord(&w, 4.0f, 8.0f);
+    bifrost_gxw_mtx_trans(&w, 2.0f, 4.0f, 0.0f);
+    bifrost_gxw_mtx_scale(&w, 2.0f, 0.5f, 1.0f);
+    /* Expected mode-1 UV: raw(4,8) * diag(2,0.5) + trans(2,4) = (10, 8) -> /32 = (0.3125, 0.25) */
+
+    /* POS_VECTOR: LOAD_4x3 + MULT_4x3 + MULT_3x3 + SCALE + TRANS + lazy multi-light */
+    bifrost_gxw_mtx_mode(&w, GX_MTX_MODE_POS_VECTOR);
+    int32_t load43[12] = {
+        BIFROST_FLOAT_TO_FX32(1.0f), BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(0.0f),
+        BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(1.0f), BIFROST_FLOAT_TO_FX32(0.0f),
+        BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(1.0f),
+        BIFROST_FLOAT_TO_FX32(1.0f), BIFROST_FLOAT_TO_FX32(2.0f), BIFROST_FLOAT_TO_FX32(-4.0f)
+    };
+    bifrost_gxw_cmd(&w, GX_CMD_MTX_LOAD_4x3, (const uint32_t *)load43, 12);
+
+    /* Set Light 0 (-Z, pure red) and Light 2 (-X, pure blue) in identity view space */
+    bifrost_gxw_light_vector(&w, 0u, 0.0f, 0.0f, -1.0f);
+    bifrost_gxw_light_color(&w, 0u, 0x001Fu); /* red */
+    bifrost_gxw_light_vector(&w, 2u, -1.0f, 0.0f, 0.0f);
+    bifrost_gxw_light_color(&w, 2u, 0x7C00u); /* blue */
+
+    /* Rotate +90 deg Y via MULT_4x3 (with local trans (0.5, 0, 0)):
+     * row 0 = (0, 0, -1), row 1 = (0, 1, 0), row 2 = (1, 0, 0), row 3 = (0.5, 0, 0) */
+    int32_t mult43[12] = {
+        BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(-1.0f),
+        BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(1.0f), BIFROST_FLOAT_TO_FX32(0.0f),
+        BIFROST_FLOAT_TO_FX32(1.0f), BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(0.0f),
+        BIFROST_FLOAT_TO_FX32(0.5f), BIFROST_FLOAT_TO_FX32(0.0f), BIFROST_FLOAT_TO_FX32(0.0f)
+    };
+    bifrost_gxw_cmd(&w, GX_CMD_MTX_MULT_4x3, (const uint32_t *)mult43, 12);
+
+    /* Diffuse-only material (mat_spe == 0, mat_amb == dark green, mat_emi == 0) */
+    bifrost_gxw_dif_amb(&w, 0x7FFFu, 0x0100u, false); /* amb G = 8/31 */
+    bifrost_gxw_spe_emi(&w, 0x0000u, 0x0000u, false);
+
+    /* Enable Light 0 only first -> local normal (-1, 0, 0) rotates to (0, 0, +1), faces Light 0 */
+    bifrost_gxw_polygon_attr(&w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK | 0x01u);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_normal(&w, -1.0f, 0.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, 0.0f); /* (1,0,0)*rotY(+90)+(0.5,0,0) + (1,2,-4) = (1.5, 2.0, -5.0) */
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, 1.0f);
+    bifrost_gxw_end(&w);
+
+    /* Switch to Light 2 only (bit 2, previously unbaked!) + specular with non-zero shininess[0] */
+    uint8_t shine[128];
+    memset(shine, 64, sizeof(shine)); /* non-zero shininess[0] = 64/255 */
+    bifrost_gxw_shininess(&w, shine);
+    bifrost_gxw_spe_emi(&w, 0x7FFFu, 0x0000u, true);
+    bifrost_gxw_polygon_attr(&w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK | 0x04u);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    /* Local normal (0, 0, +1) rotates to (+1, 0, 0), facing Light 2 (-1, 0, 0) -> blue=255 */
+    bifrost_gxw_normal(&w, 0.0f, 0.0f, 1.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, 0.0f);
+    /* Local normal (0, 0, -1) rotates to (-1, 0, 0), back-facing Light 2 -> diff=0, spec_dot=0 -> shininess[0]=64! */
+    bifrost_gxw_normal(&w, 0.0f, 0.0f, -1.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, 0.0f);
+    bifrost_gxw_end(&w);
+
+    /* Light mask = 0 with non-zero emission */
+    bifrost_gxw_spe_emi(&w, 0x0000u, 0x03E0u, false); /* pure green emission */
+    bifrost_gxw_polygon_attr(&w, (31u << GX_POLYATTR_ALPHA_SHIFT) | GX_POLYATTR_FRONT | GX_POLYATTR_BACK | 0x00u);
+    bifrost_gxw_begin(&w, GX_PRIM_TRIANGLES);
+    bifrost_gxw_normal(&w, 0.0f, 1.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 0.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 1.0f, 0.0f, 0.0f);
+    bifrost_gxw_vtx16(&w, 0.0f, 1.0f, 0.0f);
+    bifrost_gxw_end(&w);
+    bifrost_gxw_flush_pack(&w);
+
+    BifrostGxState gx;
+    BifrostTriVertex tris[32];
+    BifrostDrawBatch batches[8];
+    size_t nbatches = 0u;
+    bifrost_gx_init(&gx);
+    size_t nv = bifrost_gx_execute_batched(&gx, words, w.len, tris, 32, batches, 8, &nbatches);
+    ASSERT_TRUE(nv == 9u && nbatches == 3u, "Stage D.3a test must emit 3 tris in 3 batches");
+
+    /* Check MULT_4x3 vertex transform */
+    ASSERT_NEAR(tris[0].x,  1.5f, 0.005f, "MULT_4x3 vertex X");
+    ASSERT_NEAR(tris[0].y,  2.0f, 0.005f, "MULT_4x3 vertex Y");
+    ASSERT_NEAR(tris[0].z, -5.0f, 0.005f, "MULT_4x3 vertex Z");
+
+    /* Check TEXTURE mode 1 refreshed after tex_curr SCALE/TRANS */
+    ASSERT_NEAR(tris[0].u, 0.3125f, 0.002f, "Mode 1 UV refreshed after tex_curr SCALE/TRANS U");
+    ASSERT_NEAR(tris[0].v, 0.25f,   0.002f, "Mode 1 UV refreshed after tex_curr SCALE/TRANS V");
+
+    /* Check diffuse-only Light 0 (red = 255, green = 0 because red light has g=0) */
+    ASSERT_TRUE(tris[0].r == 255u && tris[0].g == 0u && tris[0].b == 0u,
+                "Diffuse-only lazy Light 0 color");
+
+    /* Check Light 2 (unbaked until mask=0x04) + non-zero shininess[0]=64 on back-facing normal */
+    ASSERT_TRUE(tris[3].r == 0u && tris[3].g == 0u && tris[3].b == 255u,
+                "Lazy Light 2 front-facing blue");
+    ASSERT_TRUE(tris[4].r == 0u && tris[4].g == 0u && tris[4].b == 64u,
+                "Back-facing specular with non-zero shininess[0] must evaluate shininess[0]");
+
+    /* Check light_mask=0 pure green emission */
+    ASSERT_TRUE(tris[6].r == 0u && tris[6].g == 255u && tris[6].b == 0u,
+                "Zero light_mask must still output mat_emi");
+
+    /* Check non-affine Projection SCALE + TRANS (row 3 col 3 must remain valid!) */
+    ASSERT_NEAR(gx.proj_curr.m[15], 0.0f, 0.001f, "Perspective proj m[15] after SCALE+TRANS");
+    ASSERT_NEAR(gx.proj_curr.m[11], -1.0f, 0.001f, "Perspective proj m[11] preserved after SCALE+TRANS");
+
+    printf("  [PASS] Stage D.3a hot-path parity (specialized MTX, lazy lighting, shininess[0], mode-1 refresh, state=%u B)\n",
+           (unsigned)sizeof(BifrostGxState));
+    return 0;
+}
+
 int main(void) {
     printf("=== Project Bifrost Host Test Suite ===\n");
     if (test_vram_15bit_codec() != 0)              return 1;
@@ -1299,6 +1430,7 @@ int main(void) {
     if (test_pica16_morton_swizzle() != 0)         return 1;
     if (test_gx_sliced_equivalence() != 0)         return 1;
     if (test_sliced_safety_net() != 0)             return 1;
+    if (test_stage_d3a_hotpath_parity() != 0)      return 1;
     printf("=== ALL HOST TESTS PASSED ===\n");
     return 0;
 }

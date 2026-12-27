@@ -127,36 +127,63 @@ typedef struct {
 #define BIFROST_MV_STACK_DEPTH 32u
 
 typedef struct {
-    uint32_t mtx_mode;
-
-    BifrostMtx4x4 proj_curr;
-    BifrostMtx4x4 proj_store;
-
+    /* ---- Hot per-vertex & per-normal working set (all within +512 B of base
+     * for single-instruction ARM32 VFPv2 [r0, #imm] addressing & tight L1 footprint) ---- */
     BifrostMtx4x4 pos_curr;
-    BifrostMtx4x4 pos_stack[BIFROST_MV_STACK_DEPTH];
-    BifrostMtx3x3 vec_curr;
-    BifrostMtx3x3 vec_stack[BIFROST_MV_STACK_DEPTH];
-    uint32_t      pos_sp;
 
-    BifrostMtx4x4 tex_curr;
-    BifrostMtx4x4 tex_store;
-
-    /* Active vertex attributes */
     float cur_x, cur_y, cur_z; /* Untransformed local position (for VTX_XY/XZ/YZ/DIFF) */
-    float cur_r, cur_g, cur_b, cur_a;
-    float cur_u, cur_v;
-    float raw_u, raw_v; /* Last unmodified TEXCOORD value (for UV modes 2/3) */
+    float out_u, out_v;        /* Pre-normalized/pre-transformed UV ready for vertex emit */
+    union {
+        uint8_t  c[4];         /* r, g, b, a */
+        uint32_t u32;
+    } cur_rgba;
+
+    uint32_t prim_type;
+    uint32_t prim_vtx_count;
+    bool     in_begin;
+    bool     uv_mode1_active;
+    bool     uv_mode3_active;
+    bool     has_specular;
+    bool     use_shininess;
+    uint8_t  tex_fmt;
+    uint8_t  tex_coord_mode;
+    uint8_t  light_vec_dirty;  /* Bitmask (0..3): light_md/light_mh need vec_curr rebuild */
+    uint8_t  light_mat_dirty;  /* Bitmask (0..3): baked_dif/spe/amb need material rebuild */
+    uint8_t  light_base_mask;  /* Cached light_mask for light_base[3] (0xFF = invalid) */
+    uint8_t  pad_hot_[2];
+
+    BifrostTriVertex staging[4];
+
     float inv_tex_w, inv_tex_h;
-    uint8_t cur_r8, cur_g8, cur_b8, cur_a8;
-    uint32_t polygon_attr;
-    uint32_t pending_polygon_attr; /* Latched into polygon_attr on BEGIN_VTXS */
+    float raw_u, raw_v;        /* Last unmodified TEXCOORD value (for UV modes 1/2/3) */
+    float cur_u, cur_v;        /* Active pre-normalization UV (for UV mode 2 / param changes) */
+
     uint32_t teximage_param;
     uint32_t pltt_base;
+    uint32_t polygon_attr;
+    uint32_t pending_polygon_attr; /* Latched into polygon_attr on BEGIN_VTXS */
+
+    /* Lazy model-space lighting & 255-scaled material products */
+    float light_base[3];       /* mat_emi*255 + sum_{active}(lc*mat_amb*255) + 0.5f */
+    float light_md[4][3];      /* -(vec_curr * light_dir[i]^T)  * (1/512) */
+    float light_mh[4][3];      /* -(vec_curr * light_half[i]^T) * (1/512) */
+    float baked_dif[4][3];     /* light_color[i] * mat_dif * 255 */
+    float baked_spe[4][3];     /* light_color[i] * mat_spe * 255 */
+    float baked_amb[4][3];     /* light_color[i] * mat_amb * 255 */
+
+    /* ---- Cold state (matrix stacks, raw lighting inputs, shininess LUT) ---- */
+    uint32_t mtx_mode;
+    uint32_t pos_sp;
     uint32_t viewport;
     uint32_t swap_flags;
     bool     frame_swapped;
 
-    /* DS hardware lighting state (zero libm calls in execute path) */
+    BifrostMtx4x4 proj_curr;
+    BifrostMtx4x4 proj_store;
+    BifrostMtx4x4 tex_curr;
+    BifrostMtx4x4 tex_store;
+    BifrostMtx3x3 vec_curr;
+
     float   light_dir[4][3];
     float   light_half[4][3];
     float   light_color[4][3];
@@ -164,14 +191,10 @@ typedef struct {
     float   mat_amb[3];
     float   mat_spe[3];
     float   mat_emi[3];
-    bool    use_shininess;
     uint8_t shininess[128];
 
-    /* Primitive assembly staging ring (holds up to 4 view-space vertices) */
-    bool             in_begin;
-    uint32_t         prim_type;
-    uint32_t         prim_vtx_count;
-    BifrostTriVertex staging[4];
+    BifrostMtx4x4 pos_stack[BIFROST_MV_STACK_DEPTH];
+    BifrostMtx3x3 vec_stack[BIFROST_MV_STACK_DEPTH];
 } BifrostGxState;
 
 /* =========================================================================

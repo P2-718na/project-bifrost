@@ -87,10 +87,10 @@
  *                              (bit 0 = PSC, bit 4 = PPF, bit 5 = P3D)
  *     0x0012CB80             : PDC VSync state (+0x10 = PDC0 cnt, +0x14 = PDC1 cnt; polled by
  *                              0x00106480 nngxWaitVSync between swap_hook and 0x00127324)
- *   0x0012F000 .. 0x00136FFF : Bifrost Stage 4 renderer cave (32 KB max currently;
- *                              copied from unused .rodata 0x00394000 & flushed via svc 0x7A
- *                              by boot helper 0x00302728; .rodata 0x00394000..0x003CD374 has
- *                              228 KB of unmapped outer DsFatalError bitmaps for 64 KB+ growth)
+ *   0x0012F000 .. 0x0013EFFF : Bifrost Stage 4 renderer cave (64 KB max;
+ *                              copied from unused .rodata 0x00394000..0x003A3FFF & flushed
+ *                              via svc 0x7A by boot helper 0x00302728; well inside the 512 KB
+ *                              0x00100000..0x0017FFFF code bank and 167 KB below 0x003CDE88)
  *
  *   0x00200000 .. 0x002FFFFF : 1 MB CPU-cached AXI WRAM, boot-zeroed at
  *                              0x00300142 and unused by TwlBg_n3ds at runtime:
@@ -174,7 +174,7 @@ static void twlbg_outer_boot_init(void) {
     /* 0x00300166: originally svc 0x7A (0x003053E0).
      * Patched by tools/twlbg_tool.py -> bl 0x00302728:
      *   1) svc 0x7A(0x00100000, 0x00030000)
-     *   2) copy .rodata 0x00394000 -> 0x0012F000 (aligned_len <= 0x8000)
+     *   2) copy .rodata 0x00394000 -> 0x0012F000 (aligned_len <= 0x10000)
      *   3) svc 0x7A(0x0012F000, aligned_len)
      */
 

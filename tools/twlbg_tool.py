@@ -60,7 +60,7 @@ STAGE4_BOOT_HELPER_VA = 0x00302728
 STAGE4_SVC7A_STUB_VA = 0x003053E0
 STAGE4_RODATA_SRC_VA = 0x00394000
 STAGE4_RUNTIME_DST_VA = 0x0012F000
-STAGE4_MAX_BYTES = 0x8000  # 32 KB
+STAGE4_MAX_BYTES = 0x10000  # 64 KB (0x0012F000..0x0013EFFF, from .rodata 0x00394000..0x003A3FFF)
 STAGE4_SWAP_CALLSITE_VA = 0x00106090
 STAGE4_SWAP_FILE_VA = 0x003250D0
 STAGE4_SWAP_STOCK_BYTES = bytes.fromhex("02f016fc")  # bl 0x001088C0
@@ -654,7 +654,7 @@ def embed_stage4_renderer(
     text_va: int = 0x00300000,
 ) -> Tuple[bytes, dict]:
     """
-    Embeds a compiled freestanding ARM11 C renderer (<= 32 KB, linked at
+    Embeds a compiled freestanding ARM11 C renderer (<= 64 KB, linked at
     0x0012F000) inside N3DS TwlBg .rodata (0x00394000), installs a 48-byte
     Thumb-1 boot copy + svc 0x7A helper at 0x00302728, hooks the boot svc 0x7A
     callsite at 0x00300166, and hooks Top/Bottom swap at inner 0x00106090

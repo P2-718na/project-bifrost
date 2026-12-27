@@ -12,7 +12,7 @@ VSH_SRC   := ../ctr_harness/source/vshader.v.pica
 VSH_BIN   := $(BUILD_DIR)/vshader.shbin
 VSH_HDR   := $(BUILD_DIR)/vshader_pica.h
 OBJS      := $(BUILD_DIR)/stage4_renderer.o $(BUILD_DIR)/bifrost_protocol.o $(BUILD_DIR)/bifrost_gxfifo.o $(BUILD_DIR)/bifrost_texture.o $(BUILD_DIR)/bifrost_dl_cache.o
-MAX_BYTES := 32768
+MAX_BYTES := 65536
 
 CFLAGS_THUMB_OS := -mcpu=mpcore -mthumb -mthumb-interwork -mfpu=vfp -mfloat-abi=softfp -Os -ffreestanding -nostdlib -fno-builtin \
                    -ffunction-sections -fdata-sections -Wall -Wextra -Werror \

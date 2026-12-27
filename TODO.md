@@ -167,6 +167,9 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - Support continuous 16–64 KB overworld chunk streaming (*Castelia City*, *Skyarrow Bridge*) via LRU texture/VBO eviction.
 - [ ] **`TWLSDK` & Inline Register Support**:
   - Support DSi-Enhanced (`TWLSDK`) resident-ARM9 hooks across overlay reloads, inline `0x04000400..0x040005FF` scanning, and per-game profiles (400×240 vs. 320×240, dual-screen 30 FPS 3D).
+- [ ] **Bandwidth Expansion Options (Future / Last-Resort Only if Needed for Heavy Streaming Games)**:
+  - **Step 1 (Single-Screen)**: Raise `BFR1` max payload from `65,535 B` (`uint16_t`, ~140 rows) to full `~90 KB/frame` (all 192 rows of `VRAM_A`, **+40%** raw capacity), plus optional lightweight ARM9 LZ4/RLE on `TEX_DELTA`/`DL_DEF` bursts.
+  - **Step 2 (Dual-Screen Last Resort — Dual-Channel `LGYFB1` + `LGYFB0`)**: Once Bifröst renders *both* 3DS screens (mirroring Engine B's light 2D UI via compact BG/OAM deltas), repurpose Engine B's Bottom-Screen LCD bus (`LGYFB0`) using a 1:1 `256×192` **15-bit Direct Color Bitmap `BG2`** in `VRAM_C` (since Engine B has no `MODE_FB` LCDC mode) to gain a second `92 KB/frame` tunnel (**~184 KB/frame ≈ 11 MB/s combined**), trading off `VRAM_C` mirroring in Extended RAM and extra VBlank unpack time on ARM11.
 
 ### Phase 6 — True Stereoscopic 3D Output (Parallax Barrier Top Screen)
 - [ ] **Stereo `PDC0` & Parallax Barrier Bring-Up**:

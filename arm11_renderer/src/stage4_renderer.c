@@ -61,9 +61,12 @@
  *                 drift in phase, post-frame work MUST be bounded against DS VBlank! */
 #define TWLBG_SVC_WAIT_SYNC1_ARM       0x00110A88u /* svc 0x24 */
 #define TWLBG_SVC_GET_TICK_ARM         0x00112030u /* svc 0x28 */
+#define TWLBG_VSYNC_YIELD_THUMB        0x001088D1u /* 0x001088D0 -> 0x001093AC: svcSleepThread(0LL) */
 #define TWLBG_POST_FRAME_CB_PTR        0x00127324u
 #define TWLBG_LGY_EVENT_PTR_VA         0x0012A4B4u
 #define TWLBG_LGY_WAKE_TICK_VA         0x0012A4B8u
+#define TWLBG_PDC_VSYNC_CNT0_VA        0x0012CB90u /* 0x0012CB80 + 0x10 (PDC0 Top VSync counter) */
+#define TWLBG_PDC_VSYNC_CNT1_VA        0x0012CB94u /* 0x0012CB80 + 0x14 (PDC1 Bot VSync counter) */
 
 #define TEX_BAND_SCRATCH_VA            0x002FB000u /* 16 KB cached AXI WRAM (up to 512x8 RGBA8) */
 #define TEX_BAND_SCRATCH_BYTES         0x00004000u
@@ -71,18 +74,21 @@
 
 /* Hardware-verified ceilings on physical New 3DS (268,111,856 Hz Core 0, 1 DS frame = 4,481,520 ticks = 16.715 ms):
  *   - bifrost_swap_hook (0x00106090 VBlank): 2.50 ms max scroll-free (SwPeak measured 0.57 ms)
- *   - DS-anchored post-frame deadlines (measured from TwlBg's DS LGYFB wakeup tick 0x0012A4B8):
- *       * Soft slice cutoff : 14.50 ms (leaves 2.21 ms before next DS VBlank; also used for DL_DEF)
- *       * Light draw cutoff : 13.50 ms (leaves 3.21 ms before next DS VBlank for <= 1024 verts)
- *       * Heavy draw cutoff : 12.80 ms (leaves 3.91 ms before next DS VBlank for > 1024 verts)
- *       * Plus instant 0-us yield whenever lgyfb_event is already signaled! */
+ *   - bifrost_vsync_hook (0x00103E18 pre-VSync): runs AFTER LGYFB service (0x001054DC) +
+ *     svcClearEvent (0x00103DF2) at t ~= 2.2 ms, utilizing the 3DS LCD VSync wait idle period
+ *     so rendering NEVER stalls when 3DS VSync lands late (14.5..19 ms) in the DS frame!
+ *   - bifrost_post_frame_cb (0x00127324 post-VSync): opportunistic 2.50 ms bonus slice only
+ *     when unfinished multi-slice work remains and 3DS VSync woke early (< 11.00 ms). */
 #define SWAP_BUDGET_WARN_TICKS              670280u     /* 2.50 ms @ 268,111,856 Hz */
 #define CB_BUDGET_WARN_TICKS                1608671u    /* 6.00 ms @ 268,111,856 Hz */
 #define DS_FRAME_SOFT_DEADLINE_TICKS        3887622u    /* 14.50 ms from DS LGYFB wakeup */
 #define DS_FRAME_DRAW_LIGHT_DEADLINE_TICKS  3619510u    /* 13.50 ms from DS LGYFB wakeup */
 #define DS_FRAME_DRAW_HEAVY_DEADLINE_TICKS  3431832u    /* 12.80 ms from DS LGYFB wakeup */
-#define SLICE_SOFT_BUDGET_TICKS             1072447u    /* 4.00 ms per callback */
-#define SLICE_DL_GUARD_TICKS                857958u     /* 3.20 ms per callback */
+#define DS_FRAME_BONUS_SOFT_DEADLINE_TICKS  2949230u    /* 11.00 ms for post-VSync bonus slice */
+#define DS_FRAME_BONUS_DRAW_DEADLINE_TICKS  2681119u    /* 10.00 ms for post-VSync bonus draw */
+#define SLICE_SOFT_BUDGET_TICKS             1072447u    /* 4.00 ms primary pre-VSync slice */
+#define SLICE_BONUS_BUDGET_TICKS            670280u     /* 2.50 ms bonus post-VSync slice */
+#define SLICE_DL_GUARD_TICKS                857958u     /* 3.20 ms per primary callback */
 #define SLICE_DRAW_HEAVY_GUARD_TICKS        482601u     /* 1.80 ms per callback (nverts > 1024) */
 #define SLICE_DRAW_LIGHT_GUARD_TICKS        750713u     /* 2.80 ms per callback (nverts <= 1024) */
 
@@ -320,6 +326,7 @@ typedef struct {
     uint8_t  rx_staged;
     uint8_t  ingest_active;
     uint8_t  ingest_sub_type;
+    uint8_t  pre_vsync_ran;
     uint32_t ingest_prev_flags;
     uint32_t ingest_gx_rx;
     size_t   ingest_top_off;
@@ -1297,7 +1304,10 @@ static bool step_ingest_staged_packet(
     BifrostTexMemory *tex_mem,
     BifrostDlCache *dl_cache,
     uint32_t t_cb_start,
-    uint32_t t_ds_anchor
+    uint32_t t_ds_anchor,
+    uint32_t slice_soft_budget,
+    uint32_t slice_dl_guard,
+    uint32_t ds_soft_deadline
 ) {
     const uint8_t *pay = (const uint8_t *)BFR1_DECODE_TEMP_VA;
     const size_t total_len = (size_t)ps->rx_hdr.payload_len;
@@ -1350,8 +1360,9 @@ static bool step_ingest_staged_packet(
         if (ps->ingest_sub_type == BIFROST_PKT_TEX_DELTA) {
             while (ps->ingest_sub_cursor < ps->ingest_sub_len) {
                 uint32_t now = get_sys_tick32();
-                if ((now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
-                    (records_this_call > 0u && (now - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS)) {
+                if ((now - t_ds_anchor) >= ds_soft_deadline ||
+                    (records_this_call > 0u && (now - t_cb_start) >= slice_soft_budget) ||
+                    lgyfb_ready_now()) {
                     return false;
                 }
                 int rc = bifrost_tex_apply_delta_step(
@@ -1372,8 +1383,8 @@ static bool step_ingest_staged_packet(
         } else if (ps->ingest_sub_type == BIFROST_PKT_DL_DEF) {
             while (ps->ingest_sub_cursor < ps->ingest_sub_len) {
                 uint32_t now = get_sys_tick32();
-                if ((now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
-                    (records_this_call > 0u && (now - t_cb_start) >= SLICE_DL_GUARD_TICKS) ||
+                if ((now - t_ds_anchor) >= ds_soft_deadline ||
+                    (records_this_call > 0u && (now - t_cb_start) >= slice_dl_guard) ||
                     lgyfb_ready_now()) {
                     return false;
                 }
@@ -1462,15 +1473,15 @@ static uint32_t alloc_vram(uint32_t wrapper_va, uint32_t size) {
  * Raw LGYFB1 BFR1 Morton unpack stays in bifrost_swap_hook (before svcClearEvent);
  * this callback verifies CRC-16, applies TEX_DELTA / DL_DEF / GXFIFO staging,
  * and runs the 3-stage cooperative time-sliced renderer under a 4.0 ms soft budget. */
-static void bifrost_post_frame_cb(void) {
+/* Shared cooperative time-sliced render worker:
+ *   - is_pre_vsync == 1: primary 4.0 ms slice called from bifrost_vsync_hook (0x00103E18)
+ *     at t ~= 2.2 ms after DS VBlank (right after LGYFB service + svcClearEvent, BEFORE
+ *     3DS LCD VSync wait), guaranteeing every DS frame gets processed regardless of VSync phase.
+ *   - is_pre_vsync == 0: opportunistic 2.5 ms bonus slice called from bifrost_post_frame_cb
+ *     (0x00127324) AFTER 3DS LCD VSync only when multi-slice work remains and VSync woke early. */
+static void bifrost_run_render_slice(int is_pre_vsync) {
     BifrostStage4Telemetry *t = TELEM;
     BifrostPipeState *ps = PIPE_STATE;
-    uint32_t self_va = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
-    if (ps->orig_post_cb != 0u && ps->orig_post_cb != self_va) {
-        ((twlbg_post_cb_fn_t)ps->orig_post_cb)();
-    }
-
-    ps->cb_calls = ps->cb_calls + 1u;
 
     uint32_t bad = 0u;
     if (!t->initialized)         bad |= (1u << 0u);
@@ -1480,29 +1491,48 @@ static void bifrost_post_frame_cb(void) {
     if (t->cmd_max_words < 256u) bad |= (1u << 4u);
     if (t->vbo_va == 0u)         bad |= (1u << 5u);
     if (bad != 0u) {
-        t->probe_last_ticks = 0xE1000000u | bad;
+        if (is_pre_vsync) {
+            t->probe_last_ticks = 0xE1000000u | bad;
+        }
         return;
     }
 
-    uint32_t t_cb_start  = get_sys_tick32();
-    uint32_t t_ds_anchor = get_ds_frame_anchor_tick(ps);
-
-    /* Guard against 3DS LCD VSync (0x00106480) waking up late in the 16.715 ms DS frame
-     * or AFTER the next DS LGYFB frame has already signaled: return immediately in ~0 us
-     * (matching stock 0x00101095 bx lr) so TwlBg services LGYFB0/LGYFB1 inside DS VBlank. */
     bool has_pending_work = ps->rx_staged || ps->ingest_active ||
                             (t->bfr1_hold > 0u && t->last_payload_len >= 4u &&
                              (ps->stage != PIPE_STAGE_IDLE || ps->gx_pending ||
                               !ps->has_rendered_frame || t->last_flags != ps->render_flags));
-    bool ds_over = ((t_cb_start - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS);
+    if (!is_pre_vsync && !has_pending_work) {
+        return;
+    }
+
+    ps->cb_calls = ps->cb_calls + 1u;
+
+    uint32_t t_cb_start  = get_sys_tick32();
+    uint32_t t_ds_anchor = get_ds_frame_anchor_tick(ps);
+
+    const uint32_t ds_soft_deadline = is_pre_vsync
+        ? DS_FRAME_SOFT_DEADLINE_TICKS
+        : DS_FRAME_BONUS_SOFT_DEADLINE_TICKS;
+    const uint32_t slice_budget = is_pre_vsync
+        ? SLICE_SOFT_BUDGET_TICKS
+        : SLICE_BONUS_BUDGET_TICKS;
+    const uint32_t slice_dl_guard = is_pre_vsync
+        ? SLICE_DL_GUARD_TICKS
+        : SLICE_BONUS_BUDGET_TICKS;
+
+    bool ds_over = ((t_cb_start - t_ds_anchor) >= ds_soft_deadline);
     bool lgy_rdy = lgyfb_ready_now();
     if (ds_over || lgy_rdy) {
-        if (has_pending_work) {
+        if (has_pending_work && !ps->pre_vsync_ran) {
             t->late_vsync_skips = t->late_vsync_skips + 1u;
             ps->late_skip_hold  = 120u;
             mark_stage_postcode(ds_over ? 8u : 9u);
         }
         return;
+    }
+
+    if (is_pre_vsync) {
+        ps->pre_vsync_ran = 1u;
     }
 
     int did_work = 0;
@@ -1558,7 +1588,9 @@ static void bifrost_post_frame_cb(void) {
 
     if (ps->ingest_active) {
         did_work = 1;
-        if (!step_ingest_staged_packet(ps, t, tex_mem, dl_cache, t_cb_start, t_ds_anchor)) {
+        if (!step_ingest_staged_packet(
+                ps, t, tex_mem, dl_cache, t_cb_start, t_ds_anchor,
+                slice_budget, slice_dl_guard, ds_soft_deadline)) {
             mark_stage_postcode(10u);
             t->probe_slice_yields = t->probe_slice_yields + 1u;
             goto done_telemetry;
@@ -1623,11 +1655,13 @@ static void bifrost_post_frame_cb(void) {
 
         if (ps->stage == PIPE_STAGE_GXFIFO) {
             uint32_t now = get_sys_tick32();
-            bool gx_cb_over = ((now - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS);
+            bool gx_cb_over = ((now - t_cb_start) >= slice_budget);
             if (gx_cb_over ||
-                (now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
+                (now - t_ds_anchor) >= ds_soft_deadline ||
                 lgyfb_ready_now()) {
-                mark_stage_postcode(gx_cb_over ? 4u : 8u);
+                if (gx_cb_over || !ps->pre_vsync_ran) {
+                    mark_stage_postcode(gx_cb_over ? 4u : 8u);
+                }
                 t->probe_slice_yields = t->probe_slice_yields + 1u;
                 goto done_telemetry;
             }
@@ -1635,9 +1669,9 @@ static void bifrost_post_frame_cb(void) {
             mark_stage_postcode(1u);
             BifrostYieldCtx yc = {
                 t_cb_start,
-                SLICE_SOFT_BUDGET_TICKS,
+                slice_budget,
                 t_ds_anchor,
-                DS_FRAME_SOFT_DEADLINE_TICKS
+                ds_soft_deadline
             };
             bool done = bifrost_gx_execute_batched_cached_sliced(
                 gx, (const uint32_t *)BFR1_PAYLOAD_SCRATCH_VA, ps->render_payload_len >> 2u,
@@ -1691,8 +1725,8 @@ static void bifrost_post_frame_cb(void) {
                     size_t b = ps->tex_idx;
                     if (!ps->tex_uploading) {
                         uint32_t now = get_sys_tick32();
-                        if ((now - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS ||
-                            (now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
+                        if ((now - t_cb_start) >= slice_budget ||
+                            (now - t_ds_anchor) >= ds_soft_deadline ||
                             lgyfb_ready_now()) {
                             t->probe_slice_yields = t->probe_slice_yields + 1u;
                             goto done_telemetry;
@@ -1733,8 +1767,8 @@ static void bifrost_post_frame_cb(void) {
                     bool band_failed = false;
                     while (ps->tex_y0 < ps->tex_h) {
                         uint32_t now = get_sys_tick32();
-                        if ((now - t_cb_start) >= SLICE_SOFT_BUDGET_TICKS ||
-                            (now - t_ds_anchor) >= DS_FRAME_SOFT_DEADLINE_TICKS ||
+                        if ((now - t_cb_start) >= slice_budget ||
+                            (now - t_ds_anchor) >= ds_soft_deadline ||
                             lgyfb_ready_now()) {
                             t->probe_slice_yields = t->probe_slice_yields + 1u;
                             goto done_telemetry;
@@ -1805,17 +1839,24 @@ static void bifrost_post_frame_cb(void) {
             uint32_t draw_guard = (ps->nverts > 1024u)
                 ? SLICE_DRAW_HEAVY_GUARD_TICKS
                 : SLICE_DRAW_LIGHT_GUARD_TICKS;
-            uint32_t draw_ds_deadline = (ps->nverts > 1024u)
-                ? DS_FRAME_DRAW_HEAVY_DEADLINE_TICKS
-                : DS_FRAME_DRAW_LIGHT_DEADLINE_TICKS;
+            if (!is_pre_vsync && draw_guard > SLICE_BONUS_BUDGET_TICKS) {
+                draw_guard = SLICE_BONUS_BUDGET_TICKS;
+            }
+            uint32_t draw_ds_deadline = is_pre_vsync
+                ? ((ps->nverts > 1024u)
+                    ? DS_FRAME_DRAW_HEAVY_DEADLINE_TICKS
+                    : DS_FRAME_DRAW_LIGHT_DEADLINE_TICKS)
+                : DS_FRAME_BONUS_DRAW_DEADLINE_TICKS;
             uint32_t now = get_sys_tick32();
             bool draw_ds_late = ((now - t_ds_anchor) >= draw_ds_deadline) ||
                                 lgyfb_ready_now();
             if (draw_ds_late || (now - t_cb_start) >= draw_guard) {
                 if (draw_ds_late) {
-                    t->late_vsync_skips = t->late_vsync_skips + 1u;
-                    ps->late_skip_hold  = 120u;
-                    mark_stage_postcode(3u);
+                    if (is_pre_vsync) {
+                        t->late_vsync_skips = t->late_vsync_skips + 1u;
+                        ps->late_skip_hold  = 120u;
+                        mark_stage_postcode(3u);
+                    }
                 } else {
                     mark_stage_postcode(4u);
                 }
@@ -1834,7 +1875,7 @@ static void bifrost_post_frame_cb(void) {
     }
 
 done_telemetry:
-    {
+    if (did_work || is_pre_vsync) {
         uint32_t t_cb_end = get_sys_tick32();
         uint32_t cb_ticks = t_cb_end - t_cb_start;
         t->probe_last_ticks = cb_ticks;
@@ -1853,7 +1894,57 @@ done_telemetry:
     }
 }
 
-__attribute__((section(".text.entry")))
+static void bifrost_post_frame_cb(void) {
+    BifrostPipeState *ps = PIPE_STATE;
+    uint32_t self_va = (uint32_t)(uintptr_t)&bifrost_post_frame_cb;
+    if (ps->orig_post_cb != 0u && ps->orig_post_cb != self_va) {
+        ((twlbg_post_cb_fn_t)ps->orig_post_cb)();
+    }
+    bifrost_run_render_slice(0);
+}
+
+/* 16-byte ARM32 Dual-Entry Vector Table at 0x0012F000 (.text.entry):
+ *   0x0012F000 : Thumb BLX target from 0x00106090 (nngxSwapBuffers) -> bifrost_swap_hook
+ *   0x0012F004 : Thumb BLX target from 0x00103E18 (nngxWaitVSync)   -> bifrost_vsync_hook
+ * Preserves r0..r3, r12, sp, lr untouched and interworks cleanly to Thumb (+1 bit). */
+__asm__(
+    ".section .text.entry, \"ax\", %progbits\n"
+    ".arm\n"
+    ".align 2\n"
+    ".global bifrost_entry_vectors\n"
+    "bifrost_entry_vectors:\n"
+    "    ldr pc, 1f\n"
+    "    ldr pc, 2f\n"
+    "1:  .word bifrost_swap_hook\n"
+    "2:  .word bifrost_vsync_hook\n"
+    ".thumb\n"
+);
+
+/* Hooked at TwlBg_n3ds inner 0x00103E18 (replacing `bl 0x00106480` nngxWaitVSync),
+ * right after 0x001054DC (LGYFB VBlank service) and 0x00103DF2 (svcClearEvent). */
+void bifrost_vsync_hook(uint32_t wait_mode) {
+    volatile uint32_t *p_cnt0 = (volatile uint32_t *)TWLBG_PDC_VSYNC_CNT0_VA;
+    volatile uint32_t *p_cnt1 = (volatile uint32_t *)TWLBG_PDC_VSYNC_CNT1_VA;
+    uint32_t snap0 = *p_cnt0;
+    uint32_t snap1 = *p_cnt1;
+
+    bifrost_run_render_slice(1);
+
+    uint32_t sel = wait_mode - 0x0400u;
+    for (;;) {
+        if (sel == 0u) {
+            if (*p_cnt0 != snap0) break;
+        } else if (sel == 1u) {
+            if (*p_cnt1 != snap1) break;
+        } else if (sel == 2u) {
+            if (*p_cnt0 != snap0 && *p_cnt1 != snap1) break;
+        } else {
+            break;
+        }
+        ((twlbg_post_cb_fn_t)TWLBG_VSYNC_YIELD_THUMB)();
+    }
+}
+
 void bifrost_swap_hook(
     uint32_t screen,
     uint32_t buf_idx,
@@ -1991,6 +2082,7 @@ void bifrost_swap_hook(
 
         uint32_t t_swap_start = get_sys_tick32();
         ps->last_swap_start_tick = t_swap_start;
+        ps->pre_vsync_ran        = 0u;
 
         if (ps->late_skip_hold > 0u) {
             ps->late_skip_hold = ps->late_skip_hold - 1u;

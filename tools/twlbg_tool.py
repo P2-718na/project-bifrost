@@ -60,10 +60,14 @@ STAGE4_BOOT_HELPER_VA = 0x00302728
 STAGE4_SVC7A_STUB_VA = 0x003053E0
 STAGE4_RODATA_SRC_VA = 0x00394000
 STAGE4_RUNTIME_DST_VA = 0x0012F000
+STAGE4_VSYNC_ENTRY_VA = 0x0012F004
 STAGE4_MAX_BYTES = 0x10000  # 64 KB (0x0012F000..0x0013EFFF, from .rodata 0x00394000..0x003A3FFF)
 STAGE4_SWAP_CALLSITE_VA = 0x00106090
 STAGE4_SWAP_FILE_VA = 0x003250D0
 STAGE4_SWAP_STOCK_BYTES = bytes.fromhex("02f016fc")  # bl 0x001088C0
+STAGE4_VSYNC_CALLSITE_VA = 0x00103E18
+STAGE4_VSYNC_FILE_VA = 0x00322E58
+STAGE4_VSYNC_STOCK_BYTES = bytes.fromhex("02f032fb")  # bl 0x00106480
 # Thumb-1 user-mode L1 D-cache eviction sweep for RTCom CMD 0x42 (6 bytes, keeping trailing b.n):
 #   3b20 : subs r3, #32          (r3 enters as 0x4200 = 528 * 32 when param_byte == 0x00)
 #   58c1 : ldr  r1, [r0, r3]     (reads 16,896 B at [0x0010060C + r3], does not alter Z flag)
@@ -635,12 +639,19 @@ def encode_thumb_blx(src_va: int, dst_va: int) -> bytes:
 def is_stage4_renderer_embedded(decomp: bytes, text_va: int = 0x00300000) -> Optional[int]:
     boot_off = STAGE4_BOOT_CALLSITE_VA - text_va
     swap_off = STAGE4_SWAP_FILE_VA - text_va
+    vsync_off = STAGE4_VSYNC_FILE_VA - text_va
     helper_off = STAGE4_BOOT_HELPER_VA - text_va
-    if swap_off + 4 > len(decomp) or helper_off + 48 > len(decomp):
+    if swap_off + 4 > len(decomp) or vsync_off + 4 > len(decomp) or helper_off + 48 > len(decomp):
         return None
     if bytes(decomp[boot_off : boot_off + 4]) != encode_thumb_bl(STAGE4_BOOT_CALLSITE_VA, STAGE4_BOOT_HELPER_VA):
         return None
-    if bytes(decomp[swap_off : swap_off + 4]) != encode_thumb_bl(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA):
+    swap_bytes = bytes(decomp[swap_off : swap_off + 4])
+    expect_swap_blx = encode_thumb_blx(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA)
+    expect_swap_bl = encode_thumb_bl(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA)
+    if swap_bytes == expect_swap_blx:
+        if bytes(decomp[vsync_off : vsync_off + 4]) != encode_thumb_blx(STAGE4_VSYNC_CALLSITE_VA, STAGE4_VSYNC_ENTRY_VA):
+            return None
+    elif swap_bytes != expect_swap_bl:
         return None
     dst, src, length = struct.unpack_from("<III", decomp, helper_off + 0x24)
     if dst == STAGE4_RUNTIME_DST_VA and src == STAGE4_RODATA_SRC_VA and 0 < length <= STAGE4_MAX_BYTES:
@@ -655,10 +666,11 @@ def embed_stage4_renderer(
 ) -> Tuple[bytes, dict]:
     """
     Embeds a compiled freestanding ARM11 C renderer (<= 64 KB, linked at
-    0x0012F000) inside N3DS TwlBg .rodata (0x00394000), installs a 48-byte
-    Thumb-1 boot copy + svc 0x7A helper at 0x00302728, hooks the boot svc 0x7A
-    callsite at 0x00300166, and hooks Top/Bottom swap at inner 0x00106090
-    (file 0x003250D0) -> 0x0012F000.
+    0x0012F000 with dual ARM32 entry vectors at +0x00/+0x04) inside N3DS TwlBg
+    .rodata (0x00394000), installs a 48-byte Thumb-1 boot copy + svc 0x7A helper
+    at 0x00302728, hooks the boot svc 0x7A callsite at 0x00300166, hooks
+    Top/Bottom swap at inner 0x00106090 -> BLX 0x0012F000, and hooks pre-VSync
+    wait at inner 0x00103E18 -> BLX 0x0012F004.
     """
     if len(renderer_bytes) == 0 or len(renderer_bytes) > STAGE4_MAX_BYTES:
         raise ValueError(
@@ -671,6 +683,7 @@ def embed_stage4_renderer(
     buf = bytearray(decomp)
     boot_off = STAGE4_BOOT_CALLSITE_VA - text_va
     swap_off = STAGE4_SWAP_FILE_VA - text_va
+    vsync_off = STAGE4_VSYNC_FILE_VA - text_va
     helper_off = STAGE4_BOOT_HELPER_VA - text_va
     rodata_off = STAGE4_RODATA_SRC_VA - text_va
 
@@ -684,6 +697,12 @@ def embed_stage4_renderer(
             f"Unexpected bytes at swap callsite 0x{STAGE4_SWAP_CALLSITE_VA:08X} "
             f"(file 0x{STAGE4_SWAP_FILE_VA:08X}): "
             f"{bytes(buf[swap_off : swap_off + 4]).hex()} (expected {STAGE4_SWAP_STOCK_BYTES.hex()})."
+        )
+    if bytes(buf[vsync_off : vsync_off + 4]) != STAGE4_VSYNC_STOCK_BYTES:
+        raise ValueError(
+            f"Unexpected bytes at vsync callsite 0x{STAGE4_VSYNC_CALLSITE_VA:08X} "
+            f"(file 0x{STAGE4_VSYNC_FILE_VA:08X}): "
+            f"{bytes(buf[vsync_off : vsync_off + 4]).hex()} (expected {STAGE4_VSYNC_STOCK_BYTES.hex()})."
         )
     if rodata_off + aligned_len > len(buf):
         raise ValueError("Renderer payload exceeds .rodata bounds.")
@@ -723,8 +742,9 @@ def embed_stage4_renderer(
     # 3. Patch boot svc 0x7A callsite (0x00300166 -> bl 0x00302728)
     buf[boot_off : boot_off + 4] = encode_thumb_bl(STAGE4_BOOT_CALLSITE_VA, STAGE4_BOOT_HELPER_VA)
 
-    # 4. Patch swap callsite (inner 0x00106090 -> bl 0x0012F000)
-    buf[swap_off : swap_off + 4] = encode_thumb_bl(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA)
+    # 4. Patch swap callsite (inner 0x00106090 -> blx 0x0012F000) & pre-VSync callsite (0x00103E18 -> blx 0x0012F004)
+    buf[swap_off : swap_off + 4] = encode_thumb_blx(STAGE4_SWAP_CALLSITE_VA, STAGE4_RUNTIME_DST_VA)
+    buf[vsync_off : vsync_off + 4] = encode_thumb_blx(STAGE4_VSYNC_CALLSITE_VA, STAGE4_VSYNC_ENTRY_VA)
 
     return bytes(buf), {
         "boot_callsite_va": STAGE4_BOOT_CALLSITE_VA,
@@ -732,6 +752,8 @@ def embed_stage4_renderer(
         "rodata_src_va": STAGE4_RODATA_SRC_VA,
         "runtime_dst_va": STAGE4_RUNTIME_DST_VA,
         "swap_callsite_va": STAGE4_SWAP_CALLSITE_VA,
+        "vsync_callsite_va": STAGE4_VSYNC_CALLSITE_VA,
+        "vsync_entry_va": STAGE4_VSYNC_ENTRY_VA,
         "renderer_size": len(renderer_bytes),
         "aligned_size": aligned_len,
     }
@@ -979,7 +1001,8 @@ def cmd_embed_inner(args):
             f"[*] Embedded Stage 4 renderer {rinfo['renderer_size']} B "
             f"(aligned 0x{rinfo['aligned_size']:X}) at .rodata 0x{rinfo['rodata_src_va']:08X} -> "
             f"runtime 0x{rinfo['runtime_dst_va']:08X}; boot helper 0x{rinfo['boot_helper_va']:08X} "
-            f"(from 0x{rinfo['boot_callsite_va']:08X}), swap hook 0x{rinfo['swap_callsite_va']:08X}"
+            f"(from 0x{rinfo['boot_callsite_va']:08X}), swap hook 0x{rinfo['swap_callsite_va']:08X}, "
+            f"vsync hook 0x{rinfo['vsync_callsite_va']:08X}"
         )
 
     print(f"[*] Recompressing 0x{len(patched_decomp):X} bytes (prefix 0x{prefix:X}) & verifying BLZ safety...")

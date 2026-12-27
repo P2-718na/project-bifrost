@@ -1,4 +1,4 @@
-ENTRY(bifrost_swap_hook)
+ENTRY(bifrost_entry_vectors)
 
 SECTIONS
 {

@@ -265,17 +265,27 @@ static void twlbg_main_loop_iteration(void *ctx) { /* 0x00111DC0 */
 }
 
 /* ============================================================================
- * 6. Routine 3 — nngxSwapBuffers (0x00105F78) & Bifrost Hook (0x00106090)
+ * 6. Routine 3 — Dual Bifrost Hooks: Swap (0x00106090) & Pre-VSync (0x00103E18)
  * ============================================================================
- * [PROVEN] Invoked after glFlush + nngxWaitCmdlistDone, right before PDC0/PDC1
- * buffer flip.
+ * 16-byte ARM32 dual-entry vector table at 0x0012F000 (.text.entry):
+ *   0x0012F000 : ldr pc, [pc, #0] -> bifrost_swap_hook  (Thumb +1)
+ *   0x0012F004 : ldr pc, [pc, #0] -> bifrost_vsync_hook (Thumb +1)
  *
- * Hook patch at 0x00106090 (file 0x003250D0):
- *   stock : bl 0x001088C0  (bytes: 02 f0 16 fc)
- *   patch : bl 0x0012F000  (bifrost_swap_hook in arm11_renderer.bin)
+ * Hook 1 — 0x00106090 (file 0x003250D0, inside nngxSwapBuffers 0x00105F78):
+ *   stock : bl  0x001088C0  (bytes: 02 f0 16 fc)
+ *   patch : blx 0x0012F000  (bytes: 28 f0 b6 ef)
+ *   Screen 0 (Top Screen) unpacks LGYFB1 BFR1 + DisplayTransfers color_va -> left_fb.
  *
- * Screen 0 (Top Screen) is intercepted by Bifrost; screen != 0 (Bottom Screen)
- * passes straight through untouched.
+ * Hook 2 — 0x00103E18 (file 0x00322E58, inside twlbg_render_and_present_frame 0x00103D10,
+ *          AFTER 0x001054DC LGYFB VBlank service and 0x00103DF2 svcClearEvent):
+ *   stock : bl  0x00106480  (bytes: 02 f0 32 fb)
+ *   patch : blx 0x0012F004  (bytes: 2b f0 f4 e8)
+ *   [PROVEN] Stock 0x00106480 snapshots PDC0/PDC1 VSync counters (0x0012CB90/94)
+ *   and spin-sleeps via 0x001088D0 -> 0x001093AC (svcSleepThread(0LL)).
+ *   bifrost_vsync_hook snapshots 0x0012CB90/94 first at t ~= 2.2 ms, executes
+ *   our primary 4.0 ms cooperative render slice inside the idle VSync wait
+ *   (eliminating the post-VSync Late-VSync Trap / periodic RED framelag), and
+ *   then completes any remaining PDC0/PDC1 VSync wait.
  *
  * Stereo note [PROVEN in disassembly]:
  *   At 0x00106050, format |= 0x20 enables stereo PDC0 output when the 3DS

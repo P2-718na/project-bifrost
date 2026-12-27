@@ -424,6 +424,13 @@ static inline uint32_t get_sys_tick32(void) {
     return (uint32_t)((twlbg_svc_get_tick_fn_t)TWLBG_SVC_GET_TICK_ARM)();
 }
 
+/* Yields Core 0 via TwlBg_n3ds 0x001088D0 -> 0x001093AC -> svcSleepThread(0LL)
+ * so LGYFB / PDC / GX IRQ worker threads are never starved across DS Scanline 0
+ * (t = 4.51 ms) or during active scanout. */
+static inline void yield_core0(void) {
+    ((twlbg_post_cb_fn_t)TWLBG_VSYNC_YIELD_THUMB)();
+}
+
 /* Non-consuming poll of TwlBg_n3ds's sticky LGYFB ready event (*(u32*)(*(u32*)0x0012A4B4)).
  * Returns true if the next DS frame has ALREADY arrived while 0x00106480 waited for 3DS VSync. */
 static inline bool lgyfb_ready_now(void) {
@@ -457,6 +464,7 @@ typedef struct {
 
 static bool pipe_should_yield(void *user) {
     const BifrostYieldCtx *yc = (const BifrostYieldCtx *)user;
+    yield_core0();
     uint32_t now = get_sys_tick32();
     return ((now - yc->cb_start_tick) >= yc->cb_budget_ticks) ||
            ((now - yc->ds_anchor_tick) >= yc->ds_deadline_ticks);
@@ -651,9 +659,12 @@ static void load_pica_tilted_projection(uint32_t out_u32[4][4], const float gl_r
     }
 }
 
-static inline uint32_t wait_gx_bit_clear(uint32_t bit_mask) {
+static uint32_t wait_gx_bit_clear(uint32_t bit_mask, int allow_yield) {
     uint32_t guard = HW_WAIT_TIMEOUT;
     while ((TWLBG_GX_BUSY_MASK & bit_mask) != 0u && --guard > 0u) {
+        if (allow_yield && (guard & 255u) == 0u) {
+            yield_core0();
+        }
     }
     uint32_t spins = HW_WAIT_TIMEOUT - guard;
     if (guard == 0u) {
@@ -975,14 +986,14 @@ static void pica_draw_to_color_rb(uint16_t flags, uint32_t gate,
         color_va, color_va + PICA_RB_SIZE, clear_rgba, 0x0201u,
         depth_va, depth_va + PICA_RB_SIZE, 0x00000000u, 0x0201u
     );
-    uint32_t psc_spins = wait_gx_bit_clear(GX_BUSY_PSC);
+    uint32_t psc_spins = wait_gx_bit_clear(GX_BUSY_PSC, 1);
     if (pillarbox) {
         /* Fill tile-row-aligned 320x240 inner viewport (y = 40..359) */
         ((twlbg_gx_memfill_fn_t)TWLBG_GX_MEMFILL_THUMB)(
             color_va + 0x9600u, color_va + 0x54600u, inner_rgba, 0x0201u,
             0u, 0u, 0u, 0u
         );
-        psc_spins += wait_gx_bit_clear(GX_BUSY_PSC);
+        psc_spins += wait_gx_bit_clear(GX_BUSY_PSC, 1);
     }
     if (psc_spins > t->psc_spins) {
         t->psc_spins = psc_spins;
@@ -1126,6 +1137,9 @@ static void pica_draw_to_color_rb(uint16_t flags, uint32_t gate,
         uint32_t cur_pmode     = 0xFFFFFFFFu;
 
         for (size_t b = 0u; b < nbatches; b++) {
+            if ((b & 63u) == 0u) {
+                yield_core0();
+            }
             /* Worst-case batch (~66 w) + state restore & FINALIZE tail (~26 w) <= 128 w */
             if (clen + 128u > cmd_max_words) {
                 t->cmd_trunc_hits = t->cmd_trunc_hits + 1u;
@@ -1269,7 +1283,7 @@ static void pica_draw_to_color_rb(uint16_t flags, uint32_t gate,
     ((twlbg_gx_cmdlist_fn_t)TWLBG_GX_CMDLIST_THUMB)(
         cmd_va, clen * sizeof(uint32_t), 1u, 0u
     );
-    uint32_t p3d_spins = wait_gx_bit_clear(GX_BUSY_P3D);
+    uint32_t p3d_spins = wait_gx_bit_clear(GX_BUSY_P3D, 1);
     if (p3d_spins > t->p3d_spins) {
         t->p3d_spins = p3d_spins;
     }
@@ -1288,7 +1302,7 @@ static void blit_color_rb_to_screen(uint32_t left_fb, uint32_t format) {
         left_fb, PICA_FB_W, PICA_FB_H,
         dt_flags
     );
-    uint32_t ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF);
+    uint32_t ppf_spins = wait_gx_bit_clear(GX_BUSY_PPF, 0);
     if (ppf_spins > t->ppf_spins) {
         t->ppf_spins = ppf_spins;
     }
@@ -1359,6 +1373,7 @@ static bool step_ingest_staged_packet(
 
         if (ps->ingest_sub_type == BIFROST_PKT_TEX_DELTA) {
             while (ps->ingest_sub_cursor < ps->ingest_sub_len) {
+                yield_core0();
                 uint32_t now = get_sys_tick32();
                 if ((now - t_ds_anchor) >= ds_soft_deadline ||
                     (records_this_call > 0u && (now - t_cb_start) >= slice_soft_budget) ||
@@ -1382,6 +1397,7 @@ static bool step_ingest_staged_packet(
             }
         } else if (ps->ingest_sub_type == BIFROST_PKT_DL_DEF) {
             while (ps->ingest_sub_cursor < ps->ingest_sub_len) {
+                yield_core0();
                 uint32_t now = get_sys_tick32();
                 if ((now - t_ds_anchor) >= ds_soft_deadline ||
                     (records_this_call > 0u && (now - t_cb_start) >= slice_dl_guard) ||
@@ -1552,6 +1568,7 @@ static void bifrost_run_render_slice(int is_pre_vsync) {
         uint16_t actual_crc = (ps->rx_hdr.payload_len > 0u)
             ? bifrost_crc16_ccitt((const void *)BFR1_DECODE_TEMP_VA, ps->rx_hdr.payload_len)
             : 0u;
+        yield_core0();
         if (actual_crc != ps->rx_hdr.payload_crc16) {
             t->bfr1_status = (uint32_t)BIFROST_ERR_CRC_MISMATCH;
             ps->last_st    = (uint32_t)BIFROST_ERR_CRC_MISMATCH;
@@ -1724,6 +1741,9 @@ static void bifrost_run_render_slice(int is_pre_vsync) {
                 while (ps->tex_idx < ps->nbatches) {
                     size_t b = ps->tex_idx;
                     if (!ps->tex_uploading) {
+                        if ((b & 63u) == 0u) {
+                            yield_core0();
+                        }
                         uint32_t now = get_sys_tick32();
                         if ((now - t_cb_start) >= slice_budget ||
                             (now - t_ds_anchor) >= ds_soft_deadline ||
@@ -1766,6 +1786,7 @@ static void bifrost_run_render_slice(int is_pre_vsync) {
                     /* Cooperative 8-row-band decode + PICA Morton swizzle in 16 KB AXI WRAM */
                     bool band_failed = false;
                     while (ps->tex_y0 < ps->tex_h) {
+                        yield_core0();
                         uint32_t now = get_sys_tick32();
                         if ((now - t_cb_start) >= slice_budget ||
                             (now - t_ds_anchor) >= ds_soft_deadline ||
@@ -1928,6 +1949,7 @@ void bifrost_vsync_hook(uint32_t wait_mode) {
     uint32_t snap0 = *p_cnt0;
     uint32_t snap1 = *p_cnt1;
 
+    yield_core0();
     bifrost_run_render_slice(1);
 
     uint32_t sel = wait_mode - 0x0400u;
@@ -1941,7 +1963,7 @@ void bifrost_vsync_hook(uint32_t wait_mode) {
         } else {
             break;
         }
-        ((twlbg_post_cb_fn_t)TWLBG_VSYNC_YIELD_THUMB)();
+        yield_core0();
     }
 }
 

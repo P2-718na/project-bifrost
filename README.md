@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **Experimental software.** Bifröst patches `TwlBg` (the 3DS's DS-mode background process) and talks to undocumented LCD/GPU hardware. It has only been tested on a **New 3DS** running Luma3DS. Use at your own risk, keep a full SD backup, and read the [hardware safety note](#hardware-safety) before experimenting with anything touching the LCD/parallax-barrier registers.
+> **Experimental software.** Bifröst patches `TwlBg` (the 3DS's DS-mode background process) and talks to undocumented LCD/GPU hardware. It has only been tested on a **New 3DS** running Luma3DS. Use at your own risk, keep a full SD backup, and read the [hardware safety note](#hardware-safety).
 
 ## Overview
 

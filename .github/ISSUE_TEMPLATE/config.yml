@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & ideas
+    url: https://github.com/P2-718na/project-bifrost/discussions
+    about: Ask questions or start a conversation.
+  - name: Read the findings first
+    url: https://github.com/P2-718na/project-bifrost/blob/master/docs/FINDINGS.md
+    about: Many hardware questions are answered in the reverse-engineering report.

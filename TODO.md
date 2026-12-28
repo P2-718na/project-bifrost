@@ -2,6 +2,8 @@
 
 This file tracks **completed hardware milestones**, **immediate Stage 4 next steps** (for a fresh session with `devkitPro` and physical New 3DS hardware), and the **long-term roadmap** toward commercial games (*Mario Kart DS*, *Pokémon Black & White*).
 
+> **Naming note:** `loki.nds` throughout this file is a development shorthand for the patched *Mario Kart DS* ROM (`dumps/mkds_bifrost.nds`). `tools/deploy_sd.py` reads `dumps/mkds_bifrost.nds` (or a legacy `dumps/loki.nds`) and copies it to the SD card as `roms/nds/loki.nds`.
+
 > **New Agent / Future Session Quick-Start:**
 > 1. Read **[docs/FINDINGS.md](docs/FINDINGS.md)** (especially **Section 8: Real New 3DS Hardware Bring-Up Findings**) for all verified virtual addresses, `RTCom` ABI, `LGYFB1` VRAM layout, and boot-time embedding rules.
 > 2. Run `make all` in WSL (`/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin`) to run host tests, assemble `arm11_plugin.bin`, generate `dumps/TwlBg_n3ds_bifrost.cxi`, and build `nds/project-bifrost.nds` + `ctr_harness/ctr_harness.3dsx`.
@@ -198,6 +200,9 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 
 Checklist before flipping the repository from private to public:
 
-- [ ] **Top-level `README.md` refresh**: Add current hardware-verified status summary, real New 3DS screenshots/GIFs (*Mario Kart DS* + 5-scene demo), architecture diagram, clear "what works / what's WIP" table, and step-by-step build / patch / deploy quick-start so visitors can understand the project at a glance and try it out.
-- [ ] **Contributor onboarding & licensing**: Add `LICENSE`, `CONTRIBUTING.md`, GitHub issue templates, and curated "Good First Issues" (e.g., O3DS `TwlBg.cxi` hook port, `BIFROST_PKT_OAM_HUD` 2D overlay, DS stencil shadow volumes, additional commercial game profiles).
-- [ ] **Pre-public repo hygiene & legal audit**: Verify git history and tracked files contain zero copyrighted ROMs, `TwlBg.cxi` dumps, BIOS/NAND images, or stray untracked files; clearly document BYO-ROM and BYO-`TwlBg.cxi` requirements.
+- [x] **Top-level `README.md` refresh**: Status table, architecture diagram, build/patch/deploy quick-start, legal/BYO section and hardware-safety note done.
+  - [x] Real New 3DS screenshots + short gif (*Mario Kart DS*) added to `README.md` (`docs/assets/`). A 5-scene demo clip could still be added.
+- [x] **Contributor onboarding & licensing**: `LICENSE`, `CONTRIBUTING.md`, `.github/` issue + PR templates. (Curated "good first issues" list intentionally dropped for now.)
+- [x] **Pre-public repo hygiene & legal audit** (2026-12-28): All 45 commits / 55 tracked files audited — no ROMs, `TwlBg.cxi`, BIOS/NAND, binaries, keys, or local paths in tracked files or history (largest blob is the 6.9 MB `docs/assets/bifrost.gif`); single author identity is the GitHub noreply address; BYO-ROM / BYO-`TwlBg.cxi` documented in `README.md`.
+  - [x] Owner decisions (2026-12-28): `LICENSE` stays as custom "MIT + NO CLAUDE"; `docs/twlbg_n3ds_ref.c` (short, non-compiled `TwlBg` reference) stays published; `docs/FINDINGS.md` is left untouched for now.
+  - [ ] Switch repo to public in GitHub settings (remote: `P2-718na/project-bifrost`, branch `master`).

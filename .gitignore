@@ -38,3 +38,9 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Saves / logs / backups
+*.sav
+*.dsv
+*.log
+*.bak

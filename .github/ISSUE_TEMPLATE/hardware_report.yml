@@ -1,0 +1,29 @@
+name: Hardware test report
+description: Share results from testing Bifröst on your console or a new game
+labels: [hardware-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! **Never attach ROMs, firmware or binaries.** Back up your SD card before trying patched `TwlBg.cxi` files.
+  - type: dropdown
+    id: model
+    attributes:
+      label: Console
+      options: [New 3DS, New 3DS XL, New 2DS XL, Old 3DS / 3DS XL, Old 2DS]
+    validations: {required: true}
+  - type: input
+    id: firmware
+    attributes:
+      label: System / Luma3DS version
+    validations: {required: true}
+  - type: input
+    id: game
+    attributes:
+      label: Game or demo scene tested
+    validations: {required: true}
+  - type: textarea
+    id: result
+    attributes:
+      label: Result (FPS, glitches, crashes, HOME menu behaviour)
+    validations: {required: true}

@@ -1,0 +1,14 @@
+name: Feature request / game support
+description: Suggest an improvement or a game profile
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+    validations: {required: true}
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Relevant roadmap item in TODO.md, game/SDK version, links to documentation

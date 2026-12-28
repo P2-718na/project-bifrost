@@ -2,129 +2,221 @@
 
 # Project Bifröst
 
-<img src="docs/assets/bifrost.gif" alt="Project Bifröst" width="250" />
+<img src="docs/assets/bifrost.gif" alt="Project Bifröst" width="180" />
 
-**Native 240p 3D Rendering Bridge for NDS Games on 3DS (`TWL_FIRM` / `TwlBg`)**
+**Native 240p 3D rendering for Nintendo DS games on a (New) Nintendo 3DS**
 
 </div>
 
+> [!WARNING]
+> **Experimental software.** Bifröst patches `TwlBg` (the 3DS's DS-mode background process) and talks to undocumented LCD/GPU hardware. It has only been tested on a **New 3DS** running Luma3DS. Use at your own risk, keep a full SD backup, and read the [hardware safety note](#hardware-safety) before experimenting with anything touching the LCD/parallax-barrier registers.
+
 ## Overview
 
-When a Nintendo 3DS runs Nintendo DS software, it reboots into **`TWL_FIRM`**, locking the legacy DS ARM9/ARM7 subsystem at its original **256×192** 3D rendering resolution while the 3DS ARM11 CPU runs **`TwlBg.cxi`** in the background solely to scale that 256×192 framebuffer onto the 400×240 Top Screen.
+When a 3DS runs Nintendo DS software it reboots into **`TWL_FIRM`**. The DS ARM9/ARM7 are hardware-locked to the original **256×192** 3D output, while the 3DS ARM11 runs **`TwlBg.cxi`** purely to upscale that framebuffer onto the 400×240 top screen.
 
-**Project Bifröst** bridges the hardware isolation wall between the legacy TWL subsystem and the 3DS ARM11 processor so DS 3D scenes can be intercepted as hardware **`GXFIFO` (`0x04000400`)** command streams on ARM9, tunneled across the legacy boundary at 60 FPS, and rendered natively at **400×240 (15:9 true widescreen)** or **320×240 (exact 4:3)** on the 3DS's **DMP PICA200 GPU**.
+**Project Bifröst** crosses that isolation wall. It captures DS 3D hardware command streams (**`GXFIFO`**, `0x04000400`) on the ARM9, tunnels them to the ARM11 at 60 FPS, and translates them for the 3DS's **PICA200 GPU** running at native **400×240 (15:9)** or **320×240 (4:3)**.
 
-For the deep-dive reverse-engineering report—including why `TwlBg` BLZ compression caused earlier black-screen crashes, `TWL_FIRM` memory isolation, `RTCom` + `LGYFB1` bandwidth math, and commercial game case studies (*Mario Kart DS*, *Pokémon Black & White*)—see **[docs/FINDINGS.md](docs/FINDINGS.md)**. For immediate 3DS hardware test steps and the multi-phase roadmap, see **[TODO.md](TODO.md)**.
+For the full reverse-engineering write-up (BLZ compression, `TWL_FIRM` memory map, `RTCom`, `LGYFB1` bandwidth, hardware findings) see **[docs/FINDINGS.md](docs/FINDINGS.md)**. The engineering log and roadmap live in **[TODO.md](TODO.md)**.
 
----
+<div align="center">
 
-## Dual-Channel Hardware Bridge Architecture
+<img src="docs/assets/demo.gif" alt="Mario Kart DS running at native 400×240 on a New 3DS" width="480" />
 
-Because DS RAM and ARM11 RAM share zero directly memory-mapped pages during active `TWL_FIRM` execution, Project Bifröst combines two physical cross-boundary channels:
+<br />
+
+<img src="docs/assets/scr1.jpg" alt="Mario Kart DS on a New 3DS top screen (1/3)" width="32%" />
+<img src="docs/assets/scr2.jpg" alt="Mario Kart DS on a New 3DS top screen (2/3)" width="32%" />
+<img src="docs/assets/scr3.jpg" alt="Mario Kart DS on a New 3DS top screen (3/3)" width="32%" />
+
+<sub>*Mario Kart DS* running through Bifröst at native 400×240 on a physical New 3DS.</sub>
+
+</div>
+
+## Status
+
+Verified on a physical **New 3DS** (Luma3DS, TWiLight Menu++ / `nds-bootstrap`):
+
+| Area | Status |
+| :--- | :--- |
+| Included demo ROM (`project-bifrost.nds`, 5 scenes incl. textures & lighting) | ✅ 60 FPS, ~100% packet CRC |
+| All 7 DS texture formats, `POLYGON_ATTR`, DS lighting | ✅ Working |
+| Embedded ARM11 renderer inside `TwlBg_n3ds` (PICA200) | ✅ Working |
+| *Mario Kart DS* (patched at build time, DSi mode + 133 MHz) | 🟡 Playable: ~15 FPS on heavy courses, ~30 FPS on light ones; visual polish pending |
+| Remaining DS GPU features (toon, fog, edge marking, shadows, …) | 🟡 Partial, see [missing GPU features](#missing-gpu-features) below |
+| 2D HUD overlay (`OAM_HUD`) | ⬜ Planned |
+| Dual-screen rendering | ⬜ Planned; for now only the top screen is rendered |
+| Old 3DS (`TwlBg.cxi`) | ⬜ Planned |
+| Other commercial games (e.g. *Pokémon Black & White*) | ⬜ Planned |
+| Sleep-mode wake, rare screen freezes | 🐞 Known issues, see [TODO.md](TODO.md) |
+| Stereoscopic 3D | ⛔ On hold ([hardware safety](#hardware-safety)) |
+
+### Missing GPU features
+
+DS 3D hardware features not yet translated to the PICA200. Games still run, but these effects are missing or approximated.
+
+| Feature | DS hardware | Current behavior |
+| :--- | :--- | :--- |
+| Shadow volumes | `POLYGON_ATTR` mode 3 | Drawn as ordinary modulated geometry (e.g. stretched kart shadows in *Mario Kart DS*); needs 2-pass `D24S8` stencil |
+| Toon / highlight shading | `POLYGON_ATTR` mode 2, `TOON_TABLE` | Falls back to plain `MODULATE` |
+| Edge marking & wireframe | `DISP3DCNT` edge marking, `EDGE_COLOR`, `alpha == 0` wireframe | Solid triangles only (wireframe works in `pc_previewer`) |
+| Fog | `FOG_COLOR`, `FOG_OFFSET`, `FOG_TABLE`, `POLYATTR_FOG` | Ignored (could map to the PICA200 fog LUT) |
+| Clear color / rear plane | `CLEAR_COLOR`, `CLEAR_DEPTH`, rear-plane bitmap | Fixed navy clear color |
+| Translucency details | W-buffer, `SWAP_BUFFERS` auto-sort, `poly_id` overdraw guard | 🟡 Basic alpha blending only |
+| Viewport | `VIEWPORT` | Ignored, always full 400×240 / 320×240 |
+| Anti-aliasing | `DISP3DCNT` | Not emulated |
+| Render-to-texture | `DISPCAPCNT` (`BIFROST_PKT_DISPCAP`) | Not emulated (battle transitions, blur) |
+| Visibility tests | `BOX_TEST`, `POS_TEST`, `VEC_TEST` | Consumed, results not returned to the DS |
+
+
+## How it works
+
+Two physical channels cross the DS ↔ 3DS boundary:
 
 ```text
 ┌───────────────────────────┐                     ┌──────────────────────────────────┐
-│    NDS Subsystem (LGY)    │                     │      3DS ARM11 (TwlBg.cxi)       │
+│    NDS subsystem (LGY)    │                     │       3DS ARM11 (TwlBg.cxi)      │
 │                           │  1. RTCom (LGY_RTC) │                                  │
-│  ARM7 ◄───────────────────┼────────────────────►│  0x0031F328 -> Plugin @ 0x201000 │
-│   ▲   (Runtime ARM11 code │     0x1EC47100      │  (Uploads ARM11 code, telemetry, │
-│   │    upload & RPC sync) │                     │   opt-in RAM DMPGL hook)         │
-│  ARM9                     │  2. LGYFB1 HW DMA   │                                  │
-│   │   VRAM_A (MODE_FB0) ──┼────────────────────►│  0x1EC11200 -> 3DS VRAM Buffer   │
-│   └── 256x192x15-bit raw  │   92,145 B/frame    │  Unpacks 15-bit BFR1 packet,     │
-│       GXFIFO + CRC packet │  (5.5 MB/s @ 60Hz)  │  decodes GXFIFO -> PICA200 240p  │
+│  ARM7 ◄───────────────────┼────────────────────►│  Embedded Thumb plugin (RPC,     │
+│   ▲      control / debug  │     0x1EC47100      │  PEEK32 debugger)                │
+│   |                       │                     │                                  |
+│  ARM9 (captures GXFIFO,   │                     │                                  │
+│   │    textures, palettes)│  2. LGYFB1 DMA      │  arm11_renderer: decodes BFR1    │
+│   └── VRAM_A (MODE_FB0) ──┼────────────────────►│  packets, replays them on the    │
+│       256×192×15-bit      │   92,145 B/frame    │  PICA200 at 400×240              │
+│       payload + CRC-16    │  (~5.5 MB/s @ 60Hz) │  (hooked into nngxSwapBuffers)   │
 └───────────────────────────┘                     └──────────────────────────────────┘
 ```
 
-1. **`RTCom` Control & Runtime Plugin Loader (`LGY_RTC` `0x1EC47100`)**:
-   * Talks to `TWPatch`'s `RTCom` handler (`0x0031F328`) inside `TwlBg.cxi` to upload our freestanding ARMv6K plugin directly into `0x00201000` at NDS game boot—requiring **zero permanent edits to `sd:/luma/sysmodules/TwlBg.cxi`** during early hardware testing.
-2. **`VRAM_A` → `LGYFB1` High-Bandwidth Data Tunnel (`0x1EC11200`)**:
-   * Packs raw binary `GXFIFO` streams + CRC-16 checksums into the 15 lossless RGB555 bits of each pixel in DS `VRAM_A` (`MODE_FB0`, **92,145 lossless bytes/frame = 5.53 MB/s at 60 Hz**), preceded by an 8-pixel RGB calibration sentinel so ARM11 automatically detects `LGYFB1` Morton tiling and pixel format in 3DS VRAM.
-   * When 3D is inactive (pure 2D menus), omitting the sync bar lets `TwlBg` fall back seamlessly to standard 2D DS display.
+1. **`RTCom`**: a control channel exposed by TWPatch's `RTCom` handler inside `TwlBg`. Used for RPC and live memory-peek debugging.
+2. **`LGYFB1` tunnel**: packed binary packets (`BFR1`, CRC-16 protected) are written into the 15 lossless bits of each pixel of DS `VRAM_A`, which the 3DS legacy framebuffer DMA copies into ARM11-visible memory.
 
----
+The ARM11 renderer is compiled to a freestanding binary and **embedded into `TwlBg.cxi` at build time** (dynamic runtime code upload is not possible on `TWL_FIRM`, see FINDINGS §8).
 
-## Repository Structure
+## Repository layout
 
 ```text
-project-bifrost/
-├── common/                 # Portable C99 core shared across NDS, 3DS, and PC tests
-│   ├── include/
-│   │   ├── bifrost_protocol.h   # 15-bit VRAM_A packet codec, CRC-16 & RTCom RPC defs
-│   │   ├── bifrost_gxfifo.h     # Nintendo DS GXFIFO (0x04000400) state machine & builder
-│   │   ├── bifrost_demo_scene.h # Multi-object hierarchical GXFIFO benchmark scene
-│   │   └── bifrost_arm11_blob.h # Auto-generated C array of arm11_plugin.bin
-│   └── src/
-├── arm11_plugin/           # Freestanding ARMv6K RTCom plugin loaded at 0x00201000
-├── nds/                    # Dual-CPU (ARM7 RTCom + ARM9 GXFIFO) 4-stage test ROM
-├── ctr_harness/            # Standalone 3DS 400x240 Citro3D replay & visual verifier (.3dsx)
-├── tests/                  # Host C99 unit tests for 15-bit codec, CRC, and GXFIFO math
-├── tools/
-│   └── twlbg_tool.py       # BLZ-aware TwlBg.cxi inspector, decompressor, compressor & repacker
-├── docs/
-│   ├── FINDINGS.md         # Complete reverse-engineering & hardware architecture specification
-│   └── assets/bifrost.gif
-└── dumps/                  # (Gitignored) Local firmware dumps (TwlBg.cxi, TWPatch.3dsx)
+common/          Portable C99 core: protocol codec, GXFIFO state machine, textures, DL cache
+arm11_plugin/    Freestanding Thumb-1 RTCom plugin embedded in TwlBg
+arm11_renderer/  Freestanding ARM11 PICA200 renderer embedded in TwlBg
+nds/             Dual-CPU (ARM7 + ARM9) demo / hardware debugger ROM
+nds_capture/     ARM9 capture runtime injected into commercial ROMs (extended RAM)
+ctr_harness/     Standalone 3DS (.3dsx) renderer used for emulator/hardware validation
+pc_previewer/    OpenGL PC previewer (can display melonDS output over TCP)
+tests/           Host unit tests
+tools/           TwlBg.cxi tool, ROM patcher, SD deploy script, melonDS bridge
+docs/            Findings, annotated TwlBg reference, assets
 ```
 
----
+## Legal & what you must supply yourself
 
-## Building & Testing
+This repository contains **only original source code and documentation**. It does **not** contain, and you must not submit to it:
 
-### 1. Host Unit Tests & ARM11 Plugin (No `devkitPro` or 3DS Required)
-Requires standard `gcc`, `python3`, and `arm-none-eabi-binutils`:
+* Nintendo firmware or system files (`TwlBg.cxi`, BIOS, NAND, etc.)
+* commercial game ROMs or patched versions of them
+* compiled binaries derived from the above
+
+You must bring your own:
+
+* **`TwlBg.cxi`** dumped from your own console (New 3DS: `dumps/TwlBg_n3ds.cxi`; Old 3DS: `dumps/TwlBg.cxi`). The `dumps/` directory is gitignored.
+* **Game ROMs** dumped from cartridges you own (for example *Mario Kart DS*). They are patched locally by `tools/patch_nds_bifrost.py`; nothing is distributed.
+
+[`docs/twlbg_n3ds_ref.c`](docs/twlbg_n3ds_ref.c) is original, annotated pseudocode describing behavior we observed. It is documentation only and is not compiled.
+
+Project Bifröst is an independent research project, not affiliated with or endorsed by Nintendo. *Nintendo DS*, *Nintendo 3DS*, *Mario Kart DS* and *Pokémon* are trademarks of their respective owners.
+
+## Building
+
+### 1. Host tests (no 3DS or devkitPro needed)
+
+Requires `gcc`, `make`, `python3`, and `arm-none-eabi-binutils` (for the ARM11 plugin):
 
 ```bash
-make test
-make arm11
+make test      # C99 host unit tests
+make arm11     # assemble the ARM11 RTCom plugin
 ```
 
-### 2. Building `project-bifrost.nds` & `ctr_harness.3dsx`
-With **devkitPro** (`devkitARM`, `nds-dev`, `3ds-dev`, `citro3d`) installed at `/opt/devkitpro`:
+### 2. Full build (devkitPro)
+
+Install [devkitPro](https://devkitpro.org/) with `devkitARM`, `nds-dev`, `3ds-dev` and `citro3d` (Linux, macOS, or WSL), then:
 
 ```bash
 export DEVKITPRO=/opt/devkitpro
-export DEVKITARM=/opt/devkitpro/devkitARM
+export DEVKITARM=$DEVKITPRO/devkitARM
+export PATH=$DEVKITARM/bin:$DEVKITPRO/tools/bin:$PATH
 make all
 ```
 
 Outputs:
-* `nds/project-bifrost.nds` — Dual-CPU NDS benchmark & 4-stage hardware debugger ROM
-* `ctr_harness/ctr_harness.3dsx` — Standalone 3DS 400×240 Citro3D `GXFIFO` + `VRAM_A` replay app
 
-### Deploying to a 3DS SD Card
-Auto-detect your mounted 3DS SD card (Windows or WSL) and copy `project-bifrost.nds` + `ctr_harness.3dsx` with SHA-256 verification:
+* `nds/project-bifrost.nds`: demo ROM and hardware debugger
+* `ctr_harness/ctr_harness.3dsx`: standalone 3DS renderer (runs in [Azahar](https://azahar-emu.org/) too)
+* `dumps/TwlBg_n3ds_bifrost.cxi`: your `TwlBg_n3ds.cxi` with the Bifröst plugin + renderer embedded (only if you placed the original in `dumps/`)
 
-```bash
-python tools/deploy_sd.py                # or: make deploy (optional SD=I:/)
-python tools/deploy_sd.py --twlbg-n3ds   # also install dumps/TwlBg_n3ds.cxi (backs up existing)
-python tools/deploy_sd.py --twlbg-o3ds   # also install dumps/TwlBg.cxi (Old 3DS)
-```
+### 3. Patching `TwlBg.cxi`
 
-### 3. Inspecting or Repacking `TwlBg.cxi` Safely (BLZ-Aware)
-Never patch `TwlBg.code.bin` while still BLZ-compressed. Use `tools/twlbg_tool.py`:
+`TwlBg`'s code is BLZ-compressed; **never patch it by hand**. Use the tool:
 
 ```bash
-# Inspect ExHeader sections, BLZ integrity, SVCs, and TWPatch RTCom presence
-python3 tools/twlbg_tool.py info dumps/TwlBg.cxi
-
-# Extract & BLZ-decompress .code (0x13A800 -> 0x1A9EC0 raw bytes)
-python3 tools/twlbg_tool.py extract dumps/TwlBg.cxi build/TwlBg.decomp.bin
-
-# BLZ-recompress (with in-place dst >= src verification) and repack valid CXI
-python3 tools/twlbg_tool.py repack dumps/TwlBg.cxi build/TwlBg.decomp.bin build/TwlBg.patched.cxi
+python3 tools/twlbg_tool.py info dumps/TwlBg_n3ds.cxi
+python3 tools/twlbg_tool.py embed-inner dumps/TwlBg_n3ds.cxi \
+    arm11_plugin/build/arm11_plugin.bin dumps/TwlBg_n3ds_bifrost.cxi \
+    --renderer arm11_renderer/build/arm11_renderer.bin
 ```
 
----
+(`make twlbg` does this for you.)
 
-## Hardware Test Controls (`project-bifrost.nds`)
+### 4. Patching a commercial ROM (optional)
+**Warning: only working with Mario Kart DS (USA) for now!**
+```bash
+make nds_capture
+python3 tools/patch_nds_bifrost.py analyze  my_game.nds
+python3 tools/patch_nds_bifrost.py patch    my_game.nds dumps/my_game_bifrost.nds
+```
 
-Ensure your TWPatch-generated `TwlBg.cxi` (with `rtcom` enabled) is at `sd:/luma/sysmodules/TwlBg.cxi`, then launch `project-bifrost.nds` via TWiLight Menu++ (or test Stage 1 offline in melonDS):
+The ROM must be run in **DSi mode with the 133 MHz (TWL) CPU speed** through TWiLight Menu++ / `nds-bootstrap`. See [TODO.md](TODO.md) (Phase 4c) for details.
 
-| Button | Stage / Action |
+### 5. Deploying to an SD card
+
+```bash
+python tools/deploy_sd.py            # or: make deploy
+```
+
+The script automatically finds your 3DS's SD card, makes a one-time full SD backup (to the gitignored `dumps/sd_backup/`), copies files with SHA-256 verification, installs `dumps/TwlBg_n3ds_bifrost.cxi` to `sd:/luma/sysmodules/TwlBg.cxi` when present and ejects safely.
+
+If `dumps/mkds_bifrost.nds` exists (your patched *Mario Kart DS* ROM), it is also copied to the SD card, as `loki.nds`. "loki" is just a development shorthand for that ROM.
+
+### PC previewer and melonDS bridge
+
+```bash
+make pc_previewer && pc_previewer/bifrost_preview --scene 1
+make melonds      # clones and patches melonDS 1.1 into external/ (needs cmake, ninja)
+```
+
+## Demo ROM controls (`project-bifrost.nds`)
+
+Install your patched `TwlBg.cxi` at `sd:/luma/sysmodules/TwlBg.cxi` (with Luma3DS "external modules" enabled), then launch the ROM via TWiLight Menu++ or test the local DS preview in melonDS.
+
+| Button | Action |
 | :---: | :--- |
-| **`B`** *(Default)* | **Stage 1 — Local DS 3D Preview**: Feeds the packed `GXFIFO` stream directly to `REG_GXFIFO` (`0x04000400`) at 256×192. |
-| **`A`** | **Stage 2 — `RTCom` Upload & Ping**: Uploads `arm11_plugin.bin` (936 B) to `0x00201000` over `LGY_RTC`, flushes ARM11 icache (`svc 0x7A`), and verifies `0xB1` RPC ACKs on the Bottom Screen. |
-| **`X`** | **Stage 3 — `LGYFB1` `VRAM_A` Tunnel**: Switches Top Screen to `MODE_FB0`, streams 15-bit `BFR1` `GXFIFO` frames every VBlank, and displays live ARM11 3DS VRAM sync/tiling detection on the Bottom Screen. |
-| **`Y`** | **Stage 4 — Opt-In `TwlBg` `DMPGL` RAM Hook**: Non-persistently hooks `TwlBg` `0x00300862` *in RAM only* (resets cleanly on reboot) and reports live 60 Hz ARM11 render-thread frame counts. |
-| **`L` / `R`** | **Aspect Toggle**: Switches projection flag between **400×240 True 15:9 Widescreen** (`0.8×` horizontal focal length) and **320×240 Exact 4:3**. |
+| **`B`** (default) | Stage 1: local DS 3D preview at 256×192 |
+| **`A`** | Stage 2: upload/ping the ARM11 `RTCom` plugin (`0xB1` RPC ACK on the bottom screen) |
+| **`SELECT`** | Step through live `PEEK32` ARM11 memory/telemetry presets |
+| **`X`** | Toggle the `LGYFB1` tunnel (Stage 3/4): ARM11 renders the stream natively at 400×240 |
+| **`Y`** | Toggle the opt-in RAM-only `DMPGL` hook (legacy Stage 4 experiment) |
+| **`L`** / **`R`** | Toggle 15:9 (400×240) / 4:3 (320×240) |
+| **D-Pad ←/→** | Switch test scene (cube, stress grid, aspect framing, textured gallery, lit showcase) |
+| **D-Pad ↑/↓** | Change stress mode |
+| **`START`** | Cycle ARM11 diagnostic stage gates (`G0..G3`) |
+
+## Hardware safety
+
+Never write to the LCD parallax-barrier registers (`0x1ED02000` / `0x1ED02004`) per frame or enable `PDC0` column-interleaved stereo with a single-buffered right-eye framebuffer. An early prototype did exactly that and caused **temporary LCD image retention** on a real New 3DS. Details and recovery steps: [docs/FINDINGS.md §8.14](docs/FINDINGS.md). Stereoscopic output is on hold until the official `gsp`/`qtm` barrier sequence is understood.
+
+## Contributing
+
+Contributions are welcome, especially hardware testing, Old 3DS porting, and new game profiles. See [CONTRIBUTING.md](CONTRIBUTING.md) and the roadmap in [TODO.md](TODO.md).
+
+## License
+
+See [LICENSE](LICENSE) (MIT-based, with an additional restriction on specific parties (Anthropic); read it before reusing the code).

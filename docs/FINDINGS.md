@@ -2,6 +2,8 @@
 
 *Last updated: 2026-12-23*
 
+> **Naming note:** `loki.nds` in this document is a development shorthand for the patched *Mario Kart DS* ROM (`dumps/mkds_bifrost.nds`). `tools/deploy_sd.py` copies it to the SD card as `roms/nds/loki.nds`.
+
 ## 1. Project Goal
 
 Render Nintendo DS 3D games at the Nintendo 3DS Top Screen's **native 240p resolution** (**400×240** widescreen 15:9, or **320×240** pillarboxed 4:3) while running natively inside `TWL_FIRM` (hardware DS/DSi mode), by intercepting 3D draw commands on the NDS ARM9 CPU and executing them on the 3DS ARM11 **DMP PICA200 GPU** inside `TwlBg.cxi`.

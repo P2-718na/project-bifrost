@@ -1,0 +1,40 @@
+name: Bug report
+description: Something crashes, glitches, or doesn't build
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not upload ROMs, `TwlBg.cxi`, firmware, BIOS/NAND dumps, or compiled binaries.** Issues containing them will be removed.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it happen?
+      options: [Real New 3DS, Real Old 3DS, melonDS bridge / pc_previewer, Azahar/Citra (ctr_harness), Host build / tests, Other]
+    validations: {required: true}
+  - type: input
+    id: setup
+    attributes:
+      label: Software versions
+      description: Luma3DS, TWiLight Menu++, nds-bootstrap, devkitPro (as applicable)
+  - type: input
+    id: content
+    attributes:
+      label: ROM / scene
+      description: Demo scene number, or game title (not the file) and course/menu
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened vs. what you expected
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations: {required: true}
+  - type: textarea
+    id: telemetry
+    attributes:
+      label: Diagnostics
+      description: Top-screen LED colors, bottom-screen telemetry (FPS, CRC %, spin counts), build logs

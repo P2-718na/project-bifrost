@@ -13,6 +13,7 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
 >    * `svc 0x7C` in `TwlBg` is `KernelSetState`, **not** `svcBackdoor` (`0x7B`).
 >    * `RTCom` uses symmetric `bit_reverse8` (`M1`) on both `RtcReg_ClockAdj` (`+0x12`) and `RtcReg_User` (`+0x13`), and ends transactions with **`CMD 0xFE`** (not `0x83`).
 >    * NDS `0x037F8000` and 3DS `0x1FF80000`/`0xEFF80000` are hardware-isolated in `TWL_FIRM`; cross-CPU traffic uses `RTCom` (`0x1EC47100`) and `LGYFB1` (`VRAM_A` `MODE_FB0` → `0x1F3A8180`).
+>    * **HARDWARE SAFETY — DO NOT WRITE `0x1ED02004` (`LCD_PARALLAX_PWM`) / `0x1ED02000` (`LCD_PARALLAX_CNT`) PER FRAME OR DRIVE `PDC0` STEREO BIT `0x20` WITH ASYMMETRIC / SINGLE-BUFFERED RIGHT-EYE FRAMES**: On physical New 3DS, a prototype that re-wrote `0x1ED02004 = 0x0A390A39` and `0x1ED02000 = 0x00010001` every VBlank while feeding a single-buffered / sub-60 Hz `right_fb` into `PDC0` `(format & ~0x40) | 0x20` caused severe **flickering LCD DC-bias image retention** (a ghost MKDS frame on the right side of the Top LCD that persisted across a reboot before gradually fading on a bright white 2D screen with 3D OFF). **Do NOT touch parallax-barrier MMIO or `PDC0` stereo mode again** until official `gsp`/`qtm` New 3DS barrier initialization, strict transition-only (never per-frame!) PWM/barrier writes, and double-buffered lock-step left/right frame presentation are fully verified. See [docs/FINDINGS.md](docs/FINDINGS.md) Section 8.14 for exact rules and recovery steps.
 >    * Never commit `dumps/`, `sd_backup/`, or compiled binaries (`*.cxi`, `*.nds`, `*.3dsx`, `*.bin`, `*.elf`), and do not push unless asked.
 
 ---
@@ -175,9 +176,17 @@ This file tracks **completed hardware milestones**, **immediate Stage 4 next ste
   - **Step 2 (Dual-Screen Last Resort — Dual-Channel `LGYFB1` + `LGYFB0`)**: Once Bifröst renders *both* 3DS screens (mirroring Engine B's light 2D UI via compact BG/OAM deltas), repurpose Engine B's Bottom-Screen LCD bus (`LGYFB0`) using a 1:1 `256×192` **15-bit Direct Color Bitmap `BG2`** in `VRAM_C` (since Engine B has no `MODE_FB` LCDC mode) to gain a second `92 KB/frame` tunnel (**~184 KB/frame ≈ 11 MB/s combined**), trading off `VRAM_C` mirroring in Extended RAM and extra VBlank unpack time on ARM11.
 
 ### Phase 6 — True Stereoscopic 3D Output (Parallax Barrier Top Screen)
-- [ ] **Stereo `PDC0` & Parallax Barrier Bring-Up**:
-  - Enable the Top-Screen physical parallax barrier via `TwlBg`'s already-mapped LCD registers (`0x1ED02000..0x1ED02C00`) and allocate a double-buffered Right-Eye 400×240 framebuffer (384 KB `RGB565` / 576 KB `BGR8`, sharing the single depth buffer) wired into `PDC0_FB_A_RIGHT_1/2` (`0x1EF00480`) with stereo format bit `0x20`.
-  - Read the 3D depth slider via MCU I2C (with button-combo fallback) to scale stereo depth dynamically and disable the barrier cleanly at 0%.
+> [!CAUTION]
+> **Hardware Safety Hold (New 3DS LCD DC-Bias Image Retention Incident — See [docs/FINDINGS.md](docs/FINDINGS.md) §8.14)**:
+> An early stereo prototype that wrote `LCD_PARALLAX_PWM` (`0x1ED02004 = 0x0A390A39`) and `LCD_PARALLAX_CNT` (`0x1ED02000 = 0x00010001`) every VBlank and drove `PDC0` stereo bit `0x20` with a single-buffered, sub-60 Hz `right_fb` caused severe **flickering LCD image retention** (persisting across a reboot before gradually clearing on a bright white 2D screen with 3D OFF).
+> **Strict DO NOT DO rules before revisiting Phase 6:**
+> 1. **NEVER** write `0x1ED02004` (`LCD_PARALLAX_PWM`) inside a per-frame loop / VBlank hook (resetting an AC liquid-crystal PWM counter every 16.7 ms applies net DC bias; `TwlBg` already initializes it once at boot `0x00103F4E`).
+> 2. **NEVER** write `0x1ED02000` (`LCD_PARALLAX_CNT`) per frame (only ever on state transitions, and ONLY after verifying New 3DS's full `gsp`/`qtm`/`i2c::LCD` multi-zone barrier & backlight setup — do not assume Old 3DS `0x00010001` alone is safe on New 3DS).
+> 3. **NEVER** enable `PDC0` column-interleaved stereo (`bit 5 = 0x20`) with a single-buffered, stale, or asymmetrically updated right-eye framebuffer (alternating odd/even columns at sub-60 Hz can phase-lock with the LCD panel's 60 Hz AC column-inversion polarity and induce severe DC-bias retention).
+- [ ] **Stereo `PDC0` & Parallax Barrier Bring-Up (Blocked on Full `gsp`/`qtm` Reverse-Engineering)**:
+  - Reverse-engineer Nintendo's exact CTR `gsp` + New 3DS `qtm` parallax-barrier enable/disable sequence (including I2C/IO-expander state and backlight compensation) before ever enabling `0x1ED02000` on physical New 3DS hardware.
+  - Allocate a **double-buffered** Right-Eye framebuffer swapped in strict lock-step with Left-Eye (`PDC0_FB_A_RIGHT_1/2` at `0x1EF00494`/`0x498`) — never single-buffered.
+  - Read the 3D depth slider via `TwlBg`'s MCU I2C helper (`0x001111E5`, reg `0x08`) to scale stereo depth dynamically and keep the barrier cleanly OFF at 0%.
 - [ ] **Dual-Eye Off-Axis Projection & Orthographic Auto-Bypass**:
   - Render the decoded `GXFIFO` scene twice per frame on PICA200 (zero extra NDS → 3DS bandwidth) using asymmetric off-axis frustum shifts (`±d` view-space X offset + `∓d / z_conv` projection shift).
   - Detect orthographic `PROJECTION` matrices to automatically keep 3D-rendered menus/skyboxes flat at screen depth, and composite 2D `BIFROST_PKT_OAM_HUD` overlays at zero parallax.

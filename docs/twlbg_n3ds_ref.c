@@ -287,9 +287,16 @@ static void twlbg_main_loop_iteration(void *ctx) { /* 0x00111DC0 */
  *   (eliminating the post-VSync Late-VSync Trap / periodic RED framelag), and
  *   then completes any remaining PDC0/PDC1 VSync wait.
  *
- * Stereo note [PROVEN in disassembly]:
- *   At 0x00106050, format |= 0x20 enables stereo PDC0 output when the 3DS
- *   stereo mode matches (for future Phase 6 parallax barrier work).
+ * Stereo note [PROVEN in disassembly — HARDWARE SAFETY WARNING!]:
+ *   At 0x00106050, format = (format & ~0x40) | 0x20 enables stereo PDC0 output
+ *   (writing PDC0_FB_A_RIGHT_1/2 at 0x1EF00494/498 inside 0x0010B1E4).
+ *   [CRITICAL DO NOT DO — PHYSICAL N3DS INCIDENT, see docs/FINDINGS.md §8.14]:
+ *   NEVER write 0x1ED02004 (LCD_PARALLAX_PWM) or 0x1ED02000 (LCD_PARALLAX_CNT)
+ *   every VBlank, NEVER blindly poke 0x1ED02000 = 0x00010001 on New 3DS without
+ *   verified gsp/qtm barrier setup, and NEVER drive PDC0 stereo bit 0x20 with a
+ *   single-buffered / sub-60 Hz right_fb — doing so caused severe flickering
+ *   LCD DC-bias image retention on physical New 3DS that persisted across a
+ *   reboot before fading on a bright white 2D screen (3D OFF).
  */
 typedef void (*twlbg_swap_fn_t)(
     uint32_t screen,     /* r0: 0 = Top LCD, 1 = Bottom LCD */

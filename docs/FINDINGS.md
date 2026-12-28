@@ -483,6 +483,26 @@ Stages 1, 2, and 3 were brought up and **verified end-to-end on real New 3DS har
     * **Verification**: **12/12 host tests PASS** (new `test_stage_d3a_hotpath_parity`), live `melonDS` → `pc_previewer` verified Delfino Square (`3,079 tris`, `54 batches`, `72` textures, `86` DLs, `CRC OK`), `arm11_renderer.bin` = **`34,960 / 65,536 B`** (`30,576 B` spare).
     * **Hardware result on physical New 3DS**: `project-bifrost.nds` Scene 5 locked at **`60 FPS`, `100% CRC`**. On `loki.nds` (*Mario Kart DS*), framerate roughly **doubled** to **~30 FPS on Desert Hills vs. 7 CPUs** (after initial texture load) and **~60 FPS on Baby Park Time Trial** — zero scrolls, zero framelag, genuinely playable!
 
+---
+
+### 8.14. Hardware Safety Incident — Stereoscopic 3D Prototype LCD DC-Bias Image Retention (**DO NOT REPEAT**)
+
+During an experimental `stereo-3d` prototype on physical New 3DS (`TwlBg_n3ds`), enabling raw parallax-barrier MMIO + `PDC0` stereo scanout caused a **severe flickering ghost image of a Mario Kart DS frame on the right side of the Top LCD that persisted even after a full reboot** (temporary LCD DC-bias / inversion image retention, NOT permanent burn-in; it gradually faded after reverting to stock 2D output and displaying a normal bright white 2D screen with 3D OFF).
+
+* **What the deleted `stereo-3d` prototype did wrong (Root Causes)**:
+  1. **Re-wrote `LCD_PARALLAX_PWM` (`0x1ED02004 = 0x0A390A39`) and `LCD_PARALLAX_CNT` (`0x1ED02000 = 0x00010001`) on *every single* 60 Hz VBlank** inside `bifrost_swap_hook`, instead of leaving `0x1ED02004` untouched (already initialized once by `TwlBg` at `0x00103F4E`) and writing barrier state only on transitions. Repeatedly resetting an AC liquid-crystal PWM generator every 16.7 ms breaks symmetric +/- charge balance and applies net DC bias across the liquid crystal layer.
+  2. **Enabled raw Old-3DS-style `0x1ED02000 = 0x00010001` on New 3DS hardware without CTR `gsp`/`qtm` barrier initialization**: New 3DS uses a multi-zone parallax barrier (normally configured alongside `qtm` / I2C IO-expander and backlight compensation in CTR mode) rather than a naive bare MMIO toggle inside `TWL_FIRM`.
+  3. **Drove `PDC0` stereo column-interleaving (`(format & ~0x40) | 0x20`) with a single-buffered, sub-60 Hz / asynchronously updated `right_fb`**: Interleaving a static or sub-60 Hz right-eye buffer against `left_fb` on alternating pixel columns can phase-lock with the Top LCD's 60 Hz AC column-inversion polarity, trapping ions in the LCD alignment layers and producing severe flickering ghosting that survives reboots.
+* **Strict DO NOT DO Rules (Mandatory for All Future Sessions & Contributors)**:
+  * **DO NOT** write `0x1ED02004` (`LCD_PARALLAX_PWM`) inside any per-frame loop or hook — ever.
+  * **DO NOT** write `0x1ED02000` (`LCD_PARALLAX_CNT`) per frame, and **DO NOT** toggle `0x1ED02000 = 0x00010001` blindly on New 3DS without first fully reverse-engineering and verifying Nintendo's official CTR `gsp` + `qtm` New 3DS parallax-barrier and backlight sequence.
+  * **DO NOT** set `PDC0_FB_A_FMT` stereo bit `0x20` with a single-buffered or asymmetrically updated right-eye buffer; both eyes must be cleanly double-buffered and swapped in lock-step.
+  * **DO NOT** deploy raw LCD/barrier MMIO experiments to physical hardware without verifying every register write against official `gsp` / `TwlBg` disassembly first.
+* **Safe Recovery Procedure (If LCD Inversion / DC-Bias Retention Ever Occurs)**:
+  1. Immediately stop running the experimental build and restore a known-safe `TwlBg.cxi` (or delete `luma/sysmodules/TwlBg.cxi` to boot stock).
+  2. Display a normal bright, neutral 2D screen (e.g., 3DS **System Settings** or HOME menu with **3D slider completely OFF**) for **15–30 minutes** so Nintendo's stock 60 Hz AC LCD driver gently neutralizes the trapped charge (avoid rapid-flashing strobe videos), or leave the console completely powered OFF for a few hours.
+
+
 
 
 
